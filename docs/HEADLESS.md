@@ -43,7 +43,7 @@ Always write `slice`. Without it, MakoSlicer opens the browser preview and keeps
 
 `slice -h` lists the flags. A first word that is not a command is read as a model for the preview, so a typo gives `can't read frobnicate`.
 
-**info** prints one line per object: name, triangles, X, Y and Z size, volume, and whether the mesh is closed. It takes no options.
+**info** prints one line per object: name, triangles, X, Y and Z size, volume, and whether the mesh is closed. It also accepts `--json`.
 
 ```console
 $ ./makoslicer info cube20.stl tee.stl open.stl
@@ -52,7 +52,7 @@ tee: 28 triangles, 120.00 x 20.00 x 60.00 mm, 34.00 cm3, closed
 open: 11 triangles, 10.00 x 10.00 x 10.00 mm, 1.00 cm3, 3 open edges
 ```
 
-**settings** prints `key = default unit` and a line of help, for all 177 settings or those whose key, help or label contains TEXT. The match is case-sensitive, and only one word is used. No match prints nothing and exits 0.
+**settings** prints `key = default unit` and a line of help, for all 177 settings or those whose key, help or label contains TEXT. The match is case-sensitive, and only one word is used. No match prints nothing and exits 0. With `--json` it prints structured JSON (see [JSON output](#json-output)).
 
 ```console
 $ ./makoslicer settings layer_height
@@ -62,7 +62,7 @@ layer_height = 0.2 mm
 …
 ```
 
-**convert** arranges the models on a 250 x 250 mm bed. `--scale`, `--rotate` and `--copies` work; `-s` and `--preset` are ignored. `-o` is required and must end in `.stl` or `.3mf`, in any letter case. An STL holds all objects as one mesh. It can overwrite its own input.
+**convert** arranges the models on a 250 x 250 mm bed. `--scale`, `--rotate`, `--copies` and `--json` work; `-s` and `--preset` are ignored. `-o` is required and must end in `.stl` or `.3mf`, in any letter case. An STL holds all objects as one mesh. It can overwrite its own input.
 
 ```console
 $ ./makoslicer convert cube20.stl gear.stl --copies 2 -o plate.3mf
@@ -79,7 +79,9 @@ For `slice`; the usage text says `serve` takes them too.
 | `-p`, `--profile FILE` | JSON profile | none | May repeat |
 | `-s`, `--set KEY=VALUE` | one setting | none | May repeat |
 | `--preset NAME` | a [preset](#presets) | built-in defaults | Once only |
-| `--json` | | off | See [JSON output](#json-output) |
+| `--variant NAME` | `0.12 Fine`, `0.20 Standard`, `0.28 Draft` | none | Process variant ([Presets](#presets)) |
+| `--material NAME` | `PLA`, `PETG`, `ABS`, `ASA`, `TPU` | none | Filament preset ([Presets](#presets)) |
+| `--json` | | off | Also understood by `info`, `check`, `settings`, `convert` and `calibrate` ([JSON output](#json-output)) |
 | `--scale N` | number above 0, up to 1000 | 1 | All axes, all models |
 | `--rotate X,Y,Z` | degrees | 0,0,0 | About X, then Y, then Z |
 | `--copies N` | 1 to 200 | 1 | Of each model |
@@ -115,26 +117,40 @@ In the refusals I tried, an existing output file was left unchanged. Check the e
 With `--json`, `slice` and `calibrate` print one line on stdout. Piped through `jq`:
 
 ```console
-$ ./makoslicer slice benchy.stl -o benchy.gcode --json | jq
+$ ./makoslicer slice models/cube20.stl --variant "0.20 Standard" --material PLA -p /tmp/m1doc-test/proc.json -o /tmp/m1doc-test/cli_cube.gcode --json | jq
 {
-  "file": "benchy.gcode",
-  "bytes": 3919814,
-  "layers": 240,
-  "seconds": 2331.2,
-  "filament_mm": 3593.8,
-  "filament_g": 10.72,
+  "file": "/tmp/m1doc-test/cli_cube.gcode",
+  "bytes": 152287,
+  "layers": 100,
+  "seconds": 842.0,
+  "filament_mm": 1172.4,
+  "filament_g": 3.50,
   "ms": {
-    "read": 26.8,
-    "cut": 28.9,
-    "walls": 258.7,
-    "surfaces": 78.9,
-    "infill": 7.4,
+    "read": 0.1,
+    "cut": 0.2,
+    "walls": 0.1,
+    "surfaces": 0.2,
+    "infill": 0.2,
     "support": 0.0,
-    "order": 5.9,
-    "gcode": 21.0,
-    "slice": 401.0,
-    "all": 435.7
-  }
+    "order": 0.1,
+    "gcode": 0.4,
+    "slice": 1.4,
+    "all": 10.5
+  },
+  "cost": 0.07,
+  "filament_g_by_tool": [3.50],
+  "filament_mm_by_tool": [1172.40],
+  "by_role": {
+    "Outer wall": 83.60,
+    "Inner wall": 203.32,
+    "Sparse infill": 401.63,
+    "Solid infill": 39.28,
+    "Top surface": 11.41,
+    "Bottom surface": 17.07,
+    "Internal bridge": 19.01
+  },
+  "warnings": ["/tmp/m1doc-test/proc.json: 1 settings read, 2 not supported"],
+  "ignored_settings": ["made_up_setting", "brim_type"]
 }
 ```
 
@@ -151,8 +167,13 @@ $ ./makoslicer slice benchy.stl -o benchy.gcode --json | jq
 | `ms.gcode` | Writing the G-code text |
 | `ms.slice` | The whole slicing step, a bit more than its stages |
 | `ms.all` | Start of the command until the file is written |
+| `cost` | Estimated filament cost (from `filament_cost`) |
+| `filament_g_by_tool`, `filament_mm_by_tool` | Weight (g) and length (mm) per tool |
+| `by_role` | Estimated printing seconds per extrusion role |
+| `warnings` | Print and profile warnings (also written to stderr) |
+| `ignored_settings` | Unsupported profile key names, each listed once |
 
-On failure there is no JSON. Values per filament are only in the G-code header:
+On failure there is no JSON. Per-filament totals and cost are also written in the G-code header:
 
 ```console
 $ grep "^; filament used\|cost" two.gcode
@@ -161,6 +182,27 @@ $ grep "^; filament used\|cost" two.gcode
 ; total filament cost = 0.198
 ```
 
+`--json` is also supported on `info`, `check`, `settings`, `convert` and `calibrate` (with no kind, listing the kinds and their default ranges):
+
+```console
+$ ./makoslicer info models/cube20.stl --json
+{"objects":[{"file":"models/cube20.stl","name":"cube20","size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles":12,"closed":true,"open_edges":0}]}
+
+$ ./makoslicer settings layer_height --json
+{"settings":[{"key":"layer_height","type":"number","unit":"mm","category":"Quality","label":"Layer height","help":"Thickness of each layer, in millimetres.","default":"0.2","min":0.0100,"max":1.5000,"step":0.0100,"choices":[]},…],"total":4}
+
+$ ./makoslicer convert models/cube20.stl models/tee.stl --copies 2 -o /tmp/m1doc-test/cli_plate.3mf --json
+{"file":"/tmp/m1doc-test/cli_plate.3mf","objects":4,"triangles":80,"bytes":5992,"notes":[]}
+
+$ ./makoslicer calibrate --json
+{"kinds":[{"name":"temperature","description":"Temperature tower: one 10 mm block per nozzle temperature, from 230 to 190 C in steps of 5; look for the block where the overhang, the bridge and the posts are clean (default 230 to 190 step 5).","from":230,"to":190,"step":5},…]}
+
+$ ./makoslicer check --bed 250,250,250 /tmp/m1doc-test/cli_cube.gcode --json
+{"ok":true,"files":[{"file":"/tmp/m1doc-test/cli_cube.gcode","ok":true,"problems":[],"notes":[],"lines":6576,"layers":100,"filament_m":1.17,"max_flow_mm3s":15.00,"printed_mm":{"from":[115.21,115.21,0.20],"to":[134.79,134.79,20.00]},"nozzle_degrees":[220.00],"bed_degrees":[55.00],"bed_checked":true}]}
+```
+
+With no search text, `settings --json` returns `categories`, `printers`, `variants`, `materials`, `settings` (all 177) and `total`.
+
 ## Settings
 
 [SETTINGS.md](SETTINGS.md) lists every setting with its default and limits.
@@ -168,8 +210,10 @@ $ grep "^; filament used\|cost" two.gcode
 ### What wins
 
 1. Built-in defaults, or `--preset`.
-2. `-p` profiles in the order given.
-3. `-s` options in the order given.
+2. `--variant` (process variant).
+3. `--material` (filament preset).
+4. `-p` profiles in the order given.
+5. `-s` options in the order given.
 
 Later wins. So `-s` beats a profile wherever it stands on the command line.
 
@@ -259,7 +303,7 @@ r.gcode: 100 layers, 14 min, 4.4 g (1.46 m), sliced in 18 ms
 ```
 
 - **`inherits` is not followed.** Give the parent as an earlier `-p`, or export the whole profile.
-- **"Not supported"** counts unknown keys (`made_up_setting`, `type`, `from`) and invalid values (`brim_type`). Names are not listed. The exit code stays 0.
+- **"Not supported"** counts unknown keys (`made_up_setting`, `type`, `from`) and invalid values (`brim_type`). The text summary gives only the count; `--json` lists the key names in `ignored_settings`. The exit code stays 0.
 - `printable_area` sets the bed from the largest X and Y. It works only in profiles; with `-s` use `bed_size_x` and `bed_size_y`.
 - A list on a filament setting gives one value per filament. On other settings the first item counts.
 
@@ -279,6 +323,22 @@ if grep -qE "not supported|is not read" err.txt; then cat err.txt; exit 1; fi
 | `"Generic Klipper 350"` | 350 x 350 | 340 | Klipper |
 
 They are generic, not profiles of real printers. They also set speed and acceleration limits. `gcode_flavor` may be `marlin`, `klipper`, `reprapfirmware` or `bambu`.
+
+| `--variant` | Layer / initial (mm) | Walls | Infill | Outer / inner / infill / top speed (mm/s) |
+| --- | --- | --- | --- | --- |
+| `"0.12 Fine"` | 0.12 / 0.2 | 3 | 15% | 60 / 100 / 150 / 60 |
+| `"0.20 Standard"` | 0.2 / 0.2 | 2 | 15% | 120 / 200 / 200 / 100 |
+| `"0.28 Draft"` | 0.28 / 0.3 | 2 | 10% | 150 / 250 / 250 / 120 |
+
+| `--material` | Nozzle / bed (°C) | Density (g/cm³) | Cost (/kg) | Flow | Max vol. speed (mm³/s) |
+| --- | --- | --- | --- | --- | --- |
+| `PLA` | 220 / 55 | 1.24 | 20 | 0.98 | 15 |
+| `PETG` | 245 / 80 | 1.27 | 22 | 0.95 | 12 |
+| `ABS` | 260 / 100 | 1.04 | 24 | 0.95 | 14 |
+| `ASA` | 260 / 100 | 1.07 | 28 | 0.95 | 14 |
+| `TPU` | 230 / 45 | 1.21 | 35 | 1.0 | 3.5 |
+
+Settings are applied in this order: `--preset`, `--variant`, `--material`, `-p` profiles, `--set`.
 
 ## Start and end G-code
 
@@ -419,7 +479,7 @@ For the `tee.stl` above: no supports 53 min and 15.5 g; tree 1 h 26 min and 23.1
 ./makoslicer calibrate flow --from 0.95 --to 1.05 --step 0.05 -o flow.gcode
 ```
 
-The step is above 0; the range holds 2 to 40 values and ends on a step; the test must fit the printer's height. Without `-o` the file is `KIND.gcode`. `-p`, `-s`, `--preset` and `--json` work, so pass your profile. `--scale`, `--rotate` and `--copies` are ignored. Tests turn off supports, brim, skirt and raft. `pressure-advance` is refused for `bambu`.
+The step is above 0; the range holds 2 to 40 values and ends on a step; the test must fit the printer's height. Without `-o` the file is `KIND.gcode`. `-p`, `-s`, `--preset`, `--variant`, `--material` and `--json` work, so pass your profile or presets. With no KIND, `calibrate --json` lists the kinds and their default ranges. `--scale`, `--rotate` and `--copies` are ignored. Tests turn off supports, brim, skirt and raft. `pressure-advance` is refused for `bambu`.
 
 ## Checking the G-code
 
@@ -435,7 +495,7 @@ off.gcode: 1 layers, 0.01 m of filament, 1 mistake
 1
 ```
 
-It takes one or more G-code files, from any slicer, and exits 1 if any has a mistake. **Without `--bed` it does not check the bed size.**
+It takes one or more G-code files, from any slicer, and exits 1 if any has a mistake. Along with heating, placeholders, Z height, bed bounds (with `--bed`) and extreme temperatures, it checks for missing or zero/negative feed rates (`F`) (a missing feed rate is a note when a firmware macro precedes it), extruding while the filament is still retracted, and volumetric flow spikes above 40 mm³/s (assuming 1.75 mm filament). With `--json`, each file also reports `max_flow_mm3s`. **Without `--bed` it does not check the bed size.**
 
 ### tools/check_gcode.py
 
@@ -649,7 +709,7 @@ Messages start with `makoslicer: ` unless shown otherwise. Messages about a sett
 
 | Message | What to do |
 | --- | --- |
-| `can't read …` | Check the path. Also seen for a mistyped command, or `info --json` |
+| `can't read …` | Check the path. Also seen for a mistyped command |
 | `can't write …` | Create the folder, check permissions |
 | `… has the name of a model; G-code goes into a file such as model.gcode` | Change `-o` |
 | `the name of the file to write has to end in .3mf or .stl` | `convert` writes only these |
@@ -660,7 +720,7 @@ Messages start with `makoslicer: ` unless shown otherwise. Messages about a sett
 | `Layer height is 0.5 mm, over 80% of the 0.4 mm nozzle, …` | Lower it, or set `nozzle_diameter` |
 | `Filament 1 prints at 350 °C, over the 320 °C limit of the hot end.` | Lower the temperature |
 | `There are zero walls and zero infill, …` | Raise one |
-| `there is no printer called …` | Use a name from [Presets](#presets) |
+| `there is no printer called …` / `there is no process variant called …` / `there is no material called …` | Use a name from [Presets](#presets) |
 | `the models do not fit beside each other on the bed. …` | Fewer or smaller |
 | `The model is 400 mm tall, but the printer reaches only 250 mm.` | Scale, turn, or pick the right printer |
 | `The model reaches over the edge of the bed: …` | Smaller model, right bed size, or check the file's positions |

@@ -1,0 +1,93 @@
+/// The sessions that `makoslicer mcp` keeps from one request to the next, so that a model that was
+/// sliced before is not read, placed and cut again. The most recently used three are kept.
+namespace makoslicer
+
+/// How many sessions are kept.
+priv const MAX_CACHE: u64 = 3
+
+/// What a file looked like when it was read. Any change to it makes a different stamp.
+@derive(std.Eq)
+priv struct FileStamp { input: str, path: str, len: u64, modified_ns: i64, changed_ns: i64, inode: u64, inode_hi: u64, dev: u64 }
+
+/// Everything that decides what is on the plate: the files, how they are changed, and the bed.
+@derive(std.Eq)
+priv struct CacheKey { models: Vec<FileStamp>, scale_bits: u64, rotate: str, copies: u64, bed_x_um: i64, bed_y_um: i64 }
+
+priv struct CacheEntry { key: CacheKey, session: engine.Session, place_notes: Vec<str> }
+
+/// The kept sessions, the least recently used first.
+priv struct SessionCache { entries: Vec<CacheEntry>, hits: u64 = 0, misses: u64 = 0 }
+
+priv fn session_cache_new() -> SessionCache { SessionCache { entries: [] } }
+
+/// The stamp of a model file, or a `Stop` when it can't be read.
+priv fn stamp_of(f: str) -> FileStamp needs { std.sys.Fs } fails { makoslicer.Stop } {
+    try {
+        let resolved = std.sys.Fs.resolve(f)?
+        let st = std.sys.Fs.stat(resolved)?
+        if st.kind != .File { fail makoslicer.Stop { why: "$f is not a file" } }
+        if st.len > MAX_FILE { fail makoslicer.Stop { why: "$f is larger than 2 GB" } }
+        FileStamp { input: f.clone(), path: resolved, len: st.len, modified_ns: st.modified.ns, changed_ns: st.changed.ns, inode: st.inode, inode_hi: st.inode_hi, dev: st.dev }
+    } catch {
+        std.sys.IoError { .. } => fail makoslicer.Stop { why: "can't read $f" },
+        makoslicer.Stop { why } => fail makoslicer.Stop { why },
+    }
+}
+
+priv fn key_of(a: SliceArgs, s: conf.Settings) -> CacheKey needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let models: Vec<FileStamp> = []
+    for f in a.models { models.push(stamp_of(f)?) }
+    CacheKey { models, scale_bits: (a.scale ?? 1.0).to_bits(), rotate: (a.rotate ?? "").clone(), copies: a.copies ?? 1, bed_x_um: conf.um(s.bed_size_x), bed_y_um: conf.um(s.bed_size_y) }
+}
+
+priv fn find_entry(entries: [CacheEntry], key: CacheKey) -> Option<u64> {
+    for i in 0..entries.len() { if entries[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Makes entry `idx` the most recently used one. Sessions are moved, never copied.
+priv fn make_newest(mut cache: SessionCache, idx: u64) {
+    let old = std.mem.take(mut cache.entries)
+    let kept: Vec<CacheEntry> = []
+    let hot: Vec<CacheEntry> = []
+    let at: u64 = 0
+    for e in move old {
+        if at == idx { hot.push(move e) } else { kept.push(move e) }
+        at += 1
+    }
+    for e in move hot { kept.push(move e) }
+    cache.entries = move kept
+}
+
+/// Drops the least recently used entry.
+priv fn drop_oldest(mut cache: SessionCache) {
+    let old = std.mem.take(mut cache.entries)
+    let kept: Vec<CacheEntry> = []
+    let at: u64 = 0
+    for e in move old {
+        if at > 0 { kept.push(move e) }
+        at += 1
+    }
+    cache.entries = move kept
+}
+
+/// The place in `cache.entries` of the session for these options, made when there is none. Notes
+/// about the placing go to `notes`, as for a first run. A bad option fails before any file is read.
+priv fn cache_slot(mut cache: SessionCache, a: SliceArgs, s: conf.Settings, mut notes: Vec<str>) -> u64 needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let _ = transform_from(a)?
+    let _ = check_copies(a)?
+    let key = key_of(a, s)?
+    if find_entry(cache.entries, key) is .Some(idx) {
+        cache.hits += 1
+        for n in cache.entries[idx].place_notes { notes.push(n.clone()) }
+        make_newest(mut cache, idx)
+        return cache.entries.len() - 1
+    }
+    cache.misses += 1
+    let place_notes: Vec<str> = []
+    let scene = scene_from(a, s, mut place_notes)?
+    for n in place_notes { notes.push(n.clone()) }
+    if cache.entries.len() >= MAX_CACHE { drop_oldest(mut cache) }
+    cache.entries.push(CacheEntry { key: move key, session: engine.Session.new(move scene), place_notes: move place_notes })
+    cache.entries.len() - 1
+}

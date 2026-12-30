@@ -1,5 +1,6 @@
-/// Three printers of our own, and the process variants that apply to any of them. The values are
-/// plausible for common desktop printers; the process variants change layers, walls and speeds.
+/// Three printers of our own, the process variants and the built-in materials that apply to any of
+/// them. The values are plausible for common desktop printers and filaments; the process variants
+/// change layers, walls and speeds, and the materials change filament, temperature and cooling.
 namespace conf
 
 /// The printers, each with its name and its settings.
@@ -83,10 +84,29 @@ priv fn conf.klipper_350() -> conf.Settings {
     }
 }
 
+/// The built-in process variant names, from finest to fastest.
+pub fn conf.variants() -> Vec<str> {
+    ["0.12 Fine", "0.20 Standard", "0.28 Draft"]
+}
+
+/// The built-in material preset names.
+pub fn conf.materials() -> Vec<str> {
+    ["PLA", "PETG", "ABS", "ASA", "TPU"]
+}
+
 /// Applies a process variant to a printer's settings: "0.12 Fine", "0.20 Standard" or "0.28 Draft".
 /// Any other name fails with Unknown.
 pub fn conf.variant(mut s: conf.Settings, name: str) fails { conf.Unknown, conf.BadValue } {
     let .Some(pairs) = conf.process_values(name) else { fail conf.Unknown { key: name.clone() } }
+    for i in 0..pairs.len() {
+        s.set(pairs[i].0, pairs[i].1)?
+    }
+}
+
+/// Applies a built-in material preset to settings: "PLA", "PETG", "ABS", "ASA" or "TPU".
+/// Any other name fails with Unknown.
+pub fn conf.material(mut s: conf.Settings, name: str) fails { conf.Unknown, conf.BadValue } {
+    let .Some(pairs) = conf.material_values(name) else { fail conf.Unknown { key: name.clone() } }
     for i in 0..pairs.len() {
         s.set(pairs[i].0, pairs[i].1)?
     }
@@ -130,6 +150,103 @@ priv fn conf.process_values(name: str) -> Option<Vec<(str, str)>> {
             ("inner_wall_speed", "250"),
             ("sparse_infill_speed", "250"),
             ("top_surface_speed", "120"),
+        ]),
+        _ => .None,
+    }
+}
+
+/// The key and value pairs that a built-in material preset sets.
+priv fn conf.material_values(name: str) -> Option<Vec<(str, str)>> {
+    match name {
+        "PLA" => .Some([
+            ("filament_type", "PLA"),
+            ("filament_density", "1.24"),
+            ("filament_cost", "20"),
+            ("filament_flow_ratio", "0.98"),
+            ("filament_max_volumetric_speed", "15"),
+            ("nozzle_temperature", "220"),
+            ("nozzle_temperature_initial_layer", "220"),
+            ("hot_plate_temp", "55"),
+            ("hot_plate_temp_initial_layer", "55"),
+            ("fan_min_speed", "60"),
+            ("fan_max_speed", "100"),
+            ("overhang_fan_speed", "100"),
+            ("close_fan_the_first_x_layers", "1"),
+            ("fan_cooling_layer_time", "80"),
+            ("slow_down_layer_time", "8"),
+            ("slow_down_min_speed", "20"),
+        ]),
+        "PETG" => .Some([
+            ("filament_type", "PETG"),
+            ("filament_density", "1.27"),
+            ("filament_cost", "22"),
+            ("filament_flow_ratio", "0.95"),
+            ("filament_max_volumetric_speed", "12"),
+            ("nozzle_temperature", "245"),
+            ("nozzle_temperature_initial_layer", "245"),
+            ("hot_plate_temp", "80"),
+            ("hot_plate_temp_initial_layer", "80"),
+            ("fan_min_speed", "20"),
+            ("fan_max_speed", "50"),
+            ("overhang_fan_speed", "80"),
+            ("close_fan_the_first_x_layers", "3"),
+            ("fan_cooling_layer_time", "40"),
+            ("slow_down_layer_time", "10"),
+            ("slow_down_min_speed", "20"),
+        ]),
+        "ABS" => .Some([
+            ("filament_type", "ABS"),
+            ("filament_density", "1.04"),
+            ("filament_cost", "24"),
+            ("filament_flow_ratio", "0.95"),
+            ("filament_max_volumetric_speed", "14"),
+            ("nozzle_temperature", "260"),
+            ("nozzle_temperature_initial_layer", "260"),
+            ("hot_plate_temp", "100"),
+            ("hot_plate_temp_initial_layer", "100"),
+            ("fan_min_speed", "0"),
+            ("fan_max_speed", "30"),
+            ("overhang_fan_speed", "60"),
+            ("close_fan_the_first_x_layers", "3"),
+            ("fan_cooling_layer_time", "30"),
+            ("slow_down_layer_time", "12"),
+            ("slow_down_min_speed", "20"),
+        ]),
+        "ASA" => .Some([
+            ("filament_type", "ASA"),
+            ("filament_density", "1.07"),
+            ("filament_cost", "28"),
+            ("filament_flow_ratio", "0.95"),
+            ("filament_max_volumetric_speed", "14"),
+            ("nozzle_temperature", "260"),
+            ("nozzle_temperature_initial_layer", "260"),
+            ("hot_plate_temp", "100"),
+            ("hot_plate_temp_initial_layer", "100"),
+            ("fan_min_speed", "0"),
+            ("fan_max_speed", "30"),
+            ("overhang_fan_speed", "60"),
+            ("close_fan_the_first_x_layers", "3"),
+            ("fan_cooling_layer_time", "30"),
+            ("slow_down_layer_time", "12"),
+            ("slow_down_min_speed", "20"),
+        ]),
+        "TPU" => .Some([
+            ("filament_type", "TPU"),
+            ("filament_density", "1.21"),
+            ("filament_cost", "35"),
+            ("filament_flow_ratio", "1.0"),
+            ("filament_max_volumetric_speed", "3.5"),
+            ("nozzle_temperature", "230"),
+            ("nozzle_temperature_initial_layer", "230"),
+            ("hot_plate_temp", "45"),
+            ("hot_plate_temp_initial_layer", "45"),
+            ("fan_min_speed", "50"),
+            ("fan_max_speed", "100"),
+            ("overhang_fan_speed", "100"),
+            ("close_fan_the_first_x_layers", "1"),
+            ("fan_cooling_layer_time", "60"),
+            ("slow_down_layer_time", "10"),
+            ("slow_down_min_speed", "15"),
         ]),
         _ => .None,
     }

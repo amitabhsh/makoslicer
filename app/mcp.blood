@@ -1,19 +1,21 @@
 /// The Model Context Protocol over standard input and output, one JSON message to a line. Clients of
 /// the 2026-07-28 version name their version with every request; older ones start with `initialize`.
-/// Both are served, and nothing is kept between requests.
+/// Both are served. The scenes of the last few slices are kept between requests, so that the next
+/// request for the same models and placing does not read, place and cut them again.
 namespace makoslicer
 
 priv const MODERN: str = "2026-07-28"
 priv const OLDER: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
 priv const SERVER: str = "{\"name\":\"makoslicer\",\"title\":\"MakoSlicer\",\"version\":\"0.1.0\"}"
-priv const HOW_TO: str = "MakoSlicer turns 3D models (STL, 3MF, OBJ) into G-code. Call model_info first if you don't know the model's size. Use compare_settings to weigh options: it slices in milliseconds and writes nothing. Use list_settings to find the exact name of a setting. Printer settings start from a generic Marlin printer with a 250 mm bed, so ask the user for their printer, or for their OrcaSlicer JSON profiles, before a file is meant to be printed. Pass every warning on to the user. This server never talks to a printer."
+priv const HOW_TO: str = "MakoSlicer turns 3D models (STL, 3MF, OBJ) into G-code. Call model_info first if you don't know the model's size. Use compare_settings to weigh options: it slices in milliseconds and writes nothing. Use list_settings to find the exact name of a setting, and the names of the printer presets, process variants and materials that slice, compare_settings and calibrate take. Settings apply in this order: preset, variant, material, profiles, settings. Printer settings start from a generic Marlin printer with a 250 mm bed, so ask the user for their printer, or for their OrcaSlicer JSON profiles, before a file is meant to be printed. calibrate writes a test print such as a temperature tower, and convert_model writes models as one STL or 3MF file. Pass every warning, and every ignored setting, on to the user. This server never talks to a printer."
 /// The longest request that is read.
 priv const MAX_LINE: u64 = 16_000_000
 
 /// Answers requests until the client closes the input.
-pub fn makoslicer.mcp() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn makoslicer.mcp() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let held = std.bytes.Bytes.new()
+    let cache = session_cache_new()
     // Input that was searched for the end of a line already.
     let seen: u64 = 0
     loop {
@@ -22,7 +24,7 @@ pub fn makoslicer.mcp() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fai
         let i = seen
         while i < held.len() {
             if held.view_of()[i] == '\n' {
-                if makoslicer.answer_line(held.view_of()[from..i]) is .Some(reply) { std.sys.Stdio.write_out("$reply\n")? }
+                if answer_line_cached(held.view_of()[from..i], mut cache) is .Some(reply) { std.sys.Stdio.write_out("$reply\n")? }
                 from = i + 1
             }
             i += 1
@@ -59,8 +61,14 @@ priv fn text_member(v: std.json.Value, key: str) -> Option<str> {
     .None
 }
 
-/// The reply to one message, or none when it asks for no reply.
-pub fn makoslicer.answer_line(line: [u8]) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+/// The reply to one message, or none when it asks for no reply. Nothing is kept for the next one.
+pub fn makoslicer.answer_line(line: [u8]) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let cache = session_cache_new()
+    answer_line_cached(line, mut cache)
+}
+
+/// The reply to one message, slicing with the sessions that `cache` holds.
+priv fn answer_line_cached(line: [u8], mut cache: SessionCache) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
     let blank = for c in line { if c != ' ' && c != '\r' && c != '\t' { break false } } else { true }
     if blank { return .None }
     let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return .Some(failure("null", -32700, "That is not JSON.")) }
@@ -98,7 +106,7 @@ pub fn makoslicer.answer_line(line: [u8]) -> Option<str> needs { std.sys.Fs, std
             let args = member(params, "arguments") ?? nothing()
             if !makoslicer.has_tool(tool) { return .Some(failure(id, -32602, "There is no tool called $tool.")) }
             try {
-                let json = makoslicer.call_tool(tool, args)?
+                let json = call_tool_cached(tool, args, mut cache)?
                 "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(json.clone())}}],\"structuredContent\":$json,\"isError\":false"
             } catch {
                 makoslicer.Stop { why } => "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(why)}}],\"isError\":true",

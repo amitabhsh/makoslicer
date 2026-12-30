@@ -1,0 +1,257 @@
+namespace makoslicer
+
+priv fn problems_with(r: makoslicer.Review, part: str) -> u64 {
+    let n: u64 = 0
+    for p in r.problems { if p.contains(part) { n += 1 } }
+    n
+}
+
+priv fn notes_with(r: makoslicer.Review, part: str) -> u64 {
+    let n: u64 = 0
+    for p in r.notes { if p.contains(part) { n += 1 } }
+    n
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.01 }
+
+/// Relative extrusion, nozzle heated, and the first layer reached, with `F1200` already given.
+priv const HEAD: str = "M83\nM109 S200\nG1 X50 Y50 Z.2 F1200\n"
+
+/// The same with absolute extrusion.
+priv const HEAD_ABS: str = "M82\nM109 S200\nG1 X50 Y50 Z.2 F1200\n"
+
+test "a file that sets F, retracts properly and flows gently is clean" {
+    let r = seen("${HEAD}G1 X60 E.5\nG1 E-.8 F2400\nG1 X80 Y50 F6000\nG1 E.8 F2400\nG1 X90 E.5 F1200\n")
+    assert r.problems.is_empty() && r.notes.is_empty()
+    assert r.layers == 1 && near(r.filament_mm, 1.0)
+}
+
+test "an extruding move before any F is a mistake" {
+    let r = seen("M83\nM109 S200\nG1 X10 Y10 Z.2 E1\nG1 X20 E1\n")
+    assert problems_with(r, "2 extruding moves have no feed rate (F)") == 1
+    assert r.problems.len() == 1
+}
+
+test "a travel move before any F is not a mistake" {
+    let r = seen("M83\nM109 S200\nG1 X10 Y10 Z.2\nG1 X20 E1 F1200\n")
+    assert r.problems.is_empty()
+}
+
+test "an F given on the extruding line itself counts" {
+    let r = seen("M83\nM109 S200\nG1 X10 Y10 Z.2\nG0 X20 E1 F1200\n")
+    assert r.problems.is_empty()
+}
+
+test "an F given on a travel move holds for later extrusion" {
+    let r = seen("M83\nM109 S200\nG0 X10 Y10 Z.2 F6000\nG1 X20 E.2\nG2 X30 Y10 I5 J0 E.2\n")
+    assert r.problems.is_empty()
+}
+
+test "F0 on an extruding move is a mistake" {
+    let r = seen("M83\nM109 S200\nG1 X10 Y10 Z.2 F1200\nG1 X20 E1 F0\nG1 X30 E1\n")
+    assert problems_with(r, "2 extruding moves have a zero or negative feed rate (F)") == 1
+    assert problems_with(r, "no feed rate") == 0
+}
+
+test "a negative F on an extruding move is a mistake" {
+    let r = seen("M83\nM109 S200\nG1 X10 Y10 Z.2 F1200\nG1 X20 E1 F-1200\n")
+    assert problems_with(r, "1 extruding moves have a zero or negative feed rate (F)") == 1
+}
+
+test "a later good F ends the zero feed" {
+    let r = seen("M83\nM109 S200\nG1 X10 Y10 Z.2 F0\nG1 X20 E1 F1200\n")
+    assert r.problems.is_empty()
+}
+
+test "a macro that may set F only earns a note for a missing F" {
+    let r = seen("PRINT_START EXTRUDER=220\nM83\nG1 X5 Y5 Z.2 E1\n")
+    assert r.problems.is_empty()
+    assert notes_with(r, "1 extruding moves come before any feed rate (F)") == 1
+}
+
+test "a zero F is a mistake even when a macro is in the file" {
+    let r = seen("PRINT_START EXTRUDER=220\nM83\nG1 X5 Y5 Z.2 E1 F0\n")
+    assert problems_with(r, "zero or negative feed rate") == 1
+}
+
+test "extruding while the filament is still pulled back is a mistake in absolute E" {
+    let r = seen("${HEAD_ABS}G1 E-.8 F2400\nG1 X60 Y50 E-.4 F1200\n")
+    assert problems_with(r, "1 extruding moves started while the filament was still retracted") == 1
+}
+
+test "recovering the retraction and printing in one absolute move is fine" {
+    let r = seen("${HEAD_ABS}G1 E-.8 F2400\nG1 X60 Y50 E.8 F1200\n")
+    assert problems_with(r, "retracted") == 0 && r.problems.is_empty()
+    assert near(r.filament_mm, 0.8) && r.layers == 1
+}
+
+test "recovering the retraction and printing in one relative move is fine" {
+    let r = seen("${HEAD}G1 E-.8 F2400\nG1 X60 E1.3 F1200\n")
+    assert r.problems.is_empty() && near(r.filament_mm, 0.5)
+}
+
+test "a pure deretract is not printing and not a mistake" {
+    let r = seen("${HEAD}G1 E-.8 F2400\nG1 E.8 F2400\n")
+    assert problems_with(r, "retracted") == 0
+    assert problems_with(r, "Nothing is printed") == 1
+}
+
+test "a half deretract on a move is a mistake in relative E" {
+    let r = seen("${HEAD}G1 E-.8 F2400\nG1 X60 E.4 F1200\n")
+    assert problems_with(r, "1 extruding moves started while the filament was still retracted") == 1
+}
+
+test "a half deretract that is only a deretract is not a mistake" {
+    let r = seen("${HEAD}G1 E-.8 F2400\nG1 E.4 F2400\nG1 E.4 F2400\nG1 X60 E.5 F1200\n")
+    assert r.problems.is_empty()
+}
+
+test "a retraction that moves the head is not a printing move" {
+    let r = seen("${HEAD}G1 X55 E-.8 F2400\nG1 X60 E.8 F2400\n")
+    assert problems_with(r, "retracted") == 0
+    assert problems_with(r, "Nothing is printed") == 1
+}
+
+test "each tool owes its own retraction" {
+    let r = seen("${HEAD}T0\nG1 E-.8 F2400\nT1\nG1 X60 E.5 F1200\n")
+    assert r.problems.is_empty()
+    assert r.tools.len() == 2
+}
+
+test "the debt of a tool comes back when it is taken up again" {
+    let r = seen("${HEAD}T0\nG1 E-.8 F2400\nT1\nG1 E-.5 F2400\nT0\nG1 X60 E.4 F1200\n")
+    assert problems_with(r, "1 extruding moves started while the filament was still retracted") == 1
+}
+
+test "the other tool's debt is kept apart and paid in full" {
+    let r = seen("${HEAD}T0\nG1 E-.8 F2400\nT1\nG1 E-.5 F2400\nT0\nG1 E.8 F2400\nT1\nG1 X60 E1 F1200\nT0\nG1 X70 E.5 F1200\n")
+    assert r.problems.is_empty()
+}
+
+test "G92 E does not forgive a retraction" {
+    let r = seen("${HEAD_ABS}G1 E-.8 F2400\nG92 E0\nG1 X60 Y50 E.4 F1200\n")
+    assert problems_with(r, "retracted") == 1
+}
+
+test "after G92 E a full recovery still counts" {
+    let r = seen("${HEAD_ABS}G1 E-.8 F2400\nG92 E0\nG1 X60 Y50 E1.3 F1200\n")
+    assert r.problems.is_empty() && near(r.filament_mm, 0.5)
+}
+
+test "a full circle printed while retracted is a mistake" {
+    let r = seen("${HEAD}G1 E-.8 F2400\nG3 X50 Y50 I10 J0 E.4 F1200\n")
+    assert problems_with(r, "still retracted") == 1
+}
+
+test "a flow of 39 mm3/s is accepted" {
+    let r = seen("${HEAD}G1 X60 E8 F1216\n")
+    assert r.problems.is_empty()
+    assert near(r.max_flow_mm3s, 38.998)
+}
+
+test "a flow above 40 mm3/s is rejected with the peak" {
+    let r = seen("${HEAD}G1 X60 E8 F1216\nG1 X70 E8 F1300\nG1 X80 E8 F1300\n")
+    assert problems_with(r, "2 moves exceed 40 mm3/s volumetric flow (peak 41.69 mm3/s)") == 1
+    assert near(r.max_flow_mm3s, 41.69)
+}
+
+test "the flow spike is found on a diagonal by the length of the move" {
+    let r = seen("${HEAD}G1 X80 Y90 E50 F1200\n")
+    assert near(r.max_flow_mm3s, 50.0 * 2.405281875404685 * 20.0 / 50.0)
+    assert problems_with(r, "exceed 40 mm3/s") == 1
+}
+
+test "a half circle does not spike the flow that its chord would" {
+    let r = seen("${HEAD}G2 X70 Y50 I10 J0 E7.8 F3000\n")
+    assert r.problems.is_empty()
+    assert near(r.max_flow_mm3s, 29.86)
+}
+
+test "a half circle that is too fast is still caught" {
+    let r = seen("${HEAD}G2 X70 Y50 I10 J0 E11 F3000\n")
+    assert problems_with(r, "1 moves exceed 40 mm3/s volumetric flow (peak 42.11 mm3/s)") == 1
+}
+
+test "a full circle is measured round, not as a point" {
+    let r = seen("${HEAD}G3 X50 Y50 I10 J0 E10\n")
+    assert r.problems.is_empty()
+    assert near(r.max_flow_mm3s, 7.66) && r.layers == 1
+}
+
+test "arcs turn the way G2 and G3 say" {
+    let cw = seen("${HEAD}G2 X60 Y60 I10 J0 E3 F3000\n")
+    let ccw = seen("${HEAD}G3 X60 Y60 I10 J0 E3 F3000\n")
+    assert near(cw.max_flow_mm3s, 22.97) && near(ccw.max_flow_mm3s, 7.66)
+}
+
+test "an arc given by its radius is a short way round for a positive R and long for a negative R" {
+    let short = seen("${HEAD}G2 X60 Y60 R10 E3 F3000\n")
+    let long = seen("${HEAD}G2 X60 Y60 R-10 E3 F3000\n")
+    assert near(short.max_flow_mm3s, 22.97) && near(long.max_flow_mm3s, 7.66)
+}
+
+test "an arc with no centre or radius is taken as a line" {
+    let r = seen("${HEAD}G2 X60 Y50 E1 F1200\n")
+    assert r.problems.is_empty() && near(r.max_flow_mm3s, 2.4052818754046854 * 1.0 * 20.0 / 10.0)
+}
+
+test "a spiral arc counts its rise" {
+    let flat = seen("${HEAD}G2 X70 Y50 I10 J0 E7.8 F3000\n")
+    let rising = seen("${HEAD}G2 X70 Y50 Z10.2 I10 J0 E7.8 F3000\n")
+    assert rising.max_flow_mm3s < flat.max_flow_mm3s
+    assert near(rising.max_flow_mm3s, 2.405281875404685 * 7.8 * 50.0 / (std.f64.hypot(31.4159265, 10.0)))
+}
+
+test "a file with no extruding move has no flow" {
+    let r = seen("G1 X10 Y10 F1200\nG1 E-1\n")
+    assert r.max_flow_mm3s == 0.0 && problems_with(r, "exceed") == 0
+}
+
+test "review keeps its footing on huge, degenerate or odd motion lines" {
+    let lines = [
+        "G1 X1000000000000000000000000000000 Y0 E5 F1200",
+        "G1 X99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 E1 F1200",
+        "G2 X5 I0 J0 E1 F1200",
+        "G3 R0 X10 E1 F1200",
+        "G2 X100000 Y100000 I-1 J-1 E1 F1200",
+        "G3 X10 R1 E1 F1200",
+        "G1 X10 E1 Fnan",
+        "G1 X10 E1 F",
+        "G1 X10 E1 F-",
+        "G1 E1000000000000000000000000000000 F1200",
+        "T99999999",
+        "T0\nT1\nT0\nT1",
+    ]
+    for l in lines {
+        let r = seen("M83\nM109 S200\nG1 X1 Y1 Z.2 F1200\n$l\nG1 X2 E.1\n")
+        assert r.lines >= 5
+    }
+}
+
+test "a trailing macro does not excuse earlier cold or feedless extrusion" {
+    let r = seen("M83\nG1 X10 Y10 Z.2 E1\nEND_PRINT\n")
+    assert problems_with(r, "heat up") == 1
+    assert problems_with(r, "no feed rate") == 1
+}
+
+test "degenerate and huge-radius arcs fall back to chord and still check safety" {
+    // Endpoint on same ray from centre: arc_sweep is 0, must fall back to chord (10 mm) so flow is checked.
+    let same_ray = seen("M83\nM109 S200\nG1 X0 Y0 Z.2 F1200\nG2 X10 Y0 I-1 J0 E50 F1200\n")
+    assert problems_with(same_ray, "exceed") == 1 && same_ray.layers == 1
+    // Huge radius causing Inf*0 NaN in raw radius*sweep: must fall back to chord and catch F0.
+    let huge_r = "100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    let huge = seen("M83\nM109 S200\nG1 X0 Y0 Z.2\nG2 X10 Y0 I$huge_r J$huge_r E1 F0\n")
+    assert problems_with(huge, "zero or negative feed rate") == 1
+    // Slightly rounded-down R on a diagonal semicircle (chord=14.1421, chord/2=7.07107, R=7.071).
+    let semi = seen("M83\nM109 S200\nG1 X0 Y0 Z.2 F1200\nG3 X10 Y10 R7.071 E1 F3000\n")
+    assert semi.problems.is_empty()
+    assert near(semi.max_flow_mm3s, 2.405281875404685 * 1.0 * 50.0 / (7.071 * 3.141592653589793))
+}
+
+test "extreme flow and non-finite coordinates format cleanly in review_json" {
+    let big = "100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    let r = seen("M83\nM109 S200\nG1 X0 Y0 Z.2 F$big\nG1 X1 E$big\n")
+    assert problems_with(r, "exceed") == 1
+    let text = "{${review_json(r, false)}}"
+    assert text.contains("\"ok\":false") && !text.contains("NaN") && !text.contains("inf")
+}

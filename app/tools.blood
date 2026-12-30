@@ -1,34 +1,62 @@
 /// The tools that an AI assistant gets.
 namespace makoslicer
 
-priv const PLACE: str = "\"models\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"description\":\"Paths of STL, 3MF or OBJ files. Several are arranged on one bed.\"},\"preset\":{\"type\":\"string\",\"description\":\"A generic printer to start from; list_settings names them.\"},\"profiles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Paths of JSON profiles, OrcaSlicer's included: printer, process, filament.\"},\"scale\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":1000,\"description\":\"Size factor, 1 by default.\"},\"rotate\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3,\"description\":\"Degrees to turn about X, Y and Z.\"},\"copies\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"description\":\"How many of each model.\"},\"settings\":{\"type\":\"object\",\"additionalProperties\":{\"type\":[\"string\",\"number\",\"boolean\"]},\"description\":\"Settings to change, such as {\\\"layer_height\\\": 0.12, \\\"sparse_infill_density\\\": \\\"30%\\\", \\\"enable_support\\\": true}. list_settings has the names.\"}"
+/// Where the models are, as a property of a tool's input.
+priv const MODELS: str = "\"models\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"description\":\"Paths of STL, 3MF or OBJ files. Several are arranged on one bed.\"}"
+
+/// What the settings start from, in the order that they are applied: printer, variant, material, profiles, own changes.
+priv const SETUP: str = "\"preset\":{\"type\":\"string\",\"description\":\"A generic printer to start from; list_settings names them.\"},\"variant\":{\"type\":\"string\",\"description\":\"A process variant (layer height, walls, infill, speeds) applied on top of the printer; list_settings names them.\"},\"material\":{\"type\":\"string\",\"description\":\"A filament (temperatures, flow, cooling) applied on top of the variant; list_settings names them.\"},\"profiles\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Paths of JSON profiles, OrcaSlicer's included: printer, process, filament.\"},\"settings\":{\"type\":\"object\",\"additionalProperties\":{\"type\":[\"string\",\"number\",\"boolean\"]},\"description\":\"Settings to change, such as {\\\"layer_height\\\": 0.12, \\\"sparse_infill_density\\\": \\\"30%\\\", \\\"enable_support\\\": true}. list_settings has the names.\"}"
+
+/// How the models are turned, scaled and copied.
+priv const LAYOUT: str = "\"scale\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":1000,\"description\":\"Size factor, 1 by default.\"},\"rotate\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3,\"description\":\"Degrees to turn about X, Y and Z.\"},\"copies\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"description\":\"How many of each model.\"}"
+
+/// The properties that every tool that slices models takes.
+priv const PLACE: str = "$MODELS,$SETUP,$LAYOUT"
 
 priv const LOOKS: str = "\"annotations\":{\"readOnlyHint\":true,\"openWorldHint\":false}"
 
-priv const TOOLS: [str; 5] = ["slice", "compare_settings", "list_settings", "model_info", "check_gcode"]
+/// Tools that write a file, and may replace one when told to.
+priv const WRITES: str = "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":true,\"openWorldHint\":false}"
+
+priv const TOOLS: [str; 7] = ["slice", "compare_settings", "list_settings", "model_info", "check_gcode", "calibrate", "convert_model"]
 
 /// The answer to `tools/list`, always in the same order.
 pub fn makoslicer.tool_list() -> str {
+    let kinds = std.text.join([ "${k.0}: ${k.2}" for k in calib.kinds() ], " ")
+    let names = list_of([k.0.clone() for k in calib.kinds()])
+    let about = "Writes the G-code of a test print that shows which value of one setting is best. Gives the print time, filament and warnings. The kinds are: $kinds"
     let list: Vec<str> = [
-        "{\"name\":\"slice\",\"title\":\"Slice a model\",\"description\":\"Slices 3D models and writes the G-code file that a 3D printer runs. Gives the print time, filament and warnings.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"output\":{\"type\":\"string\",\"description\":\"Path of the G-code file to write, ending in .gcode.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"}},\"required\":[\"models\",\"output\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":true,\"openWorldHint\":false}}",
+        "{\"name\":\"slice\",\"title\":\"Slice a model\",\"description\":\"Slices 3D models and writes the G-code file that a 3D printer runs. Gives the print time, filament and warnings.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"output\":{\"type\":\"string\",\"description\":\"Path of the G-code file to write, ending in .gcode.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"}},\"required\":[\"models\",\"output\"],\"additionalProperties\":false},$WRITES}",
         "{\"name\":\"compare_settings\",\"title\":\"Compare settings\",\"description\":\"Slices the same models with up to 100 variants of the settings and gives time, filament and warnings for each. Writes no files.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"variants\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":100,\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"settings\":{\"type\":\"object\",\"additionalProperties\":{\"type\":[\"string\",\"number\",\"boolean\"]}}},\"required\":[\"settings\"],\"additionalProperties\":false},\"description\":\"What each variant changes on top of the settings above.\"}},\"required\":[\"models\",\"variants\"],\"additionalProperties\":false},$LOOKS}",
-        "{\"name\":\"list_settings\",\"title\":\"Find settings\",\"description\":\"Finds slicing settings by words in their name or description, with their range, choices and default. Without arguments it lists the categories and the generic printers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\",\"description\":\"Words that all have to occur, such as support angle.\"},\"category\":{\"type\":\"string\"}},\"additionalProperties\":false},$LOOKS}",
+        "{\"name\":\"list_settings\",\"title\":\"Find settings\",\"description\":\"Finds slicing settings by words in their name or description, with their range, choices and default. Without arguments it lists the categories, the generic printers, the process variants and the materials.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\",\"description\":\"Words that all have to occur, such as support angle.\"},\"category\":{\"type\":\"string\"}},\"additionalProperties\":false},$LOOKS}",
         "{\"name\":\"model_info\",\"title\":\"Look at a model\",\"description\":\"Says what is in STL, 3MF or OBJ files: size, volume, triangles and whether the surface is closed.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"models\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":50}},\"required\":[\"models\"],\"additionalProperties\":false},$LOOKS}",
-        "{\"name\":\"check_gcode\",\"title\":\"Check a G-code file\",\"description\":\"Looks a G-code file from any slicer over for mistakes: lines off the bed, printing cold, placeholders left unfilled, extreme temperatures. It does not judge print quality.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"bed\":{\"type\":\"array\",\"items\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"minItems\":3,\"maxItems\":3,\"description\":\"Width, depth and height that the printer reaches, in mm. Without it the room is not checked.\"}},\"required\":[\"file\"],\"additionalProperties\":false},$LOOKS}",
+        "{\"name\":\"check_gcode\",\"title\":\"Check a G-code file\",\"description\":\"Looks a G-code file from any slicer over for mistakes: lines off the bed, printing cold, missing or zero feed rates, extruding while retracted, volumetric flow spikes above 40 mm3/s, placeholders left unfilled, extreme temperatures. It does not judge print quality.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"bed\":{\"type\":\"array\",\"items\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"minItems\":3,\"maxItems\":3,\"description\":\"Width, depth and height that the printer reaches, in mm. Without it the room is not checked.\"}},\"required\":[\"file\"],\"additionalProperties\":false},$LOOKS}",
+        "{\"name\":\"calibrate\",\"title\":\"Write a calibration print\",\"description\":${std.json.encode(about)},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":$names,\"description\":\"Which test print.\"},\"from\":{\"type\":\"number\",\"description\":\"First value to try. Each kind has a usual range.\"},\"to\":{\"type\":\"number\",\"description\":\"Last value to try.\"},\"step\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"description\":\"Difference between the values.\"},$SETUP,\"output\":{\"type\":\"string\",\"description\":\"Path of the G-code file to write, ending in .gcode.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"}},\"required\":[\"kind\",\"output\"],\"additionalProperties\":false},$WRITES}",
+        "{\"name\":\"convert_model\",\"title\":\"Convert models\",\"description\":\"Writes the models, turned, scaled and copied as asked, as one STL or 3MF file. With repair, drops degenerate or duplicate triangles and fixes winding. Gives the number of objects and triangles and the open edges before and after.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"models\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":50,\"description\":\"Paths of STL, 3MF or OBJ files.\"},\"output\":{\"type\":\"string\",\"description\":\"Path of the file to write, ending in .stl or .3mf.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"},\"repair\":{\"type\":\"boolean\",\"description\":\"Drop degenerate or duplicate triangles and unify winding on unsound meshes. False by default.\"},$LAYOUT,\"arrange\":{\"type\":\"boolean\",\"description\":\"Stand the models on the plate beside each other. True by default.\"}},\"required\":[\"models\",\"output\"],\"additionalProperties\":false},$WRITES}",
     ]
     "[${std.text.join(list, ",")}]"
 }
 
+/// Whether `name` is one of the tools that `makoslicer mcp` serves.
 pub fn makoslicer.has_tool(name: str) -> bool { is_one_of(name, TOOLS) }
 
 /// Runs a tool. The answer is a JSON object; a `Stop` is for the assistant to read and act on.
-pub fn makoslicer.call_tool(name: str, args: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+pub fn makoslicer.call_tool(name: str, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+    let cache = session_cache_new()
+    call_tool_cached(name, args, mut cache)?
+}
+
+/// Runs a tool, slicing with the sessions that `cache` holds.
+priv fn call_tool_cached(name: str, args: std.json.Value, mut cache: SessionCache) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
     match name {
-        "slice" => slice_tool(args)?,
-        "compare_settings" => compare_tool(args)?,
+        "slice" => slice_tool(args, mut cache)?,
+        "compare_settings" => compare_tool(args, mut cache)?,
         "list_settings" => settings_tool(args)?,
         "model_info" => info_tool(args)?,
-        _ => check_tool(args)?,
+        "check_gcode" => check_tool(args)?,
+        "calibrate" => calibrate_tool(args)?,
+        "convert_model" => convert_tool(args)?,
+        _ => fail makoslicer.Stop { why: "There is no tool called $name." },
     }
 }
 
@@ -97,28 +125,84 @@ priv fn named(files: [str], ends: [str], what: str) fails { makoslicer.Stop } {
 priv const MODEL_ENDS: [str; 3] = [".stl", ".3mf", ".obj"]
 priv const GCODE_ENDS: [str; 4] = [".gcode", ".gco", ".gc", ".g"]
 
-/// The options of the command line that `args` stand for.
-priv fn options_in(args: std.json.Value) -> SliceArgs fails { makoslicer.Stop } {
-    let models = texts(args, "models")?
-    if models.is_empty() { fail makoslicer.Stop { why: "models is missing: give the path of at least one STL, 3MF or OBJ file." } }
-    named(models, MODEL_ENDS, "a model")?
-    let profile = texts(args, "profiles")?
-    named(profile, [".json"], "a profile")?
-    for key in ["preset", "output"] { if member(args, key) is .Some(v) { if !(v is .Str { .. }) { fail makoslicer.Stop { why: "$key has to be a text." } } } }
-    let copies: Option<u64> = .None
+/// `p` with a leading `~/` made the home folder. Names are checked before this is called, so that
+/// a name such as `~/.zshrc` is refused for what it is before it is looked up.
+priv fn expand_home(p: str) -> str needs { std.sys.Env } fails { makoslicer.Stop } {
+    if !p.starts_with("~/") { return p.clone() }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        let start: u64 = 2
+        while start < p.len() && p.byte(start) == '/' { start += 1 }
+        return if start == p.len() { home } else { std.path.join(home, "${p[start..p.len()]}") }
+    }
+    fail makoslicer.Stop { why: "HOME is not set, so $p can't be expanded." }
+}
+
+/// The files named by `key`, whose names end in one of `ends`, with `~/` expanded.
+priv fn paths_in(args: std.json.Value, key: str, ends: [str], what: str) -> Vec<str> needs { std.sys.Env } fails { makoslicer.Stop } {
+    let found = texts(args, key)?
+    named(found, ends, what)?
+    let out: Vec<str> = []
+    for f in found { out.push(expand_home(f)?) }
+    out
+}
+
+priv fn flag(args: std.json.Value, key: str, usual: bool) -> bool fails { makoslicer.Stop } {
+    match member(args, key) { .Some(.Bool { value }) => value, .None => usual, _ => fail makoslicer.Stop { why: "$key has to be true or false." } }
+}
+
+priv fn optional_number(args: std.json.Value, key: str) -> Option<f64> fails { makoslicer.Stop } {
+    if member(args, key) is .Some(v) { return .Some(number_of(v, key)?) }
+    .None
+}
+
+/// The file that a tool writes: a full name that ends in one of `ends`, which does not exist yet
+/// unless `overwrite` is true.
+priv fn output_in(args: std.json.Value, ends: [str], what: str) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+    if member(args, "output") is .Some(v) { if !(v is .Str { .. }) { fail makoslicer.Stop { why: "output has to be a text." } } }
+    let .Some(raw) = text_member(args, "output") else { fail makoslicer.Stop { why: "output is missing: give the path of $what file to write." } }
+    named([raw.clone()], ends, what)?
+    let file = expand_home(raw)?
+    let replace = flag(args, "overwrite", false)?
+    let there = try { let _ = std.sys.Fs.stat(file)?; true } catch { std.sys.IoError { .. } => false }
+    if there && !replace { fail makoslicer.Stop { why: "$file exists already. Choose another name, or set overwrite to true if the user wants it replaced." } }
+    file
+}
+
+/// Options that read no file and place no model.
+priv fn blank_args(move models: Vec<str>) -> SliceArgs {
+    SliceArgs { models, output: .None, profile: [], set: [], preset: .None, variant: .None, material: .None, json: true, port: .None, scale: .None, rotate: .None, copies: .None, from: .None, to: .None, step: .None }
+}
+
+/// The options that choose the settings: printer, variant, material, profiles and changes.
+priv fn setup_in(args: std.json.Value, move models: Vec<str>) -> SliceArgs needs { std.sys.Env } fails { makoslicer.Stop } {
+    let a = blank_args(move models)
+    a.profile = paths_in(args, "profiles", [".json"], "a profile")?
+    for key in ["preset", "variant", "material"] { if member(args, key) is .Some(v) { if !(v is .Str { .. }) { fail makoslicer.Stop { why: "$key has to be a text." } } } }
+    a.set = pairs(member(args, "settings"))?
+    a.preset = text_member(args, "preset")
+    a.variant = text_member(args, "variant")
+    a.material = text_member(args, "material")
+    a
+}
+
+/// `scale`, `rotate` and `copies`, put into `a`.
+priv fn layout_in(args: std.json.Value, mut a: SliceArgs) fails { makoslicer.Stop } {
     if member(args, "copies") is .Some(v) {
         let n = number_of(v, "copies")?
         if !(n >= 1.0 && n <= 200.0) || n != n.trunc() { fail makoslicer.Stop { why: "copies takes a whole number from 1 to 200." } }
-        copies = .Some(n.to_u64())
+        a.copies = .Some(n.to_u64())
     }
-    let scale: Option<f64> = .None
-    if member(args, "scale") is .Some(v) { scale = .Some(number_of(v, "scale")?) }
-    let rotate: Option<str> = .None
-    if numbers_of(args, "rotate")? is .Some(r) { rotate = .Some("${r[0]},${r[1]},${r[2]}") }
-    SliceArgs {
-        models, profile, set: pairs(member(args, "settings"))?, preset: text_member(args, "preset"), output: text_member(args, "output"),
-        json: true, port: .None, scale, rotate, copies, from: .None, to: .None, step: .None,
-    }
+    a.scale = optional_number(args, "scale")?
+    if numbers_of(args, "rotate")? is .Some(r) { a.rotate = .Some("${r[0]},${r[1]},${r[2]}") }
+}
+
+/// The options of the command line that `args` stand for.
+priv fn options_in(args: std.json.Value) -> SliceArgs needs { std.sys.Env } fails { makoslicer.Stop } {
+    let models = paths_in(args, "models", MODEL_ENDS, "a model")?
+    if models.is_empty() { fail makoslicer.Stop { why: "models is missing: give the path of at least one STL, 3MF or OBJ file." } }
+    let a = setup_in(args, move models)?
+    layout_in(args, mut a)?
+    a
 }
 
 /// What came of slicing, as members of an object.
@@ -129,55 +213,63 @@ priv fn outcome(made: engine.Sliced, notes: [str]) -> str {
     for f in st.filament_mm { length += f }
     let all: Vec<str> = [n.clone() for n in notes]
     for w in made.warnings { all.push(w.clone()) }
-    "\"print_seconds\":${makoslicer.fixed(st.seconds, 0)},\"print_time\":\"${makoslicer.clock(st.seconds)}\",\"filament_g\":${two(grams)},\"filament_m\":${two(length / 1000.0)},\"layers\":${st.layers},\"warnings\":${list_of(all)}"
+    "\"print_seconds\":${makoslicer.fixed(st.seconds, 0)},\"print_time\":\"${makoslicer.clock(st.seconds)}\",\"filament_g\":${two(grams)},\"filament_m\":${two(length / 1000.0)},\"layers\":${st.layers},${stats_json(st)},\"warnings\":${list_of(all)}"
 }
 
-priv fn slice_tool(args: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
-    only(args, ["models", "preset", "profiles", "scale", "rotate", "copies", "settings", "output", "overwrite"])?
-    let a = options_in(args)?
-    let .Some(file) = a.output else { fail makoslicer.Stop { why: "output is missing: give the path of the G-code file to write." } }
-    named([file.clone()], GCODE_ENDS, "a G-code")?
-    let replace = match member(args, "overwrite") { .Some(.Bool { value }) => value, .None => false, _ => fail makoslicer.Stop { why: "overwrite has to be true or false." } }
-    let there = try { let _ = std.sys.Fs.stat(file)?; true } catch { std.sys.IoError { .. } => false }
-    if there && !replace { fail makoslicer.Stop { why: "$file exists already. Choose another name, or set overwrite to true if the user wants it replaced." } }
-    let begin = std.perf.now_ns()
-    let notes: Vec<str> = []
-    let s = settings_from(a, mut notes)?
-    let session = engine.Session.new(scene_from(a, s, mut notes)?)
-    let made = session.slice(s, false) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
-    let said = outcome(made, notes)
-    let engine.Sliced { out, .. } = move made
-    let gcode.Out { text, .. } = move out
+/// Checks `text`, the G-code of `s`, writes it to `file` and gives the full name of the file.
+priv fn write_checked(text: Vec<u8>, s: conf.Settings, file: str) -> str needs { std.sys.Fs } fails { makoslicer.Stop } {
     let r = makoslicer.review(text, (s.bed_size_x, s.bed_size_y, s.printable_height))
     if !r.problems.is_empty() { fail makoslicer.Stop { why: "The G-code did not pass its own check, so no file was written: ${std.text.join(r.problems, " ")}" } }
     save(file, text) catch { makoslicer.Stop { why } => fail makoslicer.Stop { why: "$why; does its folder exist?" } }
-    let where_ = std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => file.clone() }
-    "{\"file\":${std.json.encode(where_)},$said,\"slicing_ms\":${makoslicer.fixed((std.perf.now_ns() - begin).to_f64() / 1.0e6, 0)}}"
+    std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => file.clone() }
 }
 
-priv fn compare_tool(args: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
-    only(args, ["models", "preset", "profiles", "scale", "rotate", "copies", "settings", "variants"])?
+priv fn ms_since(begin: u64) -> str { makoslicer.fixed((std.perf.now_ns() - begin).to_f64() / 1.0e6, 0) }
+
+priv fn slice_tool(args: std.json.Value, mut cache: SessionCache) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+    only(args, ["models", "preset", "variant", "material", "profiles", "scale", "rotate", "copies", "settings", "output", "overwrite"])?
+    let a = options_in(args)?
+    let file = output_in(args, GCODE_ENDS, "a G-code")?
+    let begin = std.perf.now_ns()
+    let notes: Vec<str> = []
+    let ignored: Vec<str> = []
+    let s = settings_from(a, mut notes, mut ignored)?
+    let slot = cache_slot(mut cache, a, s, mut notes)?
+    let made = cache.entries[slot].session.slice(s, true) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
+    let said = outcome(made, notes)
+    let engine.Sliced { out, .. } = move made
+    let gcode.Out { text, .. } = move out
+    let where_ = write_checked(text, s, file)?
+    "{\"file\":${std.json.encode(where_)},$said,\"ignored_settings\":${list_of(ignored)},\"slicing_ms\":${ms_since(begin)}}"
+}
+
+priv fn compare_tool(args: std.json.Value, mut cache: SessionCache) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+    only(args, ["models", "preset", "variant", "material", "profiles", "scale", "rotate", "copies", "settings", "variants"])?
     let a = options_in(args)?
     let .Some(.List { items }) = member(args, "variants") else { fail makoslicer.Stop { why: "variants has to be a list of objects such as {\"name\": \"fine\", \"settings\": {\"layer_height\": 0.12}}." } }
     if items.len() == 0 || items.len() > 100 { fail makoslicer.Stop { why: "Give 1 to 100 variants." } }
     let begin = std.perf.now_ns()
     let notes: Vec<str> = []
-    let base = settings_from(a, mut notes)?
-    let session = engine.Session.new(scene_from(a, base, mut notes)?)
+    let ignored: Vec<str> = []
+    let base = settings_from(a, mut notes, mut ignored)?
+    let slot = cache_slot(mut cache, a, base, mut notes)?
     let rows: Vec<str> = []
     for i in 0..items.len() {
         only(items[i], ["name", "settings"])?
-        let changes = pairs(member(items[i], "settings"))?
+        if member(items[i], "name") is .Some(v) { if !(v is .Str { .. }) { fail makoslicer.Stop { why: "name has to be a text." } } }
+        let raw_settings = member(items[i], "settings")
+        if raw_settings is .None { fail makoslicer.Stop { why: "settings is missing on a variant." } }
+        let changes = pairs(raw_settings)?
         let label = text_member(items[i], "name") ?? (if changes.is_empty() { "unchanged" } else { std.text.join(changes, ", ") })
         let row = try {
             let s = changed(base, changes)?
             // The stages that a variant shares with the one before are not done again.
-            let made = session.slice(s, true) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
+            let made = cache.entries[slot].session.slice(s, true) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
             outcome(made, [])
         } catch { makoslicer.Stop { why } => "\"error\":${std.json.encode(why)}" }
         rows.push("{\"name\":${std.json.encode(label)},$row}")
     }
-    "{\"variants\":[${std.text.join(rows, ",")}],\"notes\":${list_of(notes)},\"slicing_ms\":${makoslicer.fixed((std.perf.now_ns() - begin).to_f64() / 1.0e6, 0)}}"
+    "{\"variants\":[${std.text.join(rows, ",")}],\"notes\":${list_of(notes)},\"ignored_settings\":${list_of(ignored)},\"slicing_ms\":${ms_since(begin)}}"
 }
 
 /// `base` with KEY=VALUE changes.
@@ -189,6 +281,7 @@ priv fn changed(base: conf.Settings, changes: [str]) -> conf.Settings fails { ma
 
 priv fn settings_tool(args: std.json.Value) -> str fails { makoslicer.Stop } {
     only(args, ["search", "category"])?
+    for key in ["search", "category"] { if member(args, key) is .Some(v) { if !(v is .Str { .. }) { fail makoslicer.Stop { why: "$key has to be a text." } } } }
     let words: Vec<str> = []
     for w in std.text.ascii_lower_str(text_member(args, "search") ?? "").split(" ") { if !w.is_empty() { words.push("$w") } }
     let wanted = std.text.ascii_lower_str(text_member(args, "category") ?? "")
@@ -205,39 +298,109 @@ priv fn settings_tool(args: std.json.Value) -> str fails { makoslicer.Stop } {
         if found.len() < 40 { found.push(key_json(k)) }
     }
     if words.is_empty() && wanted.is_empty() {
-        return "{\"categories\":${list_of(groups)},\"printers\":${list_of([p.0.clone() for p in conf.presets()])},\"total\":$total}"
+        return "{\"categories\":${list_of(groups)},\"printers\":${list_of([p.0.clone() for p in conf.presets()])},\"variants\":${list_of(conf.variants())},\"materials\":${list_of(conf.materials())},\"total\":$total}"
     }
     if total == 0 { fail makoslicer.Stop { why: "No setting matches. Try fewer words, or one of the categories: ${std.text.join(groups, ", ")}." } }
     "{\"settings\":[${std.text.join(found, ",")}],\"total\":$total}"
 }
 
-priv fn info_tool(args: std.json.Value) -> str needs { std.sys.Fs } fails { makoslicer.Stop } {
+priv fn info_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
     only(args, ["models"])?
-    let files = texts(args, "models")?
+    let files = paths_in(args, "models", MODEL_ENDS, "a model")?
     if files.is_empty() || files.len() > 50 { fail makoslicer.Stop { why: "Give the paths of 1 to 50 models." } }
-    named(files, MODEL_ENDS, "a model")?
     let rows: Vec<str> = []
     for f in files {
-        let bytes = read_file(f)?
-        let scene = model.load(f, bytes) catch { model.BadFile { why } => fail makoslicer.Stop { why: "$f: $why" } }
-        for o in scene.objects {
-            let b = o.mesh.bounds()
-            let size = numbers([(b.max.x - b.min.x).to_f64(), (b.max.y - b.min.y).to_f64(), (b.max.z - b.min.z).to_f64()])
-            let open = o.mesh.open_edges()
-            rows.push("{\"file\":${std.json.encode(f.clone())},\"name\":${std.json.encode(o.name.clone())},\"size_mm\":$size,\"volume_cm3\":${two(o.mesh.volume() / 1000.0)},\"triangles\":${o.mesh.tris.len()},\"closed\":${open == 0},\"open_edges\":$open}")
-        }
+        let scene = load_model(f)?
+        for o in scene.objects { rows.push(object_json(f, o)) }
     }
     "{\"objects\":[${std.text.join(rows, ",")}]}"
 }
 
-priv fn check_tool(args: std.json.Value) -> str needs { std.sys.Fs } fails { makoslicer.Stop } {
+priv fn check_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
     only(args, ["file", "bed"])?
-    let .Some(file) = text_member(args, "file") else { fail makoslicer.Stop { why: "file is missing: give the path of a G-code file." } }
-    named([file.clone()], GCODE_ENDS, "a G-code")?
+    let .Some(raw) = text_member(args, "file") else { fail makoslicer.Stop { why: "file is missing: give the path of a G-code file." } }
+    named([raw.clone()], GCODE_ENDS, "a G-code")?
+    let file = expand_home(raw)?
     let bed = numbers_of(args, "bed")? ?? [0.0, 0.0, 0.0]
     if member(args, "bed") is .Some(_) && !(bed[0] > 0.0 && bed[1] > 0.0 && bed[2] > 0.0) { fail makoslicer.Stop { why: "bed takes three sizes above 0: width, depth and height in mm." } }
     let r = makoslicer.review(read_file(file)?, (bed[0], bed[1], bed[2]))
-    let empty = r.layers == 0
-    let room = if empty { "null" } else { "{\"from\":${numbers([r.lo.0, r.lo.1, r.lo.2])},\"to\":${numbers([r.hi.0, r.hi.1, r.hi.2])}}" }
-    "{\"ok\":${r.problems.is_empty()},\"problems\":${list_of(r.problems)},\"notes\":${list_of(r.notes)},\"lines\":${r.lines},\"layers\":${r.layers},\"filament_m\":${two(r.filament_mm / 1000.0)},\"printed_mm\":$room,\"nozzle_degrees\":${numbers(r.nozzle)},\"bed_degrees\":${numbers(r.bed)},\"bed_checked\":${bed[0] > 0.0}}"
+    "{${review_json(r, bed[0] > 0.0)}}"
+}
+
+/// The test print that the argument `kind` names, with its name.
+priv fn kind_in(args: std.json.Value) -> (str, calib.Kind) fails { makoslicer.Stop } {
+    let names = std.text.join([k.0.clone() for k in calib.kinds()], ", ")
+    let .Some(name) = text_member(args, "kind") else { fail makoslicer.Stop { why: "kind is missing: it is one of $names." } }
+    for k in calib.kinds() { if k.0 == name { return (k.0.clone(), k.1) } }
+    fail makoslicer.Stop { why: "there is no test print called $name; the kinds are $names." }
+}
+
+priv fn calibrate_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+    only(args, ["kind", "from", "to", "step", "preset", "variant", "material", "profiles", "settings", "output", "overwrite"])?
+    let kind = kind_in(args)?
+    let a = setup_in(args, [])?
+    let file = output_in(args, GCODE_ENDS, "a G-code")?
+    let usual = calib.usual(kind.1)
+    let (from, to, step) = (optional_number(args, "from")? ?? usual.0, optional_number(args, "to")? ?? usual.1, optional_number(args, "step")? ?? usual.2)
+    let begin = std.perf.now_ns()
+    let notes: Vec<str> = []
+    let ignored: Vec<str> = []
+    let s = settings_from(a, mut notes, mut ignored)?
+    let print = calib.make(kind.1, mut s, from, to, step) catch { calib.Bad { why } => fail makoslicer.Stop { why } }
+    let calib.Test { scene, steps } = move print
+    let _ = makoslicer.place(mut scene, s)
+    let session = engine.Session.new(move scene)
+    session.steps = move steps
+    let made = session.slice(s, false) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
+    let said = outcome(made, notes)
+    let engine.Sliced { out, .. } = move made
+    let gcode.Out { text, .. } = move out
+    let where_ = write_checked(text, s, file)?
+    "{\"file\":${std.json.encode(where_)},\"kind\":${std.json.encode(kind.0)},\"from\":${plain(from)},\"to\":${plain(to)},\"step\":${plain(step)},$said,\"ignored_settings\":${list_of(ignored)},\"slicing_ms\":${ms_since(begin)}}"
+}
+
+/// Drops degenerate or duplicate triangles and unifies winding on unsound meshes.
+priv fn convert_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+    only(args, ["models", "output", "overwrite", "repair", "scale", "rotate", "copies", "arrange"])?
+    let models = paths_in(args, "models", MODEL_ENDS, "a model")?
+    if models.is_empty() || models.len() > 50 { fail makoslicer.Stop { why: "Give the paths of 1 to 50 models." } }
+    let file = output_in(args, [".stl", ".3mf"], "a 3MF or STL")?
+    let a = blank_args(move models)
+    layout_in(args, mut a)?
+    let (repair, arrange) = (flag(args, "repair", false)?, flag(args, "arrange", true)?)
+    let change = transform_from(a)?
+    let copies = check_copies(a)?
+    let notes: Vec<str> = []
+    let objects: Vec<model.Object> = []
+    let repaired: Vec<str> = []
+    let before: u64 = 0
+    let after: u64 = 0
+    for f in a.models {
+        let loaded = load_model(f)?
+        let model.Scene { objects: more } = move loaded
+        for o in move more {
+            if change is .Some(t) {
+                let turned = o.mesh.transformed(t)
+                o.mesh = move turned
+            }
+            before += o.mesh.open_edges()
+            if repair && !o.mesh.is_sound() {
+                let fixed = o.mesh.repaired()
+                o.mesh = move fixed
+                if !repaired.contains(o.name) { repaired.push(o.name.clone()) }
+            }
+            after += o.mesh.open_edges()
+            for _ in 1..copies { objects.push(o.clone()) }
+            objects.push(move o)
+        }
+    }
+    let scene = model.Scene { objects }
+    if arrange && !makoslicer.place(mut scene, conf.Settings.default()) {
+        if copies > 1 || a.models.len() > 1 { fail makoslicer.Stop { why: "the models do not fit beside each other on the plate. Convert fewer at a time, make them smaller, or set arrange to false." } }
+        notes.push("The models do not fit on the plate; they stay where the file puts them.")
+    }
+    let bytes = if std.text.ascii_lower_str(file).ends_with(".stl") { model.write_stl(engine.joined(scene)) } else { model.write_3mf(scene) }
+    save(file, bytes) catch { makoslicer.Stop { why } => fail makoslicer.Stop { why: "$why; does its folder exist?" } }
+    let where_ = std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => file.clone() }
+    "{\"file\":${std.json.encode(where_)},\"objects\":${scene.objects.len()},\"triangles\":${triangles_in(scene)},\"bytes\":${bytes.len()},\"repaired\":${list_of(repaired)},\"open_edges_before\":$before,\"open_edges_after\":$after,\"notes\":${list_of(notes)}}"
 }

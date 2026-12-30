@@ -1,0 +1,228 @@
+namespace makoslicer
+
+/// Builds a closed axis-aligned box mesh from the origin to `(dx, dy, dz)`.
+priv fn test_box_mesh(dx: f32, dy: f32, dz: f32) -> model.Mesh {
+    let verts: Vec<model.V3> = [
+        model.v3(0.0, 0.0, 0.0),
+        model.v3(dx, 0.0, 0.0),
+        model.v3(dx, dy, 0.0),
+        model.v3(0.0, dy, 0.0),
+        model.v3(0.0, 0.0, dz),
+        model.v3(dx, 0.0, dz),
+        model.v3(dx, dy, dz),
+        model.v3(0.0, dy, dz),
+    ]
+    let t: [u32; 36] = [
+        0, 2, 1, 0, 3, 2,
+        4, 5, 6, 4, 6, 7,
+        0, 1, 5, 0, 5, 4,
+        3, 7, 6, 3, 6, 2,
+        0, 4, 7, 0, 7, 3,
+        1, 2, 6, 1, 6, 5,
+    ]
+    let tris: Vec<model.Tri> = []
+    for i in 0..12 { tris.push(model.Tri { a: t[3 * i], b: t[3 * i + 1], c: t[3 * i + 2] }) }
+    model.Mesh { verts, tris }
+}
+
+/// Writes a closed box mesh as a binary STL file inside `dir` and returns its path.
+priv fn write_box_stl(dir: std.r#test.TempDir, name: str, dx: f32, dy: f32, dz: f32) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = dir.join(name)?
+    std.sys.Fs.write(path, model.write_stl(test_box_mesh(dx, dy, dz)))?
+    path
+}
+
+/// Encodes `m` as an ASCII STL file so its byte length differs from a 12-triangle binary STL.
+priv fn box_ascii_stl(m: model.Mesh) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("solid box\n")
+    for t in m.tris {
+        out.push_str("  facet normal 0 0 0\n    outer loop\n")
+        for k in [t.a, t.b, t.c] {
+            let v = m.verts[k.to_u64()]
+            out.push_str("      vertex ${v.x} ${v.y} ${v.z}\n")
+        }
+        out.push_str("    endloop\n  endfacet\n")
+    }
+    out.push_str("endsolid box\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "session cache hits on repeated identical slice and reuses cut" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_cache")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let p = write_box_stl(dir, "cube.stl", 10.0, 10.0, 10.0)?
+            let s = conf.Settings.default()
+            let a = blank_args([p])
+            let cache = session_cache_new()
+            let notes1: Vec<str> = []
+            let slot1 = cache_slot(mut cache, a, s, mut notes1)?
+            assert cache.misses == 1 && cache.hits == 0 && cache.entries.len() == 1
+            let first = cache.entries[slot1].session.slice(s, true)?
+            assert !first.reused.contains("cut")
+            assert first.out.stats.layers == 50
+            let notes2: Vec<str> = []
+            let slot2 = cache_slot(mut cache, a, s, mut notes2)?
+            assert cache.misses == 1 && cache.hits == 1 && cache.entries.len() == 1
+            let second = cache.entries[slot2].session.slice(s, true)?
+            assert second.reused.contains("cut")
+            assert second.out.stats.layers == first.out.stats.layers
+        }
+    }
+}
+
+test "session cache promotes hits and evicts least recently used at limit 3" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pa = write_box_stl(dir, "a.stl", 10.0, 10.0, 10.0)?
+        let pb = write_box_stl(dir, "b.stl", 10.0, 10.0, 10.0)?
+        let pc = write_box_stl(dir, "c.stl", 10.0, 10.0, 10.0)?
+        let pd = write_box_stl(dir, "d.stl", 10.0, 10.0, 10.0)?
+        let s = conf.Settings.default()
+        let cache = session_cache_new()
+        let notes: Vec<str> = []
+        let _ = cache_slot(mut cache, blank_args([pa.clone()]), s, mut notes)?
+        let _ = cache_slot(mut cache, blank_args([pb.clone()]), s, mut notes)?
+        let _ = cache_slot(mut cache, blank_args([pc.clone()]), s, mut notes)?
+        assert cache.entries.len() == 3 && cache.misses == 3 && cache.hits == 0
+        // Access A: hit promotes A to MRU, so B becomes LRU.
+        let _ = cache_slot(mut cache, blank_args([pa.clone()]), s, mut notes)?
+        assert cache.entries.len() == 3 && cache.misses == 3 && cache.hits == 1
+        // Insert D: miss evicts B, keeping C, A, D.
+        let _ = cache_slot(mut cache, blank_args([pd.clone()]), s, mut notes)?
+        assert cache.entries.len() == 3 && cache.misses == 4 && cache.hits == 1
+        // Verify A and D are still cached hits before accessing evicted B.
+        let _ = cache_slot(mut cache, blank_args([pa.clone()]), s, mut notes)?
+        assert cache.entries.len() == 3 && cache.misses == 4 && cache.hits == 2
+        let _ = cache_slot(mut cache, blank_args([pd.clone()]), s, mut notes)?
+        assert cache.entries.len() == 3 && cache.misses == 4 && cache.hits == 3
+        // B was evicted, so accessing it must miss.
+        let _ = cache_slot(mut cache, blank_args([pb.clone()]), s, mut notes)?
+        assert cache.entries.len() == 3 && cache.misses == 5 && cache.hits == 3
+    }
+}
+
+test "session cache invalidates when the file changes on disk" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_cache")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let p = write_box_stl(dir, "part.stl", 10.0, 10.0, 10.0)?
+            let s = conf.Settings.default()
+            let a = blank_args([p.clone()])
+            let cache = session_cache_new()
+            let notes1: Vec<str> = []
+            let slot1 = cache_slot(mut cache, a, s, mut notes1)?
+            let first = cache.entries[slot1].session.slice(s, true)?
+            assert cache.misses == 1 && cache.hits == 0
+            assert first.out.stats.layers == 50
+            // Overwrite with a taller ASCII STL so both byte length and geometry change.
+            std.sys.Fs.write(p, box_ascii_stl(test_box_mesh(10.0, 10.0, 20.0)))?
+            let notes2: Vec<str> = []
+            let slot2 = cache_slot(mut cache, a, s, mut notes2)?
+            let second = cache.entries[slot2].session.slice(s, true)?
+            assert cache.misses == 2 && cache.hits == 0
+            assert second.out.stats.layers == 100
+            assert second.out.stats.layers != first.out.stats.layers
+        }
+    }
+}
+
+test "session cache keys include scale, rotate, copies and bed size" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = write_box_stl(dir, "cube.stl", 10.0, 10.0, 10.0)?
+        let s = conf.Settings.default()
+        let cache = session_cache_new()
+        let notes: Vec<str> = []
+        let base = blank_args([p.clone()])
+        let _ = cache_slot(mut cache, base, s, mut notes)?
+        assert cache.misses == 1 && cache.hits == 0 && cache.entries.len() == 1
+        let scaled = SliceArgs { scale: .Some(1.5), ..blank_args([p.clone()]) }
+        let _ = cache_slot(mut cache, scaled, s, mut notes)?
+        assert cache.misses == 2 && cache.hits == 0 && cache.entries.len() == 2
+        let rotated = SliceArgs { rotate: .Some("0,0,45"), ..blank_args([p.clone()]) }
+        let _ = cache_slot(mut cache, rotated, s, mut notes)?
+        assert cache.misses == 3 && cache.hits == 0 && cache.entries.len() == 3
+        let copied = SliceArgs { copies: .Some(2), ..blank_args([p.clone()]) }
+        let _ = cache_slot(mut cache, copied, s, mut notes)?
+        assert cache.misses == 4 && cache.hits == 0 && cache.entries.len() == 3
+        let wide = conf.Settings { bed_size_x: 300.0, ..s.clone() }
+        let _ = cache_slot(mut cache, copied, wide, mut notes)?
+        assert cache.misses == 5 && cache.hits == 0 && cache.entries.len() == 3
+        let deep = conf.Settings { bed_size_x: 300.0, bed_size_y: 300.0, ..s.clone() }
+        let _ = cache_slot(mut cache, copied, deep, mut notes)?
+        assert cache.misses == 6 && cache.hits == 0 && cache.entries.len() == 3
+        let _ = cache_slot(mut cache, copied, deep, mut notes)?
+        assert cache.misses == 6 && cache.hits == 1 && cache.entries.len() == 3
+    }
+}
+
+test "session cache preserves place notes on cache hit for oversized model" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = write_box_stl(dir, "big.stl", 10.0, 10.0, 10.0)?
+        let tiny = conf.Settings { bed_size_x: 5.0, bed_size_y: 5.0, ..conf.Settings.default() }
+        let a = blank_args([p])
+        let cache = session_cache_new()
+        let notes1: Vec<str> = []
+        let _ = cache_slot(mut cache, a, tiny, mut notes1)?
+        assert cache.misses == 1 && cache.hits == 0
+        assert notes1.len() == 1 && notes1[0].contains("do not fit")
+        let notes2: Vec<str> = []
+        let _ = cache_slot(mut cache, a, tiny, mut notes2)?
+        assert cache.misses == 1 && cache.hits == 1
+        assert notes2.len() == notes1.len() && notes2[0] == notes1[0]
+    }
+}
+
+test "session cache rejects invalid scale and copies before reading any file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let missing = dir.join("missing.stl")?
+        let s = conf.Settings.default()
+        let cache = session_cache_new()
+        let notes: Vec<str> = []
+        let bad_scale = SliceArgs { scale: .Some(0.0), ..blank_args([missing.clone()]) }
+        let r1 = try cache_slot(mut cache, bad_scale, s, mut notes)
+        assert r1.is_err()
+        if r1.err() is .Some(e) { assert e.why.contains("scale") }
+        let zero_copies = SliceArgs { copies: .Some(0), ..blank_args([missing.clone()]) }
+        let r2 = try cache_slot(mut cache, zero_copies, s, mut notes)
+        assert r2.is_err()
+        if r2.err() is .Some(e) { assert e.why.contains("copies") }
+        let too_many = SliceArgs { copies: .Some(201), ..blank_args([missing]) }
+        let r3 = try cache_slot(mut cache, too_many, s, mut notes)
+        assert r3.is_err()
+        if r3.err() is .Some(e) { assert e.why.contains("copies") }
+        assert cache.misses == 0 && cache.hits == 0 && cache.entries.len() == 0
+    }
+}
+
+test "session cache recovers cleanly after a refused slice" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_cache")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let p = write_box_stl(dir, "cube.stl", 10.0, 10.0, 10.0)?
+            let a = blank_args([p])
+            let s = conf.Settings.default()
+            let cache = session_cache_new()
+            let notes: Vec<str> = []
+            let slot1 = cache_slot(mut cache, a, s, mut notes)?
+            let bad = conf.Settings { printable_height: 5.0, ..s.clone() }
+            let failed = try cache.entries[slot1].session.slice(bad, true)
+            assert failed.is_err()
+            let slot2 = cache_slot(mut cache, a, s, mut notes)?
+            assert cache.hits == 1 && cache.misses == 1
+            let ok = cache.entries[slot2].session.slice(s, true)?
+            assert ok.out.stats.layers == 50
+        }
+    }
+}

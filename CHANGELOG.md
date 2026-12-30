@@ -1,5 +1,14 @@
 # Changes
 
+## Unreleased
+
+- Added MCP tools `calibrate` (self-checked before writing) and `convert_model` (with optional `repair` to drop degenerate/duplicate triangles and unify winding on unsound meshes).
+- Added built-in process variants (`0.12 Fine`, `0.20 Standard`, `0.28 Draft`) and material presets (`PLA`, `PETG`, `ABS`, `ASA`, `TPU`) via `--variant` / `--material` and MCP arguments, applied in order: `preset`, `variant`, `material`, `profiles`, `settings`.
+- Added `cost`, `filament_g_by_tool`, `filament_mm_by_tool`, `by_role` (seconds per extrusion role), `warnings` and `ignored_settings` to slice/calibrate JSON output (and `compare_settings` in MCP), and `variants`/`materials` to `list_settings` and `settings --json`.
+- Added `--json` output to `info`, `check`, `settings`, `convert` and `calibrate` (with no kind, listing kinds and default ranges).
+- Extended `check` / `check_gcode` to flag missing or zero/negative feed rates (`F`), extruding while retracted, and volumetric flow spikes above 40 mm³/s, and report `max_flow_mm3s`.
+- Added `~/` path expansion using `HOME` in MCP (checked after file extension validation) and a 3-entry cross-request LRU session cache keyed by model path, file metadata, transform, copies and bed size.
+
 ## 0.1.0
 
 The first release.

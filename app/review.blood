@@ -12,6 +12,8 @@ pub struct makoslicer.Review {
     pub nozzle: Vec<f64> = []
     pub bed: Vec<f64> = []
     pub tools: Vec<u64> = []
+    /// The highest volumetric flow of any printing move, in mm3 per second, for 1.75 mm filament.
+    pub max_flow_mm3s: f64 = 0.0
     /// What would go wrong.
     pub problems: Vec<str> = []
     /// What is worth knowing.
@@ -32,17 +34,39 @@ priv struct Reading {
     /// A command that isn't plain G-code, such as Klipper's PRINT_START, which may heat the printer.
     macro: bool = false
     printing: bool = false
-    cold: bool = false
+    cold_hard: bool = false
+    cold_macro: bool = false
     top: f64 = -1.0e30
     odd: Vec<str> = []
     unfilled: u64 = 0
     below: u64 = 0
+    /// A feed rate (F) has been given, and the last one, in mm per minute.
+    has_feed: bool = false
+    feed: f64 = 0.0
+    /// The tool in use, how far its filament is still pulled back, and the debts of the other tools.
+    tool: u64 = 0
+    debt: f64 = 0.0
+    saved: Map<u64, f64>
+    seen_tools: Set<u64>
+    no_feed_hard: u64 = 0
+    no_feed_macro: u64 = 0
+    zero_feed: u64 = 0
+    retracted_extrude: u64 = 0
+    high_flow: u64 = 0
+    peak_flow: f64 = 0.0
+    nonfinite_flow: bool = false
 }
+
+/// The cross-section of 1.75 mm filament, in mm2.
+priv const FILAMENT_AREA: f64 = 3.141592653589793 * 0.875 * 0.875
+
+/// The volumetric flow, in mm3 per second, above which a hotend cannot keep up.
+priv const FLOW_LIMIT: f64 = 40.0
 
 /// Reads the whole file. `size` is the printer's room; zeros leave it unchecked.
 pub fn makoslicer.review(text: [u8], size: (f64, f64, f64)) -> makoslicer.Review {
     let r = makoslicer.Review { lo: (1.0e30, 1.0e30, 1.0e30), hi: (-1.0e30, -1.0e30, -1.0e30) }
-    let at = Reading {}
+    let at = Reading { saved: Map.new(), seen_tools: Set.new() }
     let from: u64 = 0
     for i in 0..=text.len() {
         if i < text.len() && text[i] != '\n' { continue }
@@ -51,11 +75,23 @@ pub fn makoslicer.review(text: [u8], size: (f64, f64, f64)) -> makoslicer.Review
         from = i + 1
     }
     if !at.printing { r.problems.push("Nothing is printed: no move pushes filament.") }
-    if at.cold {
-        if at.macro {
-            r.notes.push("No command here waits for the nozzle to heat up. A macro in the start G-code has to do it.")
+    if at.cold_hard {
+        r.problems.push("It prints without waiting for the nozzle to heat up.")
+    } else if at.cold_macro {
+        r.notes.push("No command here waits for the nozzle to heat up. A macro in the start G-code has to do it.")
+    }
+    if at.no_feed_hard > 0 {
+        r.problems.push("${at.no_feed_hard} extruding moves have no feed rate (F) set.")
+    } else if at.no_feed_macro > 0 {
+        r.notes.push("${at.no_feed_macro} extruding moves come before any feed rate (F). A macro in the start G-code has to set it.")
+    }
+    if at.zero_feed > 0 { r.problems.push("${at.zero_feed} extruding moves have a zero or negative feed rate (F).") }
+    if at.retracted_extrude > 0 { r.problems.push("${at.retracted_extrude} extruding moves started while the filament was still retracted.") }
+    if at.high_flow > 0 {
+        if at.nonfinite_flow {
+            r.problems.push("${at.high_flow} moves exceed 40 mm3/s volumetric flow.")
         } else {
-            r.problems.push("It prints without waiting for the nozzle to heat up.")
+            r.problems.push("${at.high_flow} moves exceed 40 mm3/s volumetric flow (peak ${two(at.peak_flow)} mm3/s).")
         }
     }
     if at.unfilled > 0 { r.problems.push("${at.unfilled} commands still have a placeholder that was not filled in, such as ${at.odd[0]}.") }
@@ -88,7 +124,8 @@ priv fn read_line(line: [u8], mut at: Reading, mut r: makoslicer.Review) {
         return
     }
     if c == 'T' {
-        if !r.tools.contains(code) { r.tools.push(code) }
+        if at.seen_tools.insert(code) { r.tools.push(code) }
+        switch_tool(code, mut at)
         return
     }
     if c == 'M' {
@@ -100,7 +137,7 @@ priv fn read_line(line: [u8], mut at: Reading, mut r: makoslicer.Review) {
     if c != 'G' { return }
     note_braces(line, i, n, mut at)
     match code {
-        0 | 1 | 2 | 3 => move_to(line, n, mut at, mut r),
+        0 | 1 | 2 | 3 => move_to(code, line, n, mut at, mut r),
         28 => {
             if arg(line, n, 'X') is .None && arg(line, n, 'Y') is .None && arg(line, n, 'Z') is .None {
                 at.x = 0.0
@@ -141,19 +178,58 @@ priv fn m_code(code: u64, line: [u8], n: u64, mut at: Reading, mut r: makoslicer
     }
 }
 
-priv fn move_to(line: [u8], n: u64, mut at: Reading, mut r: makoslicer.Review) {
+/// Takes up another tool: what the old one still owes is kept, and the new one's is brought back.
+priv fn switch_tool(code: u64, mut at: Reading) {
+    at.saved.insert(at.tool, at.debt)
+    at.tool = code
+    at.debt = at.saved.lookup(code) ?? 0.0
+}
+
+priv fn move_to(code: u64, line: [u8], n: u64, mut at: Reading, mut r: makoslicer.Review) {
     let (x, y, z) = (at.x, at.y, at.z)
-    if arg(line, n, 'X') is .Some(v) { at.x = if at.moves_add { x + v } else { v } }
-    if arg(line, n, 'Y') is .Some(v) { at.y = if at.moves_add { y + v } else { v } }
-    if arg(line, n, 'Z') is .Some(v) { at.z = if at.moves_add { z + v } else { v } }
+    if arg(line, n, 'F') is .Some(f) {
+        at.has_feed = true
+        at.feed = f
+    }
+    if arg(line, n, 'X') is .Some(v) {
+        let nx = if at.moves_add { x + v } else { v }
+        if nx.is_finite() { at.x = nx }
+    }
+    if arg(line, n, 'Y') is .Some(v) {
+        let ny = if at.moves_add { y + v } else { v }
+        if ny.is_finite() { at.y = ny }
+    }
+    if arg(line, n, 'Z') is .Some(v) {
+        let nz = if at.moves_add { z + v } else { v }
+        if nz.is_finite() { at.z = nz }
+    }
     let push = 0.0
     if arg(line, n, 'E') is .Some(v) {
         push = if at.e_adds { v } else { v - at.e }
-        at.e = if at.e_adds { at.e + v } else { v }
+        let ne = if at.e_adds { at.e + v } else { v }
+        if ne.is_finite() { at.e = ne }
     }
-    r.filament_mm += push
-    if push <= 0.0 || (x == at.x && y == at.y) { return }
-    if !at.printing && !at.waited { at.cold = true }
+    if push.is_finite() {
+        let total = r.filament_mm + push
+        if total.is_finite() { r.filament_mm = total }
+    }
+    if push < -1.0e-9 {
+        let nd = at.debt + -push
+        if nd.is_finite() { at.debt = nd }
+    }
+    if !(push > 1.0e-9) { return }
+    let flat = if code >= 2 { arc_length(line, n, (x, y), (at.x, at.y), code == 2) } else { std.f64.hypot(at.x - x, at.y - y) }
+    let length = std.f64.hypot(flat, at.z - z)
+    if length > 1.0e-6 && flat > 1.0e-6 && at.debt > 1.0e-4 && push < at.debt - 1.0e-4 { at.retracted_extrude += 1 }
+    let recovered = at.debt.min(push)
+    at.debt -= recovered
+    let extra = push - recovered
+    if !(extra > 1.0e-9) { return }
+    if length > 1.0e-6 { check_speed(extra, length, mut at, mut r) }
+    if !(flat > 1.0e-6) { return }
+    if !at.printing && !at.waited {
+        if at.macro { at.cold_macro = true } else { at.cold_hard = true }
+    }
     at.printing = true
     if at.z < -0.001 { at.below += 1 }
     for p in [(x, y), (at.x, at.y)] {
@@ -164,6 +240,60 @@ priv fn move_to(line: [u8], n: u64, mut at: Reading, mut r: makoslicer.Review) {
         at.top = at.z
         r.layers += 1
     }
+}
+
+/// Looks at the feed rate and the volumetric flow of a move that lays down `extra` mm of new filament
+/// over `length` mm. The caller guarantees that `length` is not zero.
+priv fn check_speed(extra: f64, length: f64, mut at: Reading, mut r: makoslicer.Review) {
+    if !at.has_feed {
+        if at.macro { at.no_feed_macro += 1 } else { at.no_feed_hard += 1 }
+        return
+    }
+    if at.feed <= 0.0 {
+        at.zero_feed += 1
+        return
+    }
+    let flow = extra * FILAMENT_AREA * at.feed / (60.0 * length)
+    if !flow.is_finite() {
+        at.high_flow += 1
+        at.nonfinite_flow = true
+        return
+    }
+    if flow > r.max_flow_mm3s { r.max_flow_mm3s = flow }
+    if flow > FLOW_LIMIT {
+        at.high_flow += 1
+        at.peak_flow = at.peak_flow.max(flow)
+    }
+}
+
+/// How far the nozzle goes sideways on a G2 (`cw`) or G3 arc, whose centre is given as `I` and `J` or
+/// whose radius is `R`. An arc with neither, or with no size, counts as a straight line.
+priv fn arc_length(line: [u8], n: u64, from: (f64, f64), to: (f64, f64), cw: bool) -> f64 {
+    let chord = std.f64.hypot(to.0 - from.0, to.1 - from.1)
+    let (ci, cj) = (arg(line, n, 'I'), arg(line, n, 'J'))
+    if ci is .Some(_) || cj is .Some(_) {
+        let (di, dj) = (ci ?? 0.0, cj ?? 0.0)
+        let radius = std.f64.hypot(di, dj)
+        if !radius.is_finite() || radius < 1.0e-9 { return chord }
+        let len = radius * arc_sweep(from, to, (from.0 + di, from.1 + dj), cw)
+        return if len.is_finite() && len >= chord { len } else { chord }
+    }
+    if arg(line, n, 'R') is .Some(rr) {
+        let big = rr.abs()
+        if chord < 1.0e-9 || big < chord / 2.0 * 0.999 { return chord }
+        let minor = 2.0 * std.f64.asin((chord / 2.0 / big).min(1.0))
+        let len = big * (if rr > 0.0 { minor } else { std.f64.TAU - minor })
+        return if len.is_finite() && len >= chord { len } else { chord }
+    }
+    chord
+}
+
+/// The angle in radians that an arc turns about `centre`. Where it ends where it began, it is a full circle.
+priv fn arc_sweep(from: (f64, f64), to: (f64, f64), centre: (f64, f64), cw: bool) -> f64 {
+    if (to.0 - from.0).abs() < 1.0e-9 && (to.1 - from.1).abs() < 1.0e-9 { return std.f64.TAU }
+    let a0 = std.f64.atan2(from.1 - centre.1, from.0 - centre.0)
+    let a1 = std.f64.atan2(to.1 - centre.1, to.0 - centre.0)
+    (if cw { a0 - a1 } else { a1 - a0 }).rem_euclid(std.f64.TAU)
 }
 
 /// The digits from `i` as a number. False when there are none, or when a letter comes right after.
@@ -186,7 +316,7 @@ priv fn arg(line: [u8], n: u64, name: u8) -> Option<f64> {
             let j = i + 1
             while j < n && ((line[j] >= '0' && line[j] <= '9') || line[j] == '.' || line[j] == '-' || line[j] == '+') { j += 1 }
             let word = std.text.from_utf8_slice(line[i + 1..j]) catch { std.Malformed { .. } => return .None }
-            let v = std.num.parse_f64(word) catch { _ => return .None }
+            let v = std.num.parse_f64(word) catch { std.Malformed { .. } => return .None }
             return if v.is_finite() { .Some(v) } else { .None }
         }
         i += 1
