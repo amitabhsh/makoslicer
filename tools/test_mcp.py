@@ -70,6 +70,7 @@ def main():
 
     r, why = s.tool("model_info", models=[model])
     check("model_info", r and r["objects"][0]["triangles"] > 0 and len(r["objects"][0]["size_mm"]) == 3, why)
+    model_tris = r["objects"][0]["triangles"] if r else 0
     r, why = s.tool("list_settings")
     check("list_settings gives categories and printers", r and len(r["categories"]) > 3 and r["printers"], why)
     check("list_settings gives variants and materials", r and r["variants"] == ["0.12 Fine", "0.20 Standard", "0.28 Draft"] and r["materials"] == ["PLA", "PETG", "ABS", "ASA", "TPU"], r)
@@ -241,12 +242,12 @@ def main():
 
     # MCP convert_model tool.
     r_cv, why = s.tool("convert_model", models=[model], scale=0.5, rotate=[0, 0, 45], copies=2, output="plate.3mf")
-    check("convert_model writes scaled rotated 2-copy 3mf", r_cv and r_cv["objects"] == 2 and r_cv["triangles"] == 24 and r_cv["bytes"] > 0 and r_cv["open_edges_before"] == 0 and r_cv["open_edges_after"] == 0, why or r_cv)
+    check("convert_model writes scaled rotated 2-copy 3mf", r_cv and r_cv["objects"] == 2 and r_cv["triangles"] == model_tris * 2 and r_cv["bytes"] > 0 and r_cv["open_edges_before"] == 0 and r_cv["open_edges_after"] == 0, why or r_cv)
     r_cv_info, why = s.tool("model_info", models=["plate.3mf"])
     check("model_info reads 2 objects from converted 3mf", r_cv_info and len(r_cv_info["objects"]) == 2, why or r_cv_info)
     r_cv_stl, why = s.tool("convert_model", models=[model], copies=2, output="plate.stl")
     r_stl_info, why2 = s.tool("model_info", models=["plate.stl"])
-    check("convert_model writes 1 joined mesh to stl", r_cv_stl and r_cv_stl["triangles"] == 24 and r_stl_info and len(r_stl_info["objects"]) == 1 and r_stl_info["objects"][0]["triangles"] == 24, why or why2 or (r_cv_stl, r_stl_info))
+    check("convert_model writes 1 joined mesh to stl", r_cv_stl and r_cv_stl["triangles"] == model_tris * 2 and r_stl_info and len(r_stl_info["objects"]) == 1 and r_stl_info["objects"][0]["triangles"] == model_tris * 2, why or why2 or (r_cv_stl, r_stl_info))
 
     # Inverted-winding tetrahedron (negative volume, closed edges) repaired by convert_model.
     inv_tet = """solid invtet
@@ -314,9 +315,9 @@ endsolid invtet
     rc1, why1 = s.tool("slice", models=[cached_stl], output="cache1.gcode", settings={"sparse_infill_density": "10%", "outer_wall_speed": 60})
     rc2, why2 = s.tool("slice", models=[cached_stl], output="cache2.gcode", settings={"sparse_infill_density": "40%", "outer_wall_speed": 150})
     check("cached slice reuses model with different settings", rc1 and rc2 and rc1["layers"] == rc2["layers"] and rc1["print_seconds"] != rc2["print_seconds"], (why1, why2, rc1, rc2))
-    r_grow, why_grow = s.tool("convert_model", models=[cached_stl], scale=2, overwrite=True, output=cached_stl)
+    r_shrink, why_shrink = s.tool("convert_model", models=[cached_stl], scale=0.5, overwrite=True, output=cached_stl)
     rc3, why3 = s.tool("slice", models=[cached_stl], output="cache3.gcode", settings={"sparse_infill_density": "10%", "outer_wall_speed": 60})
-    check("overwriting cached model invalidates cache", r_grow and rc3 and rc3["layers"] >= rc1["layers"] * 1.9, (why_grow, why3, rc1, rc3))
+    check("overwriting cached model invalidates cache", r_shrink and rc3 and rc3["layers"] <= rc1["layers"] * 0.6 and rc3["layers"] < rc1["layers"], (why_shrink, why3, rc1, rc3))
 
     # CLI --json, --variant, --material end-to-end checks.
     def cli(*args):
