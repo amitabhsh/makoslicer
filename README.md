@@ -46,7 +46,7 @@ blood build makoslicer.main --release -o makoslicer
 ./makoslicer check model.gcode                              # look a G-code file over for mistakes
 ```
 
-Nothing is opened and nothing is asked; a failure ends with a sentence on standard error and a non-zero exit code. `-p` reads OrcaSlicer's JSON profiles too, and says how many of their settings it doesn't support.
+Nothing is opened and nothing is asked; a failure ends with a sentence on standard error and a non-zero exit code. `--variant` and `--material` apply built-in process and filament presets, `-p` reads OrcaSlicer's JSON profiles too (and reports unsupported keys), and `--json` works across `slice`, `info`, `check`, `settings`, `convert` and `calibrate`.
 
 **[Headless guide](docs/HEADLESS.md)**: every command and option, JSON fields, profiles, recipes for scripts and pipelines.
 
@@ -58,7 +58,7 @@ Nothing is opened and nothing is asked; a failure ends with a sentence on standa
 claude mcp add makoslicer -- /full/path/to/makoslicer mcp
 ```
 
-Then ask, for example, "How long would bracket.stl take at 0.2 and 0.28 mm layers, with and without supports?" The assistant gets five tools: `slice`, `compare_settings`, `list_settings`, `model_info` and `check_gcode`. It never talks to a printer, and it replaces a file only when told to.
+Then ask, for example, "How long would bracket.stl take at 0.2 and 0.28 mm layers, with and without supports?" The assistant gets seven tools: `slice`, `compare_settings`, `list_settings`, `model_info`, `check_gcode`, `calibrate` and `convert_model`, along with built-in process variants and material presets. It never talks to a printer, and it replaces a file only when told to.
 
 **[MCP guide](docs/MCP.md)**: setup for other assistants, every tool, what it can and can't reach on your computer.
 

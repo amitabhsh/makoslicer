@@ -56,3 +56,162 @@ test "an unknown process variant fails as unknown" {
     }
     assert r == "0.5 Huge"
 }
+
+test "variants lists the three exact process variants and each applies cleanly" {
+    let vs = conf.variants()
+    assert vs.len() == 3
+    assert vs[0] == "0.12 Fine"
+    assert vs[1] == "0.20 Standard"
+    assert vs[2] == "0.28 Draft"
+    for i in 0..vs.len() {
+        let s = conf.Settings.default()
+        conf.variant(mut s, vs[i])?
+        assert s.problems().len() == 0
+    }
+}
+
+test "materials lists the five exact built-in materials" {
+    let ms = conf.materials()
+    assert ms.len() == 5
+    assert ms[0] == "PLA"
+    assert ms[1] == "PETG"
+    assert ms[2] == "ABS"
+    assert ms[3] == "ASA"
+    assert ms[4] == "TPU"
+}
+
+test "every printer, variant and material combination applies with no problems" {
+    let p = conf.presets()
+    let vs = conf.variants()
+    let ms = conf.materials()
+    for pi in 0..p.len() {
+        for vi in 0..vs.len() {
+            for mi in 0..ms.len() {
+                let s = p[pi].1.clone()
+                conf.variant(mut s, vs[vi])?
+                conf.material(mut s, ms[mi])?
+                assert s.problems().len() == 0
+                assert s.filaments[0].filament_type == ms[mi]
+            }
+        }
+    }
+}
+
+test "built-in materials apply their expected physical settings" {
+    let pla = conf.Settings.default()
+    conf.material(mut pla, "PLA")?
+    assert pla.filaments[0].filament_type == "PLA"
+    assert pla.filaments[0].filament_density == 1.24
+    assert pla.filaments[0].filament_cost == 20.0
+    assert pla.filaments[0].filament_flow_ratio == 0.98
+    assert pla.filaments[0].filament_max_volumetric_speed == 15.0
+    assert pla.filaments[0].nozzle_temperature == 220
+    assert pla.filaments[0].nozzle_temperature_initial_layer == 220
+    assert pla.filaments[0].hot_plate_temp == 55
+    assert pla.filaments[0].hot_plate_temp_initial_layer == 55
+    assert pla.filaments[0].fan_min_speed == 60.0
+    assert pla.filaments[0].fan_max_speed == 100.0
+    assert pla.filaments[0].overhang_fan_speed == 100.0
+    assert pla.filaments[0].close_fan_the_first_x_layers == 1
+    assert pla.filaments[0].fan_cooling_layer_time == 80.0
+    assert pla.filaments[0].slow_down_layer_time == 8.0
+    assert pla.filaments[0].slow_down_min_speed == 20.0
+
+    let petg = conf.Settings.default()
+    conf.material(mut petg, "PETG")?
+    assert petg.filaments[0].filament_type == "PETG"
+    assert petg.filaments[0].filament_density == 1.27
+    assert petg.filaments[0].filament_cost == 22.0
+    assert petg.filaments[0].filament_flow_ratio == 0.95
+    assert petg.filaments[0].filament_max_volumetric_speed == 12.0
+    assert petg.filaments[0].nozzle_temperature == 245
+    assert petg.filaments[0].nozzle_temperature_initial_layer == 245
+    assert petg.filaments[0].hot_plate_temp == 80
+    assert petg.filaments[0].hot_plate_temp_initial_layer == 80
+    assert petg.filaments[0].fan_min_speed == 20.0
+    assert petg.filaments[0].fan_max_speed == 50.0
+    assert petg.filaments[0].overhang_fan_speed == 80.0
+    assert petg.filaments[0].close_fan_the_first_x_layers == 3
+    assert petg.filaments[0].fan_cooling_layer_time == 40.0
+    assert petg.filaments[0].slow_down_layer_time == 10.0
+    assert petg.filaments[0].slow_down_min_speed == 20.0
+
+    let abs = conf.Settings.default()
+    conf.material(mut abs, "ABS")?
+    assert abs.filaments[0].filament_type == "ABS"
+    assert abs.filaments[0].filament_density == 1.04
+    assert abs.filaments[0].filament_cost == 24.0
+    assert abs.filaments[0].filament_flow_ratio == 0.95
+    assert abs.filaments[0].filament_max_volumetric_speed == 14.0
+    assert abs.filaments[0].nozzle_temperature == 260
+    assert abs.filaments[0].nozzle_temperature_initial_layer == 260
+    assert abs.filaments[0].hot_plate_temp == 100
+    assert abs.filaments[0].hot_plate_temp_initial_layer == 100
+    assert abs.filaments[0].fan_min_speed == 0.0
+    assert abs.filaments[0].fan_max_speed == 30.0
+    assert abs.filaments[0].overhang_fan_speed == 60.0
+    assert abs.filaments[0].close_fan_the_first_x_layers == 3
+    assert abs.filaments[0].fan_cooling_layer_time == 30.0
+    assert abs.filaments[0].slow_down_layer_time == 12.0
+    assert abs.filaments[0].slow_down_min_speed == 20.0
+
+    let asa = conf.Settings.default()
+    conf.material(mut asa, "ASA")?
+    assert asa.filaments[0].filament_type == "ASA"
+    assert asa.filaments[0].filament_density == 1.07
+    assert asa.filaments[0].filament_cost == 28.0
+    assert asa.filaments[0].filament_flow_ratio == 0.95
+    assert asa.filaments[0].filament_max_volumetric_speed == 14.0
+    assert asa.filaments[0].nozzle_temperature == 260
+    assert asa.filaments[0].nozzle_temperature_initial_layer == 260
+    assert asa.filaments[0].hot_plate_temp == 100
+    assert asa.filaments[0].hot_plate_temp_initial_layer == 100
+    assert asa.filaments[0].fan_min_speed == 0.0
+    assert asa.filaments[0].fan_max_speed == 30.0
+    assert asa.filaments[0].overhang_fan_speed == 60.0
+    assert asa.filaments[0].close_fan_the_first_x_layers == 3
+    assert asa.filaments[0].fan_cooling_layer_time == 30.0
+    assert asa.filaments[0].slow_down_layer_time == 12.0
+    assert asa.filaments[0].slow_down_min_speed == 20.0
+
+    let tpu = conf.Settings.default()
+    conf.material(mut tpu, "TPU")?
+    assert tpu.filaments[0].filament_type == "TPU"
+    assert tpu.filaments[0].filament_density == 1.21
+    assert tpu.filaments[0].filament_cost == 35.0
+    assert tpu.filaments[0].filament_flow_ratio == 1.0
+    assert tpu.filaments[0].filament_max_volumetric_speed == 3.5
+    assert tpu.filaments[0].nozzle_temperature == 230
+    assert tpu.filaments[0].nozzle_temperature_initial_layer == 230
+    assert tpu.filaments[0].hot_plate_temp == 45
+    assert tpu.filaments[0].hot_plate_temp_initial_layer == 45
+    assert tpu.filaments[0].fan_min_speed == 50.0
+    assert tpu.filaments[0].fan_max_speed == 100.0
+    assert tpu.filaments[0].overhang_fan_speed == 100.0
+    assert tpu.filaments[0].close_fan_the_first_x_layers == 1
+    assert tpu.filaments[0].fan_cooling_layer_time == 60.0
+    assert tpu.filaments[0].slow_down_layer_time == 10.0
+    assert tpu.filaments[0].slow_down_min_speed == 15.0
+}
+
+test "an unknown material fails as unknown" {
+    let s = conf.Settings.default()
+    let r = try {
+        conf.material(mut s, "PEEK")?
+        "applied"
+    } catch {
+        conf.Unknown { key } => key,
+        conf.BadValue { .. } => "other",
+    }
+    assert r == "PEEK"
+}
+
+test "material applies across multiple extruders and per-extruder override works" {
+    let s = conf.Settings.default()
+    s.set("nozzle_temperature[1]", "210")?
+    assert s.filaments.len() == 2
+    conf.material(mut s, "PETG")?
+    assert s.filaments[0].nozzle_temperature == 245 && s.filaments[1].nozzle_temperature == 245
+    s.set("nozzle_temperature[1]", "235")?
+    assert s.filaments[0].nozzle_temperature == 245 && s.filaments[1].nozzle_temperature == 235
+}

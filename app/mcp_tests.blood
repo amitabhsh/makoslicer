@@ -3,8 +3,8 @@ namespace makoslicer
 priv fn seen(text: str) -> makoslicer.Review { makoslicer.review(std.bytes.of_str(text).view_of(), (100.0, 100.0, 50.0)) }
 
 test "review follows both ways of counting filament" {
-    let relative = seen("M83\nM109 S200\nG1 X10 Y10 Z.2\nG1 X20 E1.5\nG1 E-.8\nG1 E.8\nG1 Y20 E1\n")
-    let absolute = seen("M82\nM109 S200\nG1 X10 Y10 Z.2\nG1 X20 E1.5\nG92 E0\nG1 Y20 E1\n")
+    let relative = seen("M83\nM109 S200\nG1 X10 Y10 Z.2 F1200\nG1 X20 E1.5\nG1 E-.8\nG1 E.8\nG1 Y20 E1\n")
+    let absolute = seen("M82\nM109 S200\nG1 X10 Y10 Z.2 F1200\nG1 X20 E1.5\nG92 E0\nG1 Y20 E1\n")
     assert relative.problems.is_empty() && absolute.problems.is_empty()
     assert (relative.filament_mm - 2.5).abs() < 0.0001 && (absolute.filament_mm - 2.5).abs() < 0.0001
     assert relative.layers == 1 && relative.lo.0 == 10.0 && relative.hi.1 == 20.0
@@ -17,6 +17,336 @@ test "review survives lines that make no sense" {
 }
 
 test "text for the display is no command" {
-    let r = seen("M109 S200\nM117 {x} [y]\nG1 X10 Y10 Z.2 E1\n")
+    let r = seen("M109 S200\nM117 {x} [y]\nG1 X10 Y10 Z.2 E1 F1200\n")
     assert r.problems.is_empty()
+}
+
+/// Parses a JSON string for test assertions.
+priv fn parse_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse_bytes(std.bytes.of_str(text).view_of())?
+}
+
+/// Extracts string elements from a JSON array value.
+priv fn json_texts(v: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } { out.push(value.clone()) }
+        }
+    }
+    out
+}
+
+/// Extracts a number member from a JSON object as `f64`.
+priv fn json_num(v: std.json.Value, key: str) -> Option<f64> {
+    if member(v, key) is .Some(.Number { value }) {
+        return (try std.num.parse_f64(value.text)).ok()
+    }
+    .None
+}
+
+/// Sends one JSON-RPC line to `answer_line_cached` and parses the JSON reply.
+priv fn rpc_reply(req: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
+    let cache = session_cache_new()
+    let reply = answer_line_cached(std.bytes.of_str(req).view_of(), mut cache) ?? ""
+    parse_json(reply)?
+}
+
+/// Calls an MCP tool via `answer_line_cached` and returns `(is_error, text_payload, structured)`.
+priv fn rpc_call_tool(id: u64, name: str, args_json: str) -> (bool, str, Option<std.json.Value>) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":$args_json}}"
+    let root = rpc_reply(req)?
+    let res = member(root, "result") ?? std.json.Value.Null
+    let is_err = match member(res, "isError") { .Some(.Bool { value }) => value, _ => true }
+    let text = ""
+    if member(res, "content") is .Some(.List { items }) && items.len() > 0 {
+        text = text_member(items[0], "text") ?? ""
+    }
+    (is_err, text, member(res, "structuredContent"))
+}
+
+/// A 10 mm closed cube mesh for MCP end-to-end tests.
+priv fn mcp_cube_mesh(dx: f32, dy: f32, dz: f32) -> model.Mesh {
+    let verts: Vec<model.V3> = [
+        model.v3(0.0, 0.0, 0.0),
+        model.v3(dx, 0.0, 0.0),
+        model.v3(dx, dy, 0.0),
+        model.v3(0.0, dy, 0.0),
+        model.v3(0.0, 0.0, dz),
+        model.v3(dx, 0.0, dz),
+        model.v3(dx, dy, dz),
+        model.v3(0.0, dy, dz),
+    ]
+    let t: [u32; 36] = [
+        0, 2, 1, 0, 3, 2,
+        4, 5, 6, 4, 6, 7,
+        0, 1, 5, 0, 5, 4,
+        3, 7, 6, 3, 6, 2,
+        0, 4, 7, 0, 7, 3,
+        1, 2, 6, 1, 6, 5,
+    ]
+    let tris: Vec<model.Tri> = []
+    for i in 0..12 { tris.push(model.Tri { a: t[3 * i], b: t[3 * i + 1], c: t[3 * i + 2] }) }
+    model.Mesh { verts, tris }
+}
+
+test "settings_from applies preset, variant, material, profiles and settings in order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_cfg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p1 = dir.join("p1.json")?
+        let p2 = dir.join("p2.json")?
+        std.sys.Fs.write(p1, std.bytes.of_str("{\"bed_size_x\":\"260\",\"layer_height\":\"0.16\",\"nozzle_temperature\":\"235\",\"orca_unknown_a\":\"1\",\"orca_unknown_b\":\"2\"}"))?
+        std.sys.Fs.write(p2, std.bytes.of_str("{\"orca_unknown_a\":\"9\",\"orca_unknown_c\":\"3\",\"wall_loops\":\"4\"}"))?
+
+        // Layer 1: preset
+        let a1 = SliceArgs { preset: .Some("Generic Marlin 220"), ..blank_args([]) }
+        let (n1, i1): (Vec<str>, Vec<str>) = ([], [])
+        let s1 = settings_from(a1, mut n1, mut i1)?
+        assert s1.bed_size_x == 220.0 && s1.gcode_flavor == .Marlin
+
+        // Layer 2: variant on top of preset
+        let a2 = SliceArgs { variant: .Some("0.28 Draft"), ..a1.clone() }
+        let (n2, i2): (Vec<str>, Vec<str>) = ([], [])
+        let s2 = settings_from(a2, mut n2, mut i2)?
+        assert s2.bed_size_x == 220.0 && (s2.layer_height - 0.28).abs() < 1.0e-6 && s2.wall_loops == 2
+
+        // Layer 3: material on top of variant
+        let a3 = SliceArgs { material: .Some("PETG"), ..a2.clone() }
+        let (n3, i3): (Vec<str>, Vec<str>) = ([], [])
+        let s3 = settings_from(a3, mut n3, mut i3)?
+        assert (s3.layer_height - 0.28).abs() < 1.0e-6
+        assert s3.filaments[0].nozzle_temperature == 245
+        assert s3.filaments[0].hot_plate_temp == 80
+
+        // Layer 4: profiles override preset, variant, material and deduplicate ignored keys in order
+        let a4 = SliceArgs { profile: [p1, p2], ..a3.clone() }
+        let (n4, i4): (Vec<str>, Vec<str>) = ([], [])
+        let s4 = settings_from(a4, mut n4, mut i4)?
+        assert (s4.bed_size_x - 260.0).abs() < 1.0e-6
+        assert (s4.layer_height - 0.16).abs() < 1.0e-6
+        assert s4.filaments[0].nozzle_temperature == 235
+        assert s4.wall_loops == 4
+        assert i4.len() == 3
+        assert i4[0] == "orca_unknown_a" && i4[1] == "orca_unknown_b" && i4[2] == "orca_unknown_c"
+
+        // Layer 5: explicit settings override profiles
+        let a5 = SliceArgs { set: ["layer_height=0.12", "nozzle_temperature=215", "bed_size_x=240"], ..a4 }
+        let (n5, i5): (Vec<str>, Vec<str>) = ([], [])
+        let s5 = settings_from(a5, mut n5, mut i5)?
+        assert (s5.bed_size_x - 240.0).abs() < 1.0e-6
+        assert (s5.layer_height - 0.12).abs() < 1.0e-6
+        assert s5.filaments[0].nozzle_temperature == 215
+        assert s5.wall_loops == 4
+        assert i5.len() == 3
+    }
+}
+
+test "expand_home resolves tilde using HOME and refuses unset or empty HOME" {
+    let env_set = std.sys.EnvMap.from([("HOME", "/tmp/mako_home")])?
+    provide { std.sys.Env.Fixed(move env_set) } {
+        assert expand_home("~/foo.stl")? == "/tmp/mako_home/foo.stl"
+        assert expand_home("~//tmp/foo.stl")? == "/tmp/mako_home/tmp/foo.stl"
+        assert expand_home("~other/foo.stl")? == "~other/foo.stl"
+        assert expand_home("/abs/foo.stl")? == "/abs/foo.stl"
+        assert expand_home("rel/foo.stl")? == "rel/foo.stl"
+    }
+    provide { std.sys.Env.Empty } {
+        let r = try expand_home("~/foo.stl")
+        assert r.is_err()
+        if r.err() is .Some(e) { assert e.why.contains("HOME is not set") }
+        assert expand_home("/abs/foo.stl")? == "/abs/foo.stl"
+    }
+    let env_empty = std.sys.EnvMap.from([("HOME", "")])?
+    provide { std.sys.Env.Fixed(move env_empty) } {
+        let r = try expand_home("~/foo.stl")
+        assert r.is_err()
+        if r.err() is .Some(e) { assert e.why.contains("HOME is not set") }
+    }
+}
+
+test "tool_list exposes all 7 tools in exact order" {
+    let want: [str; 7] = ["slice", "compare_settings", "list_settings", "model_info", "check_gcode", "calibrate", "convert_model"]
+    let parsed = parse_json(makoslicer.tool_list())?
+    let .List { items } = parsed else { assert false; return }
+    assert items.len() == 7
+    for i in 0..7 {
+        assert text_member(items[i], "name") == .Some(want[i].clone())
+        assert makoslicer.has_tool(want[i])
+    }
+    assert !makoslicer.has_tool("nonexistent")
+}
+
+test "list_settings with no args returns categories, printers, variants and materials" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let cache = session_cache_new()
+            let out = call_tool_cached("list_settings", parse_json("{}")?, mut cache)?
+            let obj = parse_json(out)?
+            let cats = json_texts(member(obj, "categories"))
+            let printers = json_texts(member(obj, "printers"))
+            let variants = json_texts(member(obj, "variants"))
+            let materials = json_texts(member(obj, "materials"))
+            assert !cats.is_empty()
+            assert printers.contains("Generic Marlin 220")
+            assert printers.contains("Generic Klipper 250")
+            assert printers.contains("Generic Klipper 350")
+            assert variants.len() == 3
+            assert variants[0] == "0.12 Fine" && variants[1] == "0.20 Standard" && variants[2] == "0.28 Draft"
+            assert materials.len() == 5
+            assert materials[0] == "PLA" && materials[1] == "PETG" && materials[2] == "ABS" && materials[3] == "ASA" && materials[4] == "TPU"
+            assert json_num(obj, "total") == .Some(conf.keys().len().to_f64())
+        }
+    }
+}
+
+test "by_role_json, stats_json and plain format numbers and roles cleanly" {
+    assert plain(0.0) == "0"
+    assert plain(230.0) == "230"
+    assert plain(0.005) == "0.005"
+    assert plain(0.0025) == "0.0025"
+    assert plain(0.0002) == "0.0002"
+    assert plain(0.25) == "0.25"
+    assert plain(1.5) == "1.5"
+    assert makoslicer.fixed(0.0 / 0.0, 2) == "0.00"
+    assert makoslicer.fixed(1.0 / 0.0, 2) == "0.00"
+    assert makoslicer.fixed(1.0e30, 2) == "90000000000000000.00"
+    let roles_text = by_role_json([(path.Role.OuterWall, 12.345), (path.Role.SparseFill, 5.0)])
+    assert roles_text == "{\"Outer wall\":12.35,\"Sparse infill\":5.00}"
+    let st = gcode.Stats {
+        seconds: 17.345,
+        filament_mm: [1200.5, 300.25],
+        filament_g: [3.6, 0.9],
+        cost: 0.42,
+        layers: 10,
+        by_role: [(path.Role.OuterWall, 12.345), (path.Role.SparseFill, 5.0)],
+    }
+    let obj = parse_json("{${stats_json(st)}}")?
+    assert json_num(obj, "cost") == .Some(0.42)
+    let g_list = member(obj, "filament_g_by_tool")
+    let mm_list = member(obj, "filament_mm_by_tool")
+    let by_role = member(obj, "by_role") ?? std.json.Value.Null
+    assert g_list is .Some(.List { items }) && items.len() == 2
+    assert mm_list is .Some(.List { items }) && items.len() == 2
+    assert json_num(by_role, "Outer wall") == .Some(12.35)
+    assert json_num(by_role, "Sparse infill") == .Some(5.0)
+}
+
+test "mcp slice returns stats and ignored settings and refuses non-model files" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_mcp")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            let prof = dir.join("prof.json")?
+            let out_gc = dir.join("out.gcode")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+            std.sys.Fs.write(prof, std.bytes.of_str("{\"mystery_key\":\"42\"}"))?
+
+            let args = "{\"models\":[${std.json.encode(cube)}],\"profiles\":[${std.json.encode(prof)}],\"output\":${std.json.encode(out_gc)}}"
+            let (is_err, _, sc) = rpc_call_tool(1, "slice", args)?
+            assert !is_err
+            let obj = sc ?? std.json.Value.Null
+            assert std.sys.Fs.exists(out_gc)?
+            let cost = json_num(obj, "cost") ?? -1.0
+            assert cost >= 0.0
+            let g_ok = match member(obj, "filament_g_by_tool") { .Some(.List { items }) => items.len() == 1, _ => false }
+            let mm_ok = match member(obj, "filament_mm_by_tool") { .Some(.List { items }) => items.len() == 1, _ => false }
+            assert g_ok && mm_ok
+            let by_role = member(obj, "by_role") ?? std.json.Value.Null
+            let outer_s = json_num(by_role, "Outer wall") ?? 0.0
+            assert outer_s > 0.0
+            let ignored = json_texts(member(obj, "ignored_settings"))
+            assert ignored.len() == 1 && ignored[0] == "mystery_key"
+
+            let bad_out = dir.join("bad.gcode")?
+            let bad_args = "{\"models\":[\"~/.zshrc\"],\"output\":${std.json.encode(bad_out)}}"
+            let (bad_err, bad_text, _) = rpc_call_tool(2, "slice", bad_args)?
+            assert bad_err && bad_text.contains("has to end in")
+            assert !std.sys.Fs.exists(bad_out)?
+        }
+    }
+}
+
+test "mcp calibrate writes valid temperature gcode and structured stats" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_mcp")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let out_gc = dir.join("temp.gcode")?
+            let args = "{\"kind\":\"temperature\",\"from\":220,\"to\":210,\"step\":5,\"output\":${std.json.encode(out_gc)}}"
+            let (is_err, _, sc) = rpc_call_tool(10, "calibrate", args)?
+            assert !is_err
+            let obj = sc ?? std.json.Value.Null
+            assert text_member(obj, "kind") == .Some("temperature")
+            assert json_num(obj, "from") == .Some(220.0)
+            assert json_num(obj, "to") == .Some(210.0)
+            assert json_num(obj, "step") == .Some(5.0)
+            let cost = json_num(obj, "cost") ?? -1.0
+            assert cost >= 0.0
+            let by_role = member(obj, "by_role") ?? std.json.Value.Null
+            assert (json_num(by_role, "Outer wall") ?? 0.0) > 0.0
+            let bytes = std.sys.Fs.read(out_gc)?
+            assert bytes.len() > 0
+            let r = makoslicer.review(bytes.view_of(), (250.0, 250.0, 250.0))
+            assert r.problems.is_empty()
+        }
+    }
+}
+
+test "mcp convert_model writes 3mf and stl, enforces overwrite and repairs meshes" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_mcp")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let closed = dir.join("closed.stl")?
+            let out_3mf = dir.join("out.3mf")?
+            let out_stl = dir.join("out.stl")?
+            std.sys.Fs.write(closed, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+
+            // Write 3MF
+            let a_3mf = "{\"models\":[${std.json.encode(closed)}],\"output\":${std.json.encode(out_3mf)}}"
+            let (e1, _, sc1) = rpc_call_tool(20, "convert_model", a_3mf)?
+            assert !e1
+            let o1 = sc1 ?? std.json.Value.Null
+            assert json_num(o1, "objects") == .Some(1.0)
+            assert json_num(o1, "triangles") == .Some(12.0)
+            assert json_num(o1, "open_edges_before") == .Some(0.0)
+            assert json_num(o1, "open_edges_after") == .Some(0.0)
+            assert model.load("out.3mf", std.sys.Fs.read(out_3mf)?)?.objects[0].mesh.tris.len() == 12
+
+            // Refuse overwrite by default
+            let (e2, t2, _) = rpc_call_tool(21, "convert_model", a_3mf)?
+            assert e2 && t2.contains("exists already")
+
+            // Allow overwrite when requested
+            let a_ow = "{\"models\":[${std.json.encode(closed)}],\"output\":${std.json.encode(out_3mf)},\"overwrite\":true}"
+            let (e3, _, _) = rpc_call_tool(22, "convert_model", a_ow)?
+            assert !e3
+
+            // Write STL
+            let a_stl = "{\"models\":[${std.json.encode(closed)}],\"output\":${std.json.encode(out_stl)}}"
+            let (e4, _, sc4) = rpc_call_tool(23, "convert_model", a_stl)?
+            assert !e4
+            assert json_num(sc4 ?? std.json.Value.Null, "triangles") == .Some(12.0)
+            assert model.load("out.stl", std.sys.Fs.read(out_stl)?)?.objects[0].mesh.tris.len() == 12
+
+            // Repair an open cube (missing 1 triangle -> 3 open edges)
+            let full = mcp_cube_mesh(10.0, 10.0, 10.0)
+            let open_tris: Vec<model.Tri> = []
+            for i in 1..12 { open_tris.push(full.tris[i]) }
+            let open_mesh = model.Mesh { verts: full.verts, tris: open_tris }
+            let open_path = dir.join("open_cube.stl")?
+            let rep_out = dir.join("repaired.stl")?
+            std.sys.Fs.write(open_path, model.write_stl(open_mesh))?
+            let a_rep = "{\"models\":[${std.json.encode(open_path)}],\"output\":${std.json.encode(rep_out)},\"repair\":true}"
+            let (e5, _, sc5) = rpc_call_tool(24, "convert_model", a_rep)?
+            assert !e5
+            let o5 = sc5 ?? std.json.Value.Null
+            assert json_num(o5, "open_edges_before") == .Some(3.0)
+            let repaired = json_texts(member(o5, "repaired"))
+            assert repaired.len() == 1 && repaired[0] == "open_cube"
+            assert std.sys.Fs.exists(rep_out)?
+        }
+    }
 }

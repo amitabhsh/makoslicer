@@ -9,7 +9,7 @@ Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.
 - [What it does and doesn't do](#what-it-does-and-doesnt-do)
 - [Setup](#setup)
 - [Check it by hand](#check-it-by-hand)
-- [The five tools](#the-five-tools)
+- [The seven tools](#the-seven-tools)
 - [How errors come back](#how-errors-come-back)
 - [What to ask your assistant](#what-to-ask-your-assistant)
 - [Protocol versions](#protocol-versions)
@@ -20,15 +20,17 @@ Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.
 
 ## What it does and doesn't do
 
-It gives the assistant five tools:
+It gives the assistant seven tools:
 
 | Tool | What it does | Writes a file? |
 |---|---|---|
 | `model_info` | size, volume and triangles of a model; is the surface closed? | no |
-| `list_settings` | find settings and printer presets | no |
-| `compare_settings` | time and filament for up to 100 variants | no |
+| `list_settings` | find settings, printer presets, process variants and materials | no |
+| `compare_settings` | time, filament, cost and role breakdown for up to 100 variants | no |
 | `slice` | make a G-code file | yes |
 | `check_gcode` | look for mistakes in a G-code file from any slicer | no |
+| `calibrate` | make a G-code test print (temperature, flow, pressure advance, max flow, retraction, tolerance) | yes |
+| `convert_model` | combine, transform, optionally repair and save models as one STL or 3MF file | yes |
 
 It does not:
 
@@ -147,7 +149,7 @@ Two replies come back. The notification gets none. Then the input ends and the s
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"objects\":[{\"file\":\"cube20.stl\",\"name\":\"cube20\",\"size_mm\":[20.00,20.00,20.00],\"volume_cm3\":8.00,\"triangles\":12,\"closed\":true,\"open_edges\":0}]}"}],"structuredContent":{"objects":[{"file":"cube20.stl","name":"cube20","size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles":12,"closed":true,"open_edges":0}]},"isError":false}}
 ```
 
-## The five tools
+## The seven tools
 
 A call is a `tools/call` request:
 
@@ -163,7 +165,7 @@ A successful reply holds the same object twice: as text in `content`, and as JSO
 
 Below, each example shows the call's `params` and the reply's `structuredContent`. They are from real runs, with `…` where shortened. Times such as `slicing_ms` will differ on your machine.
 
-Relative paths are resolved from the folder the server was started in. Your client chooses that folder, so use absolute paths. `~` is not expanded.
+Relative paths are resolved from the folder the server was started in. Your client chooses that folder, so use absolute paths. A leading `~/` is expanded using `HOME` (if `HOME` is unset or empty, the call fails). File name extensions are checked **before** `~/` expansion, so a path such as `~/.zshrc` is refused before it is looked up.
 
 ### model_info
 
@@ -188,14 +190,14 @@ Relative paths are resolved from the folder the server was started in. Your clie
 
 At most 40 settings come back. `total` says how many matched.
 
-With no arguments you get the categories and printer presets:
+With no arguments you get the categories, printer presets, process variants and materials:
 
 ```json
 {"name":"list_settings","arguments":{}}
 ```
 
 ```json
-{"categories":["Printer","Quality","Strength","Speed","Support","Other","Filament"],"printers":["Generic Marlin 220","Generic Klipper 250","Generic Klipper 350"],"total":177}
+{"categories":["Printer","Quality","Strength","Speed","Support","Other","Filament"],"printers":["Generic Marlin 220","Generic Klipper 250","Generic Klipper 350"],"variants":["0.12 Fine","0.20 Standard","0.28 Draft"],"materials":["PLA","PETG","ABS","ASA","TPU"],"total":177}
 ```
 
 ```json
@@ -212,13 +214,15 @@ With no arguments you get the categories and printer presets:
 |---|---|---|
 | `models` | list of paths, required | `.stl`, `.3mf`, `.obj`. Several are arranged on one bed |
 | `preset` | text | a printer name from `list_settings` |
-| `profiles` | list of paths | `.json` profiles, MakoSlicer's or OrcaSlicer's. Unsupported settings are counted in the reply |
+| `variant` | text | a process variant from `list_settings` (`0.12 Fine`, `0.20 Standard`, `0.28 Draft`) |
+| `material` | text | a material preset from `list_settings` (`PLA`, `PETG`, `ABS`, `ASA`, `TPU`) |
+| `profiles` | list of paths | `.json` profiles, MakoSlicer's or OrcaSlicer's. Unsupported setting names are returned in `ignored_settings` |
 | `scale` | number | above 0, up to 1000. Default 1 |
 | `rotate` | list of 3 numbers | degrees about X, Y, Z |
 | `copies` | whole number | 1 to 200 of each model. Default 1 |
 | `settings` | object | names and values (text, number, true or false), such as `{"layer_height": 0.12, "sparse_infill_density": "30%"}` |
 
-The order is: preset, then profiles, then `settings`. Later ones win.
+Settings apply in this order: `preset`, `variant`, `material`, `profiles`, `settings`. Later ones win.
 
 ### compare_settings
 
@@ -226,11 +230,13 @@ The order is: preset, then profiles, then `settings`. Later ones win.
 |---|---|---|
 | `variants` | list, required, 1 to 100 | each is `{"name": text (optional), "settings": object}` |
 
-Each variant changes settings on top of the shared ones. Nothing is written.
+Each variant changes settings on top of the shared ones. Nothing is written. Each result includes `cost`, `filament_g_by_tool`, `filament_mm_by_tool` and `by_role` (seconds per extrusion role); the top-level reply also lists `ignored_settings` (exact unsupported profile key names).
 
 ```json
 {"name":"compare_settings","arguments":{
-  "models":["/tmp/doc-mcp/prints/benchy.stl"],
+  "models":["/path/to/models/tee.stl"],
+  "variant":"0.20 Standard",
+  "material":"PLA",
   "variants":[
     {"name":"as is","settings":{}},
     {"name":"supports","settings":{"enable_support":true}},
@@ -238,11 +244,7 @@ Each variant changes settings on top of the shared ones. Nothing is written.
 ```
 
 ```json
-{"variants":[
-  {"name":"as is","print_seconds":2331,"print_time":"39 min","filament_g":10.72,"filament_m":3.59,"layers":240,"warnings":["Something starts in the air 6.2 mm above the bed. Turn on supports or turn the model."]},
-  {"name":"supports","print_seconds":3294,"print_time":"55 min","filament_g":12.93,"filament_m":4.33,"layers":240,"warnings":[]},
-  {"name":"typo","error":"there is no setting called layer_hight"}],
- "notes":[],"slicing_ms":1915}
+{"variants":[{"name":"as is","print_seconds":3155,"print_time":"53 min","filament_g":15.51,"filament_m":5.20,"layers":300,"cost":0.31,"filament_g_by_tool":[15.51],"filament_mm_by_tool":[5198.95],"by_role":{"Outer wall":350.58,"Inner wall":764.15,"Overhang wall":17.19,"Sparse infill":1241.45,"Solid infill":218.64,"Top surface":67.18,"Bottom surface":9.55,"Bridge":178.26,"Internal bridge":119.53},"warnings":[]},{"name":"supports","print_seconds":5182,"print_time":"1 h 26 min","filament_g":23.06,"filament_m":7.73,"layers":300,"cost":0.46,"filament_g_by_tool":[23.06],"filament_mm_by_tool":[7732.17],"by_role":{"Outer wall":287.00,"Inner wall":189.74,"Overhang wall":17.19,"Sparse infill":521.97,"Solid infill":215.54,"Top surface":67.18,"Bottom surface":9.55,"Bridge":178.26,"Internal bridge":119.53,"Support":1524.81,"Support interface":60.75},"warnings":[]},{"name":"typo","error":"there is no setting called layer_hight"}],"notes":[],"ignored_settings":[],"slicing_ms":38}
 ```
 
 A bad setting spoils only its own variant. It has `error` instead of numbers, so check for it.
@@ -258,16 +260,21 @@ The shared arguments, plus:
 
 ```json
 {"name":"slice","arguments":{
-  "models":["/tmp/doc-mcp/prints/benchy.stl"],
-  "output":"/tmp/doc-mcp/prints/benchy.gcode",
-  "settings":{"enable_support":true,"sparse_infill_density":"20%"}}}
+  "models":["/path/to/models/cube20.stl"],
+  "variant":"0.20 Standard",
+  "material":"PLA",
+  "profiles":["/tmp/m1doc-test/proc.json"],
+  "output":"/tmp/m1doc-test/cube.gcode",
+  "overwrite":true}}
 ```
 
 ```json
-{"file":"/tmp/doc-mcp/prints/benchy.gcode","print_seconds":3360,"print_time":"56 min","filament_g":13.46,"filament_m":4.51,"layers":240,"warnings":[],"slicing_ms":1408}
+{"file":"/private/tmp/m1doc-test/cube.gcode","print_seconds":842,"print_time":"14 min","filament_g":3.50,"filament_m":1.17,"layers":100,"cost":0.07,"filament_g_by_tool":[3.50],"filament_mm_by_tool":[1172.40],"by_role":{"Outer wall":83.60,"Inner wall":203.32,"Sparse infill":401.63,"Solid infill":39.28,"Top surface":11.41,"Bottom surface":17.07,"Internal bridge":19.01},"warnings":["/tmp/m1doc-test/proc.json: 1 settings read, 2 not supported"],"ignored_settings":["made_up_setting","brim_type"],"slicing_ms":11}
 ```
 
-**Read the warnings.** A file is written even when there are some.
+Here `proc.json` held `layer_height`, an unknown key `made_up_setting`, and an invalid value for `brim_type`.
+
+**Read the warnings and `ignored_settings`.** A file is written even when there are some.
 
 ### check_gcode
 
@@ -276,17 +283,88 @@ The shared arguments, plus:
 | `file` | path, required | `.gcode`, `.gco`, `.gc` or `.g` |
 | `bed` | list of 3 numbers above 0 | width, depth, height in mm. Without it, the room is not checked |
 
-It reports: nothing printed; printing without waiting for the nozzle; unfilled placeholders; printed lines below the bed; printing off the bed or too high (with `bed`); nozzle above 320 °C; bed above 130 °C. If the file calls a firmware macro such as `PRINT_START`, a missing heat wait is a note, not a problem.
+It reports: nothing printed; printing without waiting for the nozzle; extruding with no feed rate (`F`) set or with a zero or negative feed rate; extruding while the filament is still retracted; moves above 40 mm³/s volumetric flow (assuming 1.75 mm filament); unfilled placeholders; printed lines below the bed; printing off the bed or too high (with `bed`); nozzle above 320 °C; bed above 130 °C. It also reports `max_flow_mm3s`. If the file calls a firmware macro such as `PRINT_START`, a missing heat wait or missing initial feed rate is a note, not a problem.
 
 ```json
-{"name":"check_gcode","arguments":{"file":"/tmp/doc-mcp/prints/benchy.gcode","bed":[120,120,250]}}
+{"name":"check_gcode","arguments":{"file":"/tmp/m1doc-test/cube.gcode","bed":[100,100,250]}}
 ```
 
 ```json
-{"ok":false,"problems":["It prints from X 93.77 to 154.79 and Y 105.83 to 144.13, which is off a bed of 120.00 x 120.00 mm."],"notes":[],"lines":229903,"layers":240,"filament_m":4.51,"printed_mm":{"from":[93.77,105.83,0.20],"to":[154.79,144.13,48.00]},"nozzle_degrees":[220.00],"bed_degrees":[55.00],"bed_checked":true}
+{"ok":false,"problems":["It prints from X 115.21 to 134.79 and Y 115.21 to 134.79, which is off a bed of 100.00 x 100.00 mm."],"notes":[],"lines":6576,"layers":100,"filament_m":1.17,"max_flow_mm3s":15.00,"printed_mm":{"from":[115.21,115.21,0.20],"to":[134.79,134.79,20.00]},"nozzle_degrees":[220.00],"bed_degrees":[55.00],"bed_checked":true}
+```
+
+```json
+{"name":"check_gcode","arguments":{"file":"/tmp/m1doc-test/bad.gcode","bed":[250,250,250]}}
+```
+
+```json
+{"ok":false,"problems":["1 extruding moves have no feed rate (F) set.","1 extruding moves started while the filament was still retracted.","1 moves exceed 40 mm3/s volumetric flow (peak 693.29 mm3/s)."],"notes":[],"lines":8,"layers":1,"filament_m":0.05,"max_flow_mm3s":693.29,"printed_mm":{"from":[0.00,0.00,0.20],"to":[200.00,10.00,0.20]},"nozzle_degrees":[210.00],"bed_degrees":[60.00],"bed_checked":true}
 ```
 
 `"ok": true` means none of the checks above failed. It does not mean the print will succeed.
+
+### calibrate
+
+Writes a calibration test print as G-code. Before writing, it runs the `check_gcode` review against the configured bed; if any check fails, no file is written.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `kind` | text, required | `temperature`, `flow`, `pressure-advance`, `max-flow`, `retraction` or `tolerance` |
+| `from` | number | first value to try (defaults to the kind's usual range) |
+| `to` | number | last value to try |
+| `step` | number above 0 | difference between values |
+| `preset`, `variant`, `material`, `profiles`, `settings` | | same meaning and order as `slice`: `preset`, `variant`, `material`, `profiles`, `settings` |
+| `output` | path, required | must end in `.gcode`, `.gco`, `.gc` or `.g`. The folder must exist |
+| `overwrite` | true or false | replace an existing file. Default false |
+
+```json
+{"name":"calibrate","arguments":{
+  "kind":"temperature",
+  "from":210,
+  "to":195,
+  "step":5,
+  "preset":"Generic Klipper 250",
+  "material":"PLA",
+  "output":"/tmp/m1doc-test/temp.gcode",
+  "overwrite":true}}
+```
+
+```json
+{"file":"/private/tmp/m1doc-test/temp.gcode","kind":"temperature","from":210,"to":195,"step":5,"print_seconds":1355,"print_time":"23 min","filament_g":2.80,"filament_m":0.94,"layers":200,"cost":0.06,"filament_g_by_tool":[2.80],"filament_mm_by_tool":[937.44],"by_role":{"Outer wall":394.13,"Inner wall":350.95,"Overhang wall":9.20,"Sparse infill":327.36,"Solid infill":107.00,"Top surface":19.90,"Bottom surface":7.19,"Bridge":37.13,"Internal bridge":6.51},"warnings":[],"ignored_settings":[],"slicing_ms":13}
+```
+
+### convert_model
+
+Writes one or more models—transformed, copied and optionally arranged and repaired—as a single `.stl` or `.3mf` file.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `models` | list of paths, required, 1 to 50 | `.stl`, `.3mf` or `.obj` files |
+| `output` | path, required | must end in `.stl` or `.3mf`. The folder must exist |
+| `overwrite` | true or false | replace an existing file. Default false |
+| `repair` | true or false | drop degenerate or duplicate triangles and unify winding on unsound meshes. Default false |
+| `scale` | number | above 0, up to 1000. Default 1 |
+| `rotate` | list of 3 numbers | degrees about X, Y, Z |
+| `copies` | whole number | 1 to 200 of each model. Default 1 |
+| `arrange` | true or false | stand the models on the plate beside each other. Default true |
+
+```json
+{"name":"convert_model","arguments":{
+  "models":["/tmp/m1doc-test/broken.stl"],
+  "output":"/tmp/m1doc-test/fixed.stl",
+  "overwrite":true,
+  "repair":true}}
+```
+
+```json
+{"file":"/private/tmp/m1doc-test/fixed.stl","objects":1,"triangles":11,"bytes":634,"repaired":["broken"],"open_edges_before":5,"open_edges_after":3,"notes":[]}
+```
+
+Here `broken.stl` was a cube missing one face, with one duplicate face and one degenerate triangle. `repaired` names each unsound object that was repaired; when every mesh is already sound (as in the `plate.3mf` run below), `repaired` is empty:
+
+```json
+{"file":"/private/tmp/m1doc-test/plate.3mf","objects":4,"triangles":80,"bytes":5992,"repaired":[],"open_edges_before":0,"open_edges_after":0,"notes":[]}
+```
 
 ## How errors come back
 
@@ -301,7 +379,7 @@ There are two kinds.
 An unknown argument is refused, not ignored:
 
 ```text
-There is no argument called colour. This tool takes models, preset, profiles, scale, rotate, copies, settings, output, overwrite.
+There is no argument called colour. This tool takes models, preset, variant, material, profiles, scale, rotate, copies, settings, output, overwrite.
 ```
 
 **The message itself is wrong.** You get a JSON-RPC `error`:
@@ -330,12 +408,14 @@ These show the tools we expect an assistant to use. We did not test this with a 
 | "Slice it for a Generic Marlin 220 with supports, and save it next to the model." | `list_settings`, `slice` |
 | "Make four copies, turned 90 degrees, using my profiles `printer.json` and `pla.json`." | `slice` |
 | "Check this G-code from my old slicer. My printer is 220 × 220 × 250." | `check_gcode` |
+| "Write a PLA temperature tower from 210 to 195 °C." | `calibrate` |
+| "Repair this broken STL and pack two copies onto a 3MF plate." | `convert_model` |
 
 Give full paths. Say which printer and filament you have.
 
 ## Protocol versions
 
-The server speaks both styles of MCP and keeps no state between requests.
+The server speaks both styles of MCP. Between requests, it keeps only an in-memory LRU session cache of the 3 most recently used scenes (keyed by resolved model path, file size/mtime/ctime/inode/device, scale, rotation, copies, and bed size). Repeated `slice` or `compare_settings` calls for the same models and placing skip re-reading, placing, and cutting, and any change to a model file on disk invalidates its entry automatically.
 
 - **2026-07-28.** There is no handshake. Each request names the version in `params._meta["io.modelcontextprotocol/protocolVersion"]`. `server/discover` lists what is supported. Results carry `resultType` and the server's name.
 - **2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05.** The client starts with `initialize`. If it asks for a version not in this list, the server answers `2025-11-25`.
@@ -358,12 +438,14 @@ With the Python SDK 2.4.1, the default mode connected with `2026-07-28` and `mod
 | `compare_settings` | models, `.json` profiles | nothing |
 | `slice` | models, `.json` profiles | one `.gcode` `.gco` `.gc` `.g` file |
 | `check_gcode` | `.gcode` `.gco` `.gc` `.g` | nothing |
+| `calibrate` | `.json` profiles | one `.gcode` `.gco` `.gc` `.g` file |
+| `convert_model` | `.stl` `.3mf` `.obj` | one `.stl` or `.3mf` file |
 | `list_settings` | nothing | nothing |
 
 - Only the paths given in the call are used.
-- A file is refused by its **name ending** before it is opened.
+- A file is refused by its **name ending** before it is opened and before `~/` is expanded.
 - An existing file is not replaced unless the call has `"overwrite": true`.
-- Before writing, `slice` runs the `check_gcode` checks against the configured bed. If one fails, there is no file:
+- Before writing, `slice` and `calibrate` run the `check_gcode` checks against the configured bed. If one fails, there is no file:
 
   ```text
   The G-code did not pass its own check, so no file was written: It heats the nozzle to 400.00 degrees, too hot for most printers.
@@ -474,7 +556,7 @@ Our output:
 
 ```text
 protocol 2026-07-28
-tools ['slice', 'compare_settings', 'list_settings', 'model_info', 'check_gcode']
+tools ['slice', 'compare_settings', 'list_settings', 'model_info', 'check_gcode', 'calibrate', 'convert_model']
 0.16 mm 47 min 10.99 g 
 0.2 mm 39 min 10.72 g 
 0.28 mm 32 min 11.17 g 
