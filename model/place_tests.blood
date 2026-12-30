@@ -1,0 +1,102 @@
+namespace model
+
+/// Whether two boxes are at least `gap` apart in x or in y.
+priv fn place_clear(a: model.Bounds, b: model.Bounds, gap: f64) -> bool {
+    let g = gap - 1.0e-4
+    let apart_x = b.min.x.to_f64() - a.max.x.to_f64() >= g || a.min.x.to_f64() - b.max.x.to_f64() >= g
+    let apart_y = b.min.y.to_f64() - a.max.y.to_f64() >= g || a.min.y.to_f64() - b.max.y.to_f64() >= g
+    apart_x || apart_y
+}
+
+test "a quarter turn about z sends the x axis to the y axis" {
+    let t = model.Transform.identity().rotate_z(90.0)
+    let p = t.point(model.v3(1.0, 0.0, 0.0))
+    assert p.x.to_f64().abs() < 1.0e-6
+    assert (p.y.to_f64() - 1.0).abs() < 1.0e-6
+    assert p.z == 0.0
+}
+
+test "a quarter turn about x sends the y axis to the z axis" {
+    let t = model.Transform.identity().rotate_x(90.0)
+    let p = t.point(model.v3(0.0, 1.0, 0.0))
+    assert p.y.to_f64().abs() < 1.0e-6
+    assert (p.z.to_f64() - 1.0).abs() < 1.0e-6
+}
+
+test "a transform applies its steps in the order they were added" {
+    let scaled_then_moved = model.Transform.identity().scale(2.0, 2.0, 2.0).r#move(1.0, 0.0, 0.0)
+    let p = scaled_then_moved.point(model.v3(1.0, 1.0, 1.0))
+    assert p.x == 3.0
+    assert p.y == 2.0
+    assert p.z == 2.0
+    let a = model.Transform.identity().scale(2.0, 2.0, 2.0)
+    let b = model.Transform.identity().r#move(1.0, 0.0, 0.0)
+    let q = a.then(b).point(model.v3(1.0, 1.0, 1.0))
+    assert q.x == 3.0
+    assert q.y == 2.0
+}
+
+test "moving the cube by 5 mm up and then dropping it to the plate puts its lowest corner at zero" {
+    let up = fixture_cube().transformed(model.Transform.identity().r#move(0.0, 0.0, 5.0))
+    assert up.bounds().min.z == 5.0
+    let m = up
+    model.drop_to_plate(mut m)
+    assert m.bounds().min.z == 0.0
+    assert m.bounds().max.z == 10.0
+}
+
+test "a mirrored cube keeps its outward faces, so its volume stays positive and it stays closed" {
+    let mirrored = fixture_cube().transformed(model.Transform.identity().scale(-1.0, 1.0, 1.0))
+    assert mirrored.open_edges() == 0
+    assert (mirrored.volume() - 1000.0).abs() < 1.0e-6
+}
+
+test "a transform that does not mirror keeps the triangles' winding" {
+    let turned = fixture_cube().transformed(model.Transform.identity().rotate_z(37.0))
+    assert (turned.volume() - 1000.0).abs() < 1.0e-3
+}
+
+test "four cubes of 10 mm with a 2 mm gap sit in one row centred on a 100 mm bed" {
+    let s = model.Scene { objects: [] }
+    for i in 0..4 { s.objects.push(model.Object { name: "c${i}", mesh: fixture_cube() }) }
+    assert model.arrange(mut s, 100.0, 100.0, 2.0)
+    let first = s.objects[0].mesh.bounds()
+    let last = s.objects[3].mesh.bounds()
+    assert (first.min.x.to_f64() - 27.0).abs() < 1.0e-4
+    assert (last.max.x.to_f64() - 73.0).abs() < 1.0e-4
+    assert (first.min.y.to_f64() - 45.0).abs() < 1.0e-4
+    assert (first.max.y.to_f64() - 55.0).abs() < 1.0e-4
+    assert (s.objects[1].mesh.bounds().min.x.to_f64() - 39.0).abs() < 1.0e-4
+}
+
+test "objects of mixed sizes keep the gap between their boxes and stay on the bed" {
+    let sizes: [(f64, f64); 5] = [(10.0, 10.0), (20.0, 5.0), (7.0, 13.0), (15.0, 15.0), (4.0, 4.0)]
+    let s = model.Scene { objects: [] }
+    for k in 0..sizes.len() {
+        let (w, d) = sizes[k]
+        let mesh = fixture_cube().transformed(model.Transform.identity().scale(w / 10.0, d / 10.0, 1.0))
+        s.objects.push(model.Object { name: "o${k}", mesh })
+    }
+    assert model.arrange(mut s, 60.0, 60.0, 3.0)
+    for i in 0..s.objects.len() {
+        let bi = s.objects[i].mesh.bounds()
+        assert bi.min.x.to_f64() >= -1.0e-4 && bi.max.x.to_f64() <= 60.0 + 1.0e-4
+        assert bi.min.y.to_f64() >= -1.0e-4 && bi.max.y.to_f64() <= 60.0 + 1.0e-4
+        for j in i + 1..s.objects.len() {
+            assert place_clear(bi, s.objects[j].mesh.bounds(), 3.0)
+        }
+    }
+}
+
+test "objects that do not fit on the bed are refused and the scene is left as it was" {
+    let s = model.Scene { objects: [] }
+    for i in 0..4 { s.objects.push(model.Object { name: "c${i}", mesh: fixture_cube() }) }
+    assert !model.arrange(mut s, 15.0, 15.0, 2.0)
+    assert s.objects[0].mesh.verts[0].x == 0.0
+    assert s.objects[3].mesh.verts[6].x == 10.0
+}
+
+test "an empty scene arranges trivially" {
+    let s = model.Scene { objects: [] }
+    assert model.arrange(mut s, 10.0, 10.0, 1.0)
+}

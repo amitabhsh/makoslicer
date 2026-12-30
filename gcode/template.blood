@@ -1,0 +1,202 @@
+/// Filling placeholders in the user's own G-code: `{name}`, `[name]`, `{sums * 2}` and
+/// `{if ...}{elsif ...}{else}{endif}`, as OrcaSlicer's profiles use them.
+namespace gcode
+
+/// A placeholder name and what stands for it. `items` has the values of a list, such as one for
+/// each tool; `value` is then the one that the name alone means.
+priv struct Var { name: str, value: str, items: Vec<str> = [] }
+
+priv fn var(name: str, move value: str) -> Var { Var { name: name.clone(), value } }
+
+priv fn many(name: str, move items: Vec<str>) -> Var { Var { name: name.clone(), value: if items.is_empty() { "" } else { items[0].clone() }, items } }
+
+priv fn name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// An `{if}` that is open: whether one of its parts was written already, and whether this one is.
+@derive(Copy)
+priv struct Branch { done: bool, live: bool }
+
+/// Writes `text` with its placeholders replaced. What can't be worked out stays as it is; outside
+/// comments it is also added to `unknown`, once.
+priv fn expand(text: str, vars: [Var], mut out: std.bytes.Bytes, mut unknown: Vec<str>) {
+    let n = text.len()
+    let open: Vec<Branch> = []
+    let remark = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let c = text.byte(i)
+        let live = open.is_empty() || open[open.len() - 1].live
+        if c == '\n' { remark = false }
+        if c == ';' { remark = true }
+        if c == '{' || c == '[' {
+            let j = closing(text, i)
+            if j < n {
+                let inside = "${text[i + 1..j]}"
+                let word = first_word(inside)
+                if c == '{' && (word == "if" || word == "elsif" || word == "else" || word == "endif") {
+                    branch(word, inside, live, vars, mut open, mut unknown)
+                    continue(j + 1)
+                }
+                if !live { continue(j + 1) }
+                // Square brackets hold a name, maybe with a place in its list; other uses belong to the printer.
+                if c == '{' || is_name(inside) || (!word.is_empty() && is_name(word) && inside.len() > word.len() && inside.byte(word.len()) == '[') {
+                    if value_of(inside, vars) is .Some(v) {
+                        out.push_str(v)
+                    } else {
+                        out.push_str(text[i..j + 1])
+                        if !remark { note_unknown(inside, mut unknown) }
+                    }
+                    continue(j + 1)
+                }
+            }
+        }
+        if live { out.push_byte(c) }
+        continue(i + 1)
+    }
+}
+
+priv fn note_unknown(what: str, mut unknown: Vec<str>) { if !unknown.contains(what) { unknown.push(what.clone()) } }
+
+/// Where the bracket that opens at `i` closes, or the end of the text. Quoted ones don't count.
+priv fn closing(text: str, i: u64) -> u64 {
+    let (up, down): (u8, u8) = if text.byte(i) == '{' { ('{', '}') } else { ('[', ']') }
+    let depth: u64 = 0
+    let quoted = false
+    for j in i..text.len() {
+        let c = text.byte(j)
+        if c == '"' { quoted = !quoted }
+        if quoted { continue }
+        if c == up { depth += 1 }
+        if c == down {
+            depth -= 1
+            if depth == 0 { return j }
+        }
+    }
+    text.len()
+}
+
+priv fn is_name(s: str) -> bool {
+    if s.is_empty() || (s.byte(0) >= '0' && s.byte(0) <= '9') { return false }
+    for i in 0..s.len() { if !name_byte(s.byte(i)) { return false } }
+    true
+}
+
+priv fn first_word(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\n') { i += 1 }
+    let j = i
+    while j < s.len() && name_byte(s.byte(j)) { j += 1 }
+    "${s[i..j]}"
+}
+
+/// Goes into, along or out of an `{if}`. A condition that can't be worked out counts as false.
+priv fn branch(word: str, inside: str, live: bool, vars: [Var], mut open: Vec<Branch>, mut unknown: Vec<str>) {
+    let last = open.len()
+    if word == "endif" {
+        if last > 0 { open.truncate(last - 1) }
+        return
+    }
+    let outer = if word == "if" { live } else { last < 2 || open[last - 2].live }
+    let before = if word == "if" || last == 0 { false } else { open[last - 1].done }
+    let holds = outer && !before && (word == "else" || condition("${inside.trim()[word.len()..]}", vars, mut unknown))
+    let b = Branch { done: before || holds, live: holds }
+    if word == "if" { open.push(b) } else if last > 0 { open[last - 1] = b }
+}
+
+priv fn condition(text: str, vars: [Var], mut unknown: Vec<str>) -> bool {
+    match truth_of(text, vars) {
+        .Some(b) => b,
+        .None => {
+            note_unknown("${text.trim()}", mut unknown)
+            false
+        },
+    }
+}
+
+/// Makes sure that what was written ends with a new line.
+priv fn end_line(mut out: std.bytes.Bytes) {
+    let n = out.len()
+    if n > 0 && out.view_of()[n - 1] != '\n' { out.push_byte('\n') }
+}
+
+priv fn amount_text(v: f64) -> str {
+    let b = std.bytes.Bytes.new()
+    push_amount(mut b, v)
+    b.to_str() ?? ""
+}
+
+/// What the texts may ask about the whole print. Lengths are micrometres.
+@derive(Copy)
+priv struct About { layers: u64, top: i64, first: geom.Box, tool: u8, tools: u64, swaps: u64 }
+
+priv fn pair(x: i64, y: i64) -> Vec<str> { [amount_text(x.to_f64() / 1000.0), amount_text(y.to_f64() / 1000.0)] }
+
+/// One value for each tool.
+priv fn each(name: str, s: conf.Settings, tool: u8, get: fn(conf.Filament) -> str) -> Var {
+    let items: Vec<str> = []
+    for t in 0..std.num.max(s.filaments.len(), 1) { items.push(get(filament(s, t.to_u8()))) }
+    let v = many(name, move items)
+    v.value = get(filament(s, tool))
+    v
+}
+
+/// What the start, end, layer and filament-change texts may name.
+priv fn settings_vars(s: conf.Settings, tool: u8, a: About) -> Vec<Var> {
+    let out: Vec<Var> = []
+    for name in ["nozzle_temperature", "temperature"] { out.push(each(name, s, tool, { f => "${f.nozzle_temperature}" })) }
+    for name in ["nozzle_temperature_initial_layer", "first_layer_temperature"] { out.push(each(name, s, tool, { f => "${f.nozzle_temperature_initial_layer}" })) }
+    for name in ["bed_temperature", "hot_plate_temp"] { out.push(each(name, s, tool, { f => "${f.hot_plate_temp}" })) }
+    for name in ["bed_temperature_initial_layer", "bed_temperature_initial_layer_single", "first_layer_bed_temperature", "hot_plate_temp_initial_layer"] {
+        out.push(each(name, s, tool, { f => "${f.hot_plate_temp_initial_layer}" }))
+    }
+    out.push(each("filament_type", s, tool, { f => f.filament_type.clone() }))
+    out.push(each("filament_colour", s, tool, { f => f.filament_colour.clone() }))
+    out.push(each("filament_diameter", s, tool, { f => amount_text(f.filament_diameter) }))
+    out.push(each("filament_max_volumetric_speed", s, tool, { f => amount_text(f.filament_max_volumetric_speed) }))
+    out.push(each("filament_flow_ratio", s, tool, { f => amount_text(f.filament_flow_ratio) }))
+    out.push(each("pressure_advance", s, tool, { f => amount_text(f.pressure_advance) }))
+    out.push(each("fan_max_speed", s, tool, { f => amount_text(f.fan_max_speed) }))
+    out.push(each("fan_min_speed", s, tool, { f => amount_text(f.fan_min_speed) }))
+    // The preview and the profiles know one kind of plate.
+    out.push(var("curr_bed_type", "High Temp Plate"))
+    out.push(var("print_sequence", "by layer"))
+    let used: Vec<str> = []
+    for t in 0..std.num.max(a.tools, 1) { used.push(if t < s.filaments.len() || t == a.tool.to_u64() { "true" } else { "false" }) }
+    out.push(many("is_extruder_used", move used))
+    for name in ["initial_tool", "initial_extruder", "initial_no_support_extruder"] { out.push(var(name, "${a.tool}")) }
+    out.push(var("current_extruder", "$tool"))
+    out.push(var("printer_model", s.printer_model.clone()))
+    for name in ["total_layers", "total_layer_count"] { out.push(var(name, "${a.layers}")) }
+    out.push(var("layer_num", "${a.layers}"))
+    out.push(var("enable_prime_tower", if s.enable_prime_tower { "true" } else { "false" }))
+    for name in ["printer_notes", "filament_notes"] { out.push(var(name, "")) }
+    out.push(var("total_toolchanges", "${a.swaps}"))
+    let numbers: Vec<(str, f64)> = [
+        ("nozzle_diameter", s.nozzle_diameter), ("layer_height", s.layer_height), ("initial_layer_print_height", s.initial_layer_print_height), ("first_layer_height", s.initial_layer_print_height),
+        ("bed_size_x", s.bed_size_x), ("bed_size_y", s.bed_size_y), ("printable_height", s.printable_height), ("max_print_height", s.printable_height),
+        ("retraction_length", s.retraction_length), ("retraction_speed", s.retraction_speed), ("deretraction_speed", s.deretraction_speed), ("z_hop", s.z_hop),
+        ("travel_speed", s.travel_speed), ("outer_wall_speed", s.outer_wall_speed), ("inner_wall_speed", s.inner_wall_speed), ("initial_layer_speed", s.initial_layer_speed),
+        ("default_acceleration", s.default_acceleration), ("outer_wall_acceleration", s.outer_wall_acceleration), ("inner_wall_acceleration", s.inner_wall_acceleration),
+        ("top_surface_acceleration", s.top_surface_acceleration), ("initial_layer_acceleration", s.initial_layer_acceleration), ("travel_acceleration", s.travel_acceleration),
+        ("machine_max_acceleration_x", s.machine_max_acceleration_x), ("machine_max_acceleration_y", s.machine_max_acceleration_y), ("machine_max_acceleration_z", s.machine_max_acceleration_z),
+        ("machine_max_acceleration_e", s.machine_max_acceleration_e), ("max_z", a.top.to_f64() / 1000.0), ("max_print_z", a.top.to_f64() / 1000.0), ("max_layer_z", a.top.to_f64() / 1000.0),
+        ("layer_z", a.top.to_f64() / 1000.0), ("machine_max_acceleration_extruding", s.machine_max_acceleration_x), ("machine_max_acceleration_travel", s.travel_acceleration),
+        ("machine_max_acceleration_retracting", s.machine_max_acceleration_e), ("machine_max_jerk_x", s.machine_max_jerk_x), ("machine_max_jerk_y", s.machine_max_jerk_y),
+        ("retract_restart_extra", s.retract_restart_extra), ("scan_first_layer", 0.0), ("timelapse_type", 0.0),
+        ("outer_wall_volumetric_speed", s.outer_wall_speed * s.outer_wall_line_width * s.layer_height), ("z_offset", 0.0),
+        // There is no setting for a heated chamber.
+        ("chamber_temperature", 0.0), ("overall_chamber_temperature", 0.0),
+    ]
+    for p in numbers { out.push(var(p.0, amount_text(p.1))) }
+    let (w, d) = (conf.um(s.bed_size_x), conf.um(s.bed_size_y))
+    let b = if a.first.is_empty() { geom.Box.none().with(geom.pt(0, 0)).with(geom.pt(w, d)) } else { a.first }
+    out.push(many("first_layer_print_min", pair(b.min.x, b.min.y)))
+    out.push(many("first_layer_print_max", pair(b.max.x, b.max.y)))
+    out.push(many("adaptive_bed_mesh_min", pair(b.min.x, b.min.y)))
+    out.push(many("adaptive_bed_mesh_max", pair(b.max.x, b.max.y)))
+    out.push(many("first_layer_print_size", pair(b.max.x - b.min.x, b.max.y - b.min.y)))
+    out.push(many("print_bed_min", pair(0, 0)))
+    out.push(many("print_bed_max", pair(w, d)))
+    out.push(many("print_bed_size", pair(w, d)))
+    out
+}

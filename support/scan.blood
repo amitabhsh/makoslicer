@@ -1,0 +1,98 @@
+/// Straight fill lines, for support, rafts and finding bridges.
+namespace support
+
+/// One piece of a level line inside an area.
+@derive(Copy)
+priv struct Span { row: i64, y: i64, x0: i64, x1: i64 }
+
+@derive(Copy)
+priv struct Hit { row: i64, x: i64 }
+
+@inline
+priv fn turned(p: geom.Pt, on: bool) -> geom.Pt { if on { geom.pt(p.y, p.x) } else { p } }
+
+/// `p` mirrored at the line `x = y`, so that level lines become upright ones.
+priv fn transposed(p: geom.Polys) -> geom.Polys {
+    geom.Polys { loops: [geom.Loop { pts: [geom.pt(q.y, q.x) for q in l.pts] } for l in p.loops] }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { -((b - 1 - a) / b) } }
+
+/// The pieces of the lines `y = row * pitch + pitch / 2` inside `area`, by row, then `x`. The
+/// lines are fixed to the plate, so that they stack from layer to layer.
+priv fn scan(area: geom.Polys, pitch: i64) -> Vec<Span> {
+    let hits: Vec<Hit> = []
+    let half = pitch / 2
+    for l in area.loops {
+        let n = l.pts.len()
+        if n < 3 { continue }
+        let a = l.pts[n - 1]
+        for b in l.pts {
+            if a.y != b.y {
+                let (lo, hi) = (std.num.min(a.y, b.y), std.num.max(a.y, b.y))
+                let row = floor_div(lo - half + pitch - 1, pitch)
+                while row * pitch + half < hi {
+                    let t = (row * pitch + half - a.y).to_f64() / (b.y - a.y).to_f64()
+                    hits.push(Hit { row, x: a.x + ((b.x - a.x).to_f64() * t).round().to_i64() })
+                    row += 1
+                }
+            }
+            a = b
+        }
+    }
+    hits.sort_by { p, q => if p.row != q.row { p.row.cmp(q.row) } else { p.x.cmp(q.x) } }
+    let out: Vec<Span> = []
+    let i: u64 = 0
+    while i + 1 < hits.len() {
+        if hits[i].row != hits[i + 1].row {
+            i += 1
+            continue
+        }
+        let (p, q) = (hits[i], hits[i + 1])
+        if q.x > p.x { out.push(Span { row: p.row, y: p.row * pitch + half, x0: p.x, x1: q.x }) }
+        i += 2
+    }
+    out
+}
+
+/// A zigzag that is still growing.
+priv struct Chain { row: i64, forward: bool, pts: Vec<geom.Pt> }
+
+/// Whether the way from `a` to `b` keeps inside.
+priv fn stays(inside: geom.Strips, a: geom.Pt, b: geom.Pt) -> bool {
+    for i in 1..4 {
+        let k: i64 = i.to_i64()
+        if !inside.contains(geom.pt(a.x + (b.x - a.x) * k / 4, a.y + (b.y - a.y) * k / 4)) { return false }
+    }
+    true
+}
+
+/// Lines `pitch` apart inside `area`, upright or level, joined end to end where the way between
+/// them keeps inside.
+priv fn filled(area: geom.Polys, pitch: i64, upright: bool) -> Vec<geom.Line> {
+    let flat = if upright { transposed(area) } else { area.clone() }
+    let spans = scan(flat, pitch)
+    if spans.is_empty() { return [] }
+    let inside = geom.Strips.new(geom.offset(flat, 20, geom.MITER))
+    let chains: Vec<Chain> = []
+    let open: u64 = 0
+    for sp in spans {
+        while open < chains.len() && chains[open].row < sp.row - 1 { open += 1 }
+        let joined = for k in open..chains.len() {
+            if chains[k].row != sp.row - 1 { continue }
+            let end = chains[k].pts[chains[k].pts.len() - 1]
+            let forward = !chains[k].forward
+            let start = geom.pt(if forward { sp.x0 } else { sp.x1 }, sp.y)
+            if geom.dist(end, start) > 2.5 * pitch.to_f64() || !stays(inside, end, start) { continue }
+            chains[k].pts.push(start)
+            chains[k].pts.push(geom.pt(if forward { sp.x1 } else { sp.x0 }, sp.y))
+            chains[k].row = sp.row
+            chains[k].forward = forward
+            break true
+        } else {
+            false
+        }
+        if !joined { chains.push(Chain { row: sp.row, forward: true, pts: [geom.pt(sp.x0, sp.y), geom.pt(sp.x1, sp.y)] }) }
+    }
+    [geom.Line { pts: [turned(p, upright) for p in c.pts] } for c in chains]
+}

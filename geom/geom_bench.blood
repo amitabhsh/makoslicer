@@ -1,0 +1,34 @@
+namespace geom
+
+/// A wavy ring with `n` points, like a detailed layer of a model.
+priv fn wavy(n: u64, radius: f64) -> geom.Polys {
+    let pts: Vec<geom.Pt> = []
+    for i in 0..n {
+        let t = i.to_f64() / n.to_f64() * 6.283185307179586
+        let r = radius + 900.0 * std.f64.sin(t * 40.0) + 60.0 * std.f64.sin(t * 777.0)
+        pts.push(geom.pt((r * std.f64.cos(t)).round().to_i64(), (r * std.f64.sin(t)).round().to_i64()))
+    }
+    geom.Polys { loops: [geom.Loop { pts }] }
+}
+
+pub fn bench_offset_inward_4k(mut b: std.perf.Bencher) -> u64 {
+    let p = wavy(4000, 40000.0)
+    let n: u64 = 0
+    while b.step() { n += geom.offset(p, -450, geom.MITER).loops.len() }
+    n
+}
+
+pub fn bench_diff_4k(mut b: std.perf.Bencher) -> u64 {
+    let p = wavy(4000, 40000.0)
+    let q = wavy(3900, 39800.0)
+    let n: u64 = 0
+    while b.step() { n += geom.diff(p, q).loops.len() }
+    n
+}
+
+pub fn bench_offset_inward_200(mut b: std.perf.Bencher) -> u64 {
+    let p = wavy(200, 20000.0)
+    let n: u64 = 0
+    while b.step() { n += geom.offset(p, -450, geom.MITER).loops.len() }
+    n
+}

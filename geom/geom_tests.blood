@@ -1,0 +1,230 @@
+namespace geom
+
+priv fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> geom.Polys {
+    geom.Polys { loops: [geom.Loop { pts: [geom.pt(x0, y0), geom.pt(x1, y0), geom.pt(x1, y1), geom.pt(x0, y1)] }] }
+}
+
+/// A closed walk through random points, which crosses itself.
+priv fn tangle(mut r: Rand, n: u64, size: i64) -> geom.Loop {
+    let pts: Vec<geom.Pt> = []
+    for _ in 0..n { pts.push(geom.pt(r.below(size), r.below(size))) }
+    geom.Loop { pts }
+}
+
+@derive(Copy)
+priv struct Rand { s: u64 }
+@overflow(wrap)
+priv fn Rand.next(mut r: Rand) -> u64 {
+    r.s = r.s * 6364136223846793005 + 1442695040888963407
+    let x = r.s
+    (x ^ (x >> 29)) >> 8
+}
+priv fn Rand.below(mut r: Rand, n: i64) -> i64 { (r.next() % n.to_u64()).to_i64() }
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+/// The winding number of `loops` around `p`, counted the slow and simple way.
+priv fn winding(loops: [geom.Loop], p: geom.Pt) -> i64 {
+    let w: i64 = 0
+    for l in loops {
+        let n = l.pts.len()
+        for i in 0..n {
+            let (a, b) = (l.pts[i], l.pts[(i + 1) % n])
+            if a.y <= p.y && b.y > p.y && geom.cross(a, b, p) > 0 { w += 1 }
+            if a.y > p.y && b.y <= p.y && geom.cross(a, b, p) < 0 { w -= 1 }
+        }
+    }
+    w
+}
+
+priv fn clear_of(loops: [geom.Loop], p: geom.Pt, d: f64) -> bool {
+    for l in loops {
+        let n = l.pts.len()
+        for i in 0..n { if geom.dist_to(l.pts[i], l.pts[(i + 1) % n], p) < d { return false } }
+    }
+    true
+}
+
+test "booleans of two squares" {
+    let (a, b) = (rect(0, 0, 10000, 10000), rect(5000, 5000, 15000, 15000))
+    assert near(geom.union(a, b).area_mm2(), 175.0, 0.0001)
+    assert near(geom.intersect(a, b).area_mm2(), 25.0, 0.0001)
+    assert near(geom.diff(a, b).area_mm2(), 75.0, 0.0001)
+    assert near(geom.xor(a, b).area_mm2(), 150.0, 0.0001)
+}
+
+test "a hole is a clockwise outline" {
+    let r = geom.diff(rect(0, 0, 10000, 10000), rect(2000, 2000, 4000, 4000))
+    assert r.loops.len() == 2
+    assert near(r.area_mm2(), 96.0, 0.0001)
+    assert geom.islands(r).len() == 1
+    assert !r.contains(geom.pt(3000, 3000)) && r.contains(geom.pt(1000, 1000))
+}
+
+test "squares that share a side join and squares that touch at a corner stay apart" {
+    let side = geom.union(rect(0, 0, 1000, 1000), rect(1000, 0, 2000, 1000))
+    assert side.loops.len() == 1 && side.loops[0].pts.len() == 4
+    let corner = geom.union(rect(0, 0, 1000, 1000), rect(1000, 1000, 2000, 2000))
+    assert corner.loops.len() == 2
+}
+
+test "offset of a square" {
+    let a = rect(0, 0, 10000, 10000)
+    assert near(geom.offset(a, 1000, geom.MITER).area_mm2(), 144.0, 0.0001)
+    assert near(geom.offset(a, -1000, geom.MITER).area_mm2(), 64.0, 0.0001)
+    assert geom.offset(a, -5000, geom.MITER).is_empty()
+    let r = geom.offset(a, 1000, geom.ROUND).area_mm2()
+    assert near(r, 100.0 + 40.0 + 3.14159, 0.03)
+}
+
+test "shrinking splits a dumbbell" {
+    let d = geom.union(geom.union(rect(0, 0, 10000, 10000), rect(9000, 4000, 21000, 6000)), rect(20000, 0, 30000, 10000))
+    assert geom.offset(d, -1500, geom.MITER).loops.len() == 2
+    assert geom.opened(d, 1500, geom.MITER).loops.len() == 2
+}
+
+test "random tangles agree with counting windings" {
+    let r = Rand { s: 7 }
+    for round in 0..150 {
+        let a = [tangle(mut r, 3 + r.next() % 12, 2000 + round.to_i64() * 300)]
+        let b = [tangle(mut r, 3 + r.next() % 12, 2000 + round.to_i64() * 300)]
+        for op in [geom.Op.Union, geom.Op.Intersect, geom.Op.Diff, geom.Op.Xor] {
+            let c = geom.combine(a, b, op)
+            for _ in 0..40 {
+                let p = geom.pt(r.below(2000 + round.to_i64() * 300), r.below(2000 + round.to_i64() * 300))
+                if !clear_of(a, p, 6.0) || !clear_of(b, p, 6.0) { continue }
+                let (wa, wb) = (winding(a, p), winding(b, p))
+                let want = match op {
+                    .Union => wa > 0 || wb > 0,
+                    .Intersect => wa > 0 && wb > 0,
+                    .Diff => wa > 0 && wb <= 0,
+                    .Xor => (wa > 0) != (wb > 0),
+                    _ => false,
+                }
+                assert winding(c.loops, p) == (if want { 1 } else { 0 })
+            }
+        }
+    }
+}
+
+test "offset distance is right for random areas" {
+    let r = Rand { s: 99 }
+    for _ in 0..80 {
+        let a = geom.combine([tangle(mut r, 9, 40000)], [], .NonZero)
+        for d in [-1500i64, -300, 200, 2500] {
+            let o = geom.offset(a, d, geom.ROUND)
+            for _ in 0..60 {
+                let p = geom.pt(r.below(46000) - 3000, r.below(46000) - 3000)
+                let near_by = std.f64.INFINITY
+                for l in a.loops { for i in 0..l.pts.len() { near_by = near_by.min(geom.dist_to(l.pts[i], l.pts[(i + 1) % l.pts.len()], p)) } }
+                let depth = if a.contains(p) { near_by } else { -near_by }
+                if (depth + d.to_f64()).abs() < 15.0 { continue }
+                assert o.contains(p) == (depth + d.to_f64() > 0.0)
+            }
+        }
+    }
+}
+
+test "clipping a line" {
+    let ring = geom.diff(rect(0, 0, 10000, 10000), rect(4000, 4000, 6000, 6000))
+    let parts = geom.clip_lines([geom.Line { pts: [geom.pt(-1000, 5000), geom.pt(12000, 5000)] }], ring)
+    assert parts.len() == 2
+    assert near(parts[0].length() + parts[1].length(), 8000.0, 2.0)
+}
+
+test "simplify keeps a square and drops points on the way" {
+    let l = geom.Loop { pts: [geom.pt(0, 0), geom.pt(500, 1), geom.pt(1000, 0), geom.pt(1000, 1000), geom.pt(0, 1000)] }
+    assert l.simplified(3.0).pts.len() == 4
+}
+
+test "shrinking past the middle leaves nothing and closing a hole leaves none" {
+    assert geom.offset(rect(0, 0, 1000, 1000), -700, geom.MITER).is_empty()
+    assert geom.offset(rect(0, 0, 1000, 1000), -5000, geom.ROUND).is_empty()
+    assert near(geom.offset(rect(0, 0, 2200, 2200), -1000, geom.MITER).area_mm2(), 0.04, 0.0001)
+    let ring = geom.diff(rect(0, 0, 20000, 20000), rect(9000, 9000, 10000, 10000))
+    assert geom.offset(ring, 700, geom.MITER).loops.len() == 1
+    assert geom.offset(ring, 300, geom.MITER).loops.len() == 2
+}
+
+test "shrinking ragged areas stays inside, at the right distance" {
+    let r = Rand { s: 4711 }
+    for _ in 0..200 {
+        let a = geom.combine([tangle(mut r, 5 + r.next() % 30, 12000)], [], .NonZero)
+        for d in [150i64, 210, 600, 1500] {
+            for l in geom.offset(a, -d, geom.MITER).loops {
+                for p in l.pts {
+                    let near_by = std.f64.INFINITY
+                    for o in a.loops { near_by = near_by.min(clearance(o, p)) }
+                    assert near_by >= d.to_f64() - 4.0
+                    assert a.contains(p)
+                }
+            }
+        }
+    }
+}
+
+test "clipping agrees with asking point by point, also on corners" {
+    let r = Rand { s: 31 }
+    for _ in 0..200 {
+        // Coarse steps put many points exactly on corners and sides.
+        let l = tangle(mut r, 8, 12)
+        let a = geom.combine([geom.Loop { pts: [geom.pt(p.x * 1000, p.y * 1000) for p in l.pts] }], [], .NonZero)
+        let way = geom.Line { pts: [geom.pt(r.below(12) * 1000, r.below(12) * 1000) for _ in 0..6] }
+        let got = 0.0
+        for q in geom.clip_lines([way.clone()], a) { got += q.length() }
+        let want = 0.0
+        for i in 1..way.pts.len() {
+            let (p, q) = (way.pts[i - 1], way.pts[i])
+            for k in 0..200 {
+                let at = along(p, q, (k.to_f64() + 0.5) / 200.0)
+                if a.contains(at) { want += geom.dist(p, q) / 200.0 }
+            }
+        }
+        // Ways along a side may count as inside or not.
+        let slack = 0.0
+        for i in 1..way.pts.len() { slack += geom.dist(way.pts[i - 1], way.pts[i]) * 0.02 }
+        let beside = along_sides(a, way)
+        assert (got - want).abs() <= slack + beside + 50.0
+    }
+}
+
+/// How much of `way` runs exactly on sides of `a`.
+priv fn along_sides(a: geom.Polys, way: geom.Line) -> f64 {
+    let sum = 0.0
+    for i in 1..way.pts.len() {
+        let (p, q) = (way.pts[i - 1], way.pts[i])
+        for k in 0..200 { if !clear_of(a.loops, along(p, q, (k.to_f64() + 0.5) / 200.0), 2.0) { sum += geom.dist(p, q) / 200.0 } }
+    }
+    sum
+}
+
+test "what is not under all of several areas" {
+    let a = rect(0, 0, 10000, 10000)
+    let r = geom.not_under_all(a, [rect(0, 0, 10000, 9000), rect(1000, 0, 10000, 10000)])
+    assert near(r.area_mm2(), 10.0 + 10.0 - 1.0, 0.0001)
+    assert geom.not_under_all(a, [a.clone(), a.clone()]).is_empty()
+}
+
+priv fn is_covered(outer: geom.Polys, inner: geom.Polys) -> bool { geom.covers(outer, geom.Strips.new(outer), inner, geom.Strips.new(inner)) }
+
+test "covers agrees with the difference" {
+    assert is_covered(rect(0, 0, 10000, 10000), rect(1000, 1000, 9000, 9000))
+    assert !is_covered(rect(0, 0, 10000, 10000), rect(1000, 1000, 11000, 9000))
+    // A hole well inside is crossed by nothing.
+    assert !is_covered(geom.diff(rect(0, 0, 10000, 10000), rect(4000, 4000, 5000, 5000)), rect(1000, 1000, 9000, 9000))
+    let r = Rand { s: 2024 }
+    let (yes, no): (u64, u64) = (0, 0)
+    for _ in 0..400 {
+        let a = geom.combine([tangle(mut r, 4 + r.next() % 9, 30000)], [], .NonZero)
+        let b = geom.offset(a, r.below(900) - 700, geom.ROUND)
+        if b.is_empty() { continue }
+        let rest = geom.diff(b, a).area_mm2()
+        if is_covered(a, b) {
+            yes += 1
+            assert rest < 0.001
+        } else {
+            no += 1
+        }
+    }
+    assert yes > 80 && no > 40
+}

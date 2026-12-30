@@ -1,0 +1,150 @@
+/// Growing and shrinking areas.
+namespace geom
+
+/// How the gap at a corner is filled where the outline moves away from it.
+@derive(Copy, std.Eq)
+pub enum geom.Join {
+    /// The two sides go on until they meet, up to `limit` times the distance, then cut square.
+    Miter { limit: f64 }
+    /// An arc, never farther than `tol` micrometres from the true circle.
+    Round { tol: f64 }
+}
+
+pub const geom.MITER: geom.Join = geom.Join.Miter { limit: 2.0 }
+pub const geom.ROUND: geom.Join = geom.Join.Round { tol: 5.0 }
+
+/// `p` grown by `d` micrometres on every side, or shrunk when `d` is negative.
+pub fn geom.offset(p: geom.Polys, d: i64, join: geom.Join) -> geom.Polys {
+    if d == 0 || p.is_empty() { return p.clone() }
+    let raw: Vec<geom.Loop> = Vec.with_capacity(p.loops.len())
+    let far = d.abs()
+    for l in p.loops {
+        // An outline that shrinks past its own middle comes out on the other side, the right way
+        // round again. One that is too narrow goes; one that is nearly so is looked at alone.
+        let b = box_of(l)
+        let (w, h) = (b.max.x - b.min.x, b.max.y - b.min.y)
+        let shrinks = std.num.min(w, h) <= far * 9 && (l.area2() > 0) != (d > 0)
+        if shrinks && std.num.min(w, h) <= far * 2 { continue }
+        let r = moved_out(l, d.to_f64(), join)
+        if r.pts.len() < 3 { continue }
+        if shrinks { shrunk(l, move r, far, mut raw) } else { raw.push(move r) }
+    }
+    geom.combine(raw, [], .Union)
+}
+
+priv fn box_of(l: geom.Loop) -> geom.Box {
+    let b = geom.Box.none()
+    for q in l.pts { b = b.with(q) }
+    b
+}
+
+/// Adds the parts of `r`, which is `l` moved in by `far`, that really are that far inside `l`.
+priv fn shrunk(l: geom.Loop, move r: geom.Loop, far: i64, mut out: Vec<geom.Loop>) {
+    let hole = l.area2() < 0
+    let turned: Vec<geom.Loop> = [if hole { reversed(r) } else { move r }]
+    let around = geom.Polys { loops: [if hole { reversed(l) } else { l.clone() }] }
+    let parts = geom.combine(turned, [], .Union)
+    for q in parts.loops {
+        if !around.contains(q.pts[0]) || clearance(l, q.pts[0]) < far.to_f64() * 0.98 - 3.0 { continue }
+        out.push(if hole { reversed(q) } else { q.clone() })
+    }
+}
+
+priv fn reversed(l: geom.Loop) -> geom.Loop {
+    let n = l.pts.len()
+    geom.Loop { pts: [l.pts[n - 1 - i] for i in 0..n] }
+}
+
+/// How far `p` is from the outline.
+priv fn clearance(l: geom.Loop, p: geom.Pt) -> f64 {
+    let (near, a) = (std.f64.INFINITY, l.pts[l.pts.len() - 1])
+    for b in l.pts {
+        near = near.min(geom.dist_to(a, b, p))
+        a = b
+    }
+    near
+}
+
+/// Shrinks by `r` and grows back: what is narrower than `2 * r` goes.
+pub fn geom.opened(p: geom.Polys, r: i64, join: geom.Join) -> geom.Polys { geom.offset(geom.offset(p, -r, join), r, join) }
+
+/// Grows by `r` and shrinks back: gaps narrower than `2 * r` close.
+pub fn geom.closed(p: geom.Polys, r: i64, join: geom.Join) -> geom.Polys { geom.offset(geom.offset(p, r, join), -r, join) }
+
+@inline
+priv fn at(p: geom.Pt, x: f64, y: f64) -> geom.Pt { geom.pt(p.x + x.round().to_i64(), p.y + y.round().to_i64()) }
+
+/// The outline with every side moved to its right by `d`. It may cross itself; parts that are
+/// turned inside out wind the other way, and so a union drops them.
+priv fn moved_out(l: geom.Loop, d: f64, join: geom.Join) -> geom.Loop {
+    let n = l.pts.len()
+    let out: Vec<geom.Pt> = Vec.with_capacity(n + n / 4 + 8)
+    if n < 3 { return geom.Loop { pts: out } }
+    let far = d.abs()
+    let prev = l.pts[n - 1]
+    let p = l.pts[0]
+    let len0 = geom.dist(prev, p)
+    let (nx0, ny0) = ((p.y - prev.y).to_f64() / len0, (prev.x - p.x).to_f64() / len0)
+    for i in 0..n {
+        let next = l.pts[if i + 1 == n { 0 } else { i + 1 }]
+        let len1 = geom.dist(p, next)
+        if len1 == 0.0 { continue }
+        let (nx1, ny1) = ((next.y - p.y).to_f64() / len1, (p.x - next.x).to_f64() / len1)
+        let dot = nx0 * nx1 + ny0 * ny1
+        // Above zero at a left turn.
+        let turn = nx0 * ny1 - ny0 * nx1
+        let opens = turn * d > 0.0
+        let k = d / (1.0 + dot)
+        if dot > 0.9995 {
+            out.push(at(p, (nx0 + nx1) * k, (ny0 + ny1) * k))
+        } else if opens {
+            match join {
+                .Miter(limit) => {
+                    if 2.0 <= limit * limit * (1.0 + dot) {
+                        out.push(at(p, (nx0 + nx1) * k, (ny0 + ny1) * k))
+                    } else {
+                        // Cut square at `d` from the corner.
+                        let half = (0.5 * (1.0 + dot)).max(0.0).sqrt()
+                        let sine = (0.5 * (1.0 - dot)).max(0.0).sqrt()
+                        let s = if sine > 0.000001 { (1.0 - half) / sine * far } else { 0.0 }
+                        // Along the first side forward, and along the second one backward.
+                        out.push(at(p, nx0 * d - ny0 * s, ny0 * d + nx0 * s))
+                        out.push(at(p, nx1 * d + ny1 * s, ny1 * d - nx1 * s))
+                    }
+                },
+                .Round(tol) => {
+                    let angle = std.f64.atan2(turn, dot)
+                    let step = 2.0 * std.f64.acos(1.0 - (tol / far).min(0.5))
+                    let steps = (angle.abs() / step).ceil().max(1.0).to_u64()
+                    let by = angle / steps.to_f64()
+                    let (s, c) = std.f64.sin_cos(by)
+                    let (x, y) = (nx0 * d, ny0 * d)
+                    out.push(at(p, x, y))
+                    for _ in 1..steps {
+                        let t = x * c - y * s
+                        y = x * s + y * c
+                        x = t
+                        out.push(at(p, x, y))
+                    }
+                    out.push(at(p, nx1 * d, ny1 * d))
+                },
+            }
+        } else {
+            // The sides move towards each other here. When both are long enough, they simply meet
+            // earlier; otherwise go by the corner itself, which leaves a loop that winds back.
+            let trim = far * ((1.0 - dot) / (1.0 + dot).max(0.000001)).sqrt()
+            if trim * 2.0 < len0 && trim * 2.0 < len1 {
+                out.push(at(p, (nx0 + nx1) * k, (ny0 + ny1) * k))
+            } else {
+                out.push(at(p, nx0 * d, ny0 * d))
+                out.push(p)
+                out.push(at(p, nx1 * d, ny1 * d))
+            }
+        }
+        p = next
+        len0 = len1
+        nx0 = nx1
+        ny0 = ny1
+    }
+    geom.Loop { pts: out }
+}

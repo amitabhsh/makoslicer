@@ -1,0 +1,172 @@
+/// Placing meshes: moving, turning and scaling them, and packing the objects of a scene on the bed.
+namespace model
+
+/// An affine map of points, in millimetres. Row `r` of the 3x4 matrix `m` holds the coefficients of
+/// x, y and z in `m[r * 4 .. r * 4 + 3]`, and the offset in `m[r * 4 + 3]`.
+pub struct model.Transform { pub m: [f64; 12] }
+
+/// The entry in row `r`, column `c` of the 4x4 matrix whose last row is 0 0 0 1.
+priv fn transform_at(t: model.Transform, r: u64, c: u64) -> f64 {
+    if r == 3 { return if c == 3 { 1.0 } else { 0.0 } }
+    t.m[r * 4 + c]
+}
+
+/// The map that moves nothing.
+pub fn model.Transform.identity() -> model.Transform {
+    model.Transform { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] }
+}
+
+/// The map that does `t` first and then `u`.
+pub fn model.Transform.then(t: model.Transform, u: model.Transform) -> model.Transform {
+    let out: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for r in 0..3 {
+        for c in 0..4 {
+            let s: f64 = 0.0
+            for k in 0..4 { s += transform_at(u, r, k) * transform_at(t, k, c) }
+            out[r * 4 + c] = s
+        }
+    }
+    model.Transform { m: out }
+}
+
+/// The map that does `t` and then moves the result by `x`, `y` and `z` millimetres.
+pub fn model.Transform.r#move(t: model.Transform, x: f64, y: f64, z: f64) -> model.Transform {
+    t.then(model.Transform { m: [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z] })
+}
+
+/// The map that does `t` and then scales by `sx`, `sy` and `sz` along each axis.
+pub fn model.Transform.scale(t: model.Transform, sx: f64, sy: f64, sz: f64) -> model.Transform {
+    t.then(model.Transform { m: [sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 0.0, sz, 0.0] })
+}
+
+/// The sine and the cosine of an angle in degrees.
+priv fn transform_sin_cos(degrees: f64) -> (f64, f64) {
+    let a = degrees * 3.141592653589793 / 180.0
+    (std.f64.sin(a), std.f64.cos(a))
+}
+
+/// The map that does `t` and then turns the result by `degrees` about the x axis, counterclockwise
+/// seen from the positive x end.
+pub fn model.Transform.rotate_x(t: model.Transform, degrees: f64) -> model.Transform {
+    let (s, c) = transform_sin_cos(degrees)
+    t.then(model.Transform { m: [1.0, 0.0, 0.0, 0.0, 0.0, c, -s, 0.0, 0.0, s, c, 0.0] })
+}
+
+/// The map that does `t` and then turns the result by `degrees` about the y axis.
+pub fn model.Transform.rotate_y(t: model.Transform, degrees: f64) -> model.Transform {
+    let (s, c) = transform_sin_cos(degrees)
+    t.then(model.Transform { m: [c, 0.0, s, 0.0, 0.0, 1.0, 0.0, 0.0, -s, 0.0, c, 0.0] })
+}
+
+/// The map that does `t` and then turns the result by `degrees` about the z axis.
+pub fn model.Transform.rotate_z(t: model.Transform, degrees: f64) -> model.Transform {
+    let (s, c) = transform_sin_cos(degrees)
+    t.then(model.Transform { m: [c, -s, 0.0, 0.0, s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] })
+}
+
+/// Where the map sends a point.
+pub fn model.Transform.point(t: model.Transform, p: model.V3) -> model.V3 {
+    let (x, y, z) = transform_apply(t, p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+    model.v3(x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+/// The point (x, y, z) moved by the map, in double precision.
+priv fn transform_apply(t: model.Transform, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let nx = t.m[0] * x + t.m[1] * y + t.m[2] * z + t.m[3]
+    let ny = t.m[4] * x + t.m[5] * y + t.m[6] * z + t.m[7]
+    let nz = t.m[8] * x + t.m[9] * y + t.m[10] * z + t.m[11]
+    (nx, ny, nz)
+}
+
+/// Whether the map turns things inside out, as a mirror does: its 3x3 part has a negative determinant.
+pub fn model.Transform.mirrors(t: model.Transform) -> bool {
+    let m = t.m
+    let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])
+    det < 0.0
+}
+
+/// The mesh moved by the map. A mirroring map also turns each triangle round, so that the faces keep
+/// pointing outward.
+pub fn model.Mesh.transformed(m: model.Mesh, t: model.Transform) -> model.Mesh {
+    let verts: Vec<model.V3> = Vec.with_capacity(m.verts.len())
+    for v in m.verts { verts.push(t.point(v)) }
+    let turn = t.mirrors()
+    let tris: Vec<model.Tri> = Vec.with_capacity(m.tris.len())
+    for f in m.tris {
+        tris.push(if turn { model.Tri { a: f.a, b: f.c, c: f.b } } else { f })
+    }
+    model.Mesh { verts, tris }
+}
+
+/// Lifts or lowers the mesh so that its lowest point is on the plate, at z = 0.
+pub fn model.drop_to_plate(mut mesh: model.Mesh) {
+    if mesh.verts.len() == 0 { return }
+    let low = mesh.bounds().min.z
+    for v in mut mesh.verts { v.z -= low }
+}
+
+/// The width and depth of the box around a mesh; zero for a mesh without corners.
+priv fn place_size(m: model.Mesh) -> (f64, f64) {
+    if m.verts.len() == 0 { return (0.0, 0.0) }
+    let b = m.bounds()
+    ((b.max.x - b.min.x).to_f64(), (b.max.y - b.min.y).to_f64())
+}
+
+/// The shelf order: deeper objects first, then wider ones, then the scene's own order.
+priv fn place_order(sa: (f64, f64), sb: (f64, f64), a: u64, b: u64) -> std.Ordering {
+    if sa.1 != sb.1 { return if sa.1 > sb.1 { .Less } else { .Greater } }
+    if sa.0 != sb.0 { return if sa.0 > sb.0 { .Less } else { .Greater } }
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Puts the objects of the scene on the bed, which runs from (0, 0) to (`bed_x`, `bed_y`). Objects go
+/// in shelves, largest first, with `gap` millimetres between neighbours, and the whole block is
+/// centred on the bed. Only the x and y positions change. Returns false, and leaves the scene as it
+/// was, when the objects do not fit.
+pub fn model.arrange(mut s: model.Scene, bed_x: f64, bed_y: f64, gap: f64) -> bool {
+    let n = s.objects.len()
+    let sizes: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for o in s.objects { sizes.push(place_size(o.mesh)) }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b => place_order(sizes[a], sizes[b], a, b) }
+    let px: Vec<f64> = Vec.filled(n, 0.0)
+    let py: Vec<f64> = Vec.filled(n, 0.0)
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let row: f64 = 0.0
+    let width: f64 = 0.0
+    for k in 0..n {
+        let i = order[k]
+        let (dx, dy) = sizes[i]
+        if dx > bed_x { return false }
+        if x > 0.0 && x + dx > bed_x {
+            y += row + gap
+            x = 0.0
+            row = 0.0
+        }
+        px[i] = x
+        py[i] = y
+        x += dx + gap
+        row = std.f64.max(row, dy)
+        width = std.f64.max(width, x - gap)
+    }
+    let height = y + row
+    if width > bed_x || height > bed_y { return false }
+    let ox = (bed_x - width) / 2.0
+    let oy = (bed_y - height) / 2.0
+    let k: u64 = 0
+    for o in mut s.objects {
+        if o.mesh.verts.len() > 0 {
+            let lo = o.mesh.bounds().min
+            let sx = ox + px[k] - lo.x.to_f64()
+            let sy = oy + py[k] - lo.y.to_f64()
+            for v in mut o.mesh.verts {
+                v.x = (v.x.to_f64() + sx).to_f32()
+                v.y = (v.y.to_f64() + sy).to_f32()
+            }
+        }
+        k += 1
+    }
+    true
+}

@@ -1,0 +1,66 @@
+namespace model
+
+test "an OBJ of the cube reads back as one object of eight corners and twelve triangles" {
+    let s = model.read_obj(fixture_obj(fixture_cube()))?
+    assert s.objects.len() == 1
+    let m = s.objects[0].mesh
+    assert m.verts.len() == 8
+    assert m.tris.len() == 12
+    assert m.open_edges() == 0
+    assert (m.volume() - 1000.0).abs() < 1.0e-6
+}
+
+test "a quad face is fanned into two triangles" {
+    let text = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n"
+    let s = model.read_obj(std.bytes.of_str(text))?
+    let m = s.objects[0].mesh
+    assert m.tris.len() == 2
+    assert m.verts.len() == 4
+}
+
+test "negative vertex numbers count back from the vertices read so far" {
+    let text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n"
+    let s = model.read_obj(std.bytes.of_str(text))?
+    let t = s.objects[0].mesh.tris[0]
+    assert t.a == 0
+    assert t.b == 1
+    assert t.c == 2
+}
+
+test "vertex, texture and normal numbers in one corner are read from the vertex number" {
+    let text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvn 0 0 1\nf 1/1/1 2//1 3/1\n"
+    let s = model.read_obj(std.bytes.of_str(text))?
+    let t = s.objects[0].mesh.tris[0]
+    assert t.a == 0
+    assert t.b == 1
+    assert t.c == 2
+}
+
+test "each o line starts its own object when the file has more than one" {
+    let text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\no first\nf 1 2 3\no second\nf 1 3 4\n"
+    let s = model.read_obj(std.bytes.of_str(text))?
+    assert s.objects.len() == 2
+    assert s.objects[0].name == "first"
+    assert s.objects[1].name == "second"
+    assert s.objects[0].mesh.verts.len() == 3
+    assert s.objects[1].mesh.verts.len() == 3
+    assert s.objects[1].mesh.tris.len() == 1
+}
+
+test "a face that uses a vertex the file does not define is refused" {
+    let r = try model.read_obj(std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 9\n"))
+    assert r.is_err()
+}
+
+test "a face with a vertex number of zero is refused" {
+    let r = try model.read_obj(std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n"))
+    assert r.is_err()
+}
+
+test "a vertex line with two numbers is refused in plain words" {
+    let r = try model.read_obj(std.bytes.of_str("v 0 0\nv 1 0 0\nf 1 2 2\n"))
+    assert r.is_err()
+    if r.err() is .Some(e) {
+        assert e.why.contains("fewer than three numbers")
+    }
+}

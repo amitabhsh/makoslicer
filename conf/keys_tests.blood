@@ -1,0 +1,83 @@
+namespace conf
+
+/// Fields of conf.Settings, `filaments` included. When a field is added to Settings, add its key to
+/// keys() in keys.blood and raise this number; the test below fails until both are done.
+priv const conf.SETTINGS_FIELDS: u64 = 159
+
+/// Fields of conf.Filament. When a field is added, add its key to keys() and raise this number.
+priv const conf.FILAMENT_FIELDS: u64 = 19
+
+/// The number of top-level fields in a Show text: the commas that sit one bracket deep, plus one.
+/// Settings have no string values with commas in them, so the count holds for the defaults.
+priv fn conf.top_fields(text: str) -> u64 {
+    let depth: i64 = 0
+    let commas: u64 = 0
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c == '{' || c == '[' || c == '(' { depth += 1 }
+        if c == '}' || c == ']' || c == ')' { depth -= 1 }
+        if c == ',' && depth == 1 { commas += 1 }
+    }
+    commas + 1
+}
+
+test "every field of Settings and Filament has a key" {
+    let s = conf.Settings.default()
+    assert conf.top_fields("$s") == conf.SETTINGS_FIELDS
+    let f = conf.Filament {}
+    assert conf.top_fields("$f") == conf.FILAMENT_FIELDS
+    let settings_keys: u64 = 0
+    let filament_keys: u64 = 0
+    for k in conf.keys() {
+        if k.category == "Filament" { filament_keys += 1 } else { settings_keys += 1 }
+    }
+    assert settings_keys + 1 == conf.SETTINGS_FIELDS
+    assert filament_keys == conf.FILAMENT_FIELDS
+}
+
+test "filament keys are the filament fields, and no others" {
+    for k in conf.keys() {
+        assert is_filament_name(k.key) == (k.category == "Filament")
+    }
+}
+
+test "key names are unique" {
+    let seen: Set<str> = Set.new()
+    for k in conf.keys() {
+        assert seen.insert(k.key.clone())
+    }
+}
+
+test "every key has a label and a help sentence" {
+    for k in conf.keys() {
+        assert k.label.len() > 0
+        assert k.help.ends_with(".")
+    }
+}
+
+test "numeric keys have limits that run upwards" {
+    for k in conf.keys() {
+        if k.kind == conf.Kind.Toggle || k.kind == conf.Kind.Choice || k.kind == conf.Kind.Text { continue }
+        assert k.min < k.max
+        assert k.step > 0.0
+    }
+}
+
+test "every choice key lists its choices" {
+    let count: u64 = 0
+    for k in conf.keys() {
+        if k.kind == conf.Kind.Choice {
+            assert k.choices.len() >= 2
+            count += 1
+        }
+    }
+    assert count == 14
+}
+
+test "the defaults of the settings are the defaults of the keys" {
+    let d = conf.Settings.default()
+    assert conf.Settings.get(d, "layer_height") == .Some("0.2")
+    assert conf.Settings.get(d, "sparse_infill_density") == .Some("15%")
+    assert conf.Settings.get(d, "gcode_flavor") == .Some("marlin")
+    assert conf.Settings.get(d, "wipe") == .Some("1")
+}

@@ -1,0 +1,4 @@
+# Models are data, not text
+*.stl binary
+# Generated from app/web by app/embed.py
+app/assets.blood linguist-generated=true

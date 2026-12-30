@@ -1,0 +1,262 @@
+namespace walls
+
+/// How much of the slice from x = 6 to 14 mm of a strip `wide` thick is filled: what the lines
+/// put down (their width less the round sides' 43 µm, as `path.section` has it) and the area left
+/// for infill, over the true area.
+priv fn filled(o: walls.Out, wide: i64) -> f64 {
+    let sum = 0.0
+    for p in o.paths {
+        let n = p.pts.len()
+        for i in 0..(if p.closed { n } else { n - 1 }) {
+            let j = (i + 1) % n
+            let (a, b) = (p.pts[i], p.pts[j])
+            if a.x == b.x { continue }
+            let low = std.num.max(std.num.min(a.x, b.x), 6000)
+            let high = std.num.min(std.num.max(a.x, b.x), 14000)
+            if high <= low { continue }
+            let share = (high - low).to_f64() / (b.x - a.x).abs().to_f64()
+            let w = if p.widths.is_empty() { p.width.to_f64() } else { (p.widths[i] + p.widths[j]).to_f64() * 0.5 }
+            sum += geom.dist(a, b) * share * (w - 42.92) / 1_000_000.0
+        }
+    }
+    sum += geom.intersect(o.inner, rect(6000, 0, 14000, wide)).area_mm2()
+    sum / (8.0 * wide.to_f64() / 1000.0)
+}
+
+priv fn narrow_and_wide(o: walls.Out) -> (i64, i64) {
+    let (low, high): (i64, i64) = (1_000_000, 0)
+    for p in o.paths {
+        for w in p.widths {
+            low = std.num.min(low, w)
+            high = std.num.max(high, w)
+        }
+        if p.widths.is_empty() {
+            low = std.num.min(low, p.width)
+            high = std.num.max(high, p.width)
+        }
+    }
+    (low, high)
+}
+
+test "straight walls of every thickness are filled to within 3 percent" {
+    let s = conf.Settings.default()
+    for step in 7..=80i64 {
+        let wide = step * 50
+        let area = rect(0, 0, 20000, wide)
+        let o = walls.build(area, area, 1, 200, s)
+        let ratio = filled(o, wide)
+        let (low, high) = narrow_and_wide(o)
+        assert ratio > 0.97 && ratio < 1.03
+        assert low >= 340 && high <= 900
+        assert check_inside(area, o.paths)
+        for p in o.paths { assert p.role != .GapFill }
+    }
+}
+
+priv fn wedge() -> geom.Polys { ring_of([geom.pt(0, 0), geom.pt(40000, 1350), geom.pt(40000, 1650), geom.pt(0, 3000)]) }
+
+test "widths change smoothly along a wedge" {
+    let area = wedge()
+    let o = walls.build(area, area, 1, 200, conf.Settings.default())
+    assert check_inside(area, o.paths)
+    let (low, high) = narrow_and_wide(o)
+    assert low >= 340 && high <= 900
+    // At most half an inner line's width over the transition length of 0.4 mm.
+    for p in o.paths {
+        for i in 1..(if p.widths.is_empty() { 1 } else { p.widths.len() }) {
+            let change = (p.widths[i] - p.widths[i - 1]).abs().to_f64()
+            assert change <= geom.dist(p.pts[i - 1], p.pts[i]) * 0.5625 + 12.0
+        }
+    }
+    let total = o.inner.area_mm2()
+    for p in o.paths { total += covered([p.copied()]) - p.length() * 0.04292 / 1000.0 }
+    let ratio = total / area.area_mm2()
+    assert ratio > 0.95 && ratio < 1.05
+}
+
+priv fn path.Path.copied(p: path.Path) -> path.Path {
+    path.Path { pts: p.pts.clone(), widths: p.widths.clone(), role: p.role, width: p.width, closed: p.closed, overhang: p.overhang }
+}
+
+priv fn same(a: walls.Out, b: walls.Out) -> bool {
+    if a.paths.len() != b.paths.len() || a.inner != b.inner { return false }
+    for i in 0..a.paths.len() {
+        if a.paths[i].pts != b.paths[i].pts || a.paths[i].widths != b.paths[i].widths || a.paths[i].role != b.paths[i].role { return false }
+    }
+    true
+}
+
+test "a thick region gets exactly the classic walls" {
+    let round = geom.diff(circle(10000.0, 200), circle(3000.0, 90))
+    let filleted = geom.offset(geom.offset(rect(0, 0, 12000, 9000), -600, geom.MITER), 600, geom.ROUND)
+    for area in [rect(0, 0, 20000, 20000), round.clone(), filleted.clone()] {
+        let a = walls.build(area, area, 1, 200, conf.Settings.default())
+        let b = walls.build(area, area, 1, 200, classic())
+        assert same(a, b)
+        for p in a.paths { assert p.widths.is_empty() && p.closed }
+    }
+}
+
+test "the quick way gives what shrinking and growing back gives" {
+    let area = geom.diff(circle(10000.0, 200), circle(3000.0, 90))
+    let s = classic()
+    let plan = plan_of(1, 200, s)
+    let island = geom.islands(area)
+    let shape = shape_of(island[0])
+    let .Some(quick) = thick_walls(island[0], shape, plan, s, false) else {
+        assert false
+        return
+    }
+    let slow = shells(island[0], plan, s)
+    assert slow.lines.is_empty() && quick.levels.len() == slow.levels.len()
+    for i in 0..quick.levels.len() { assert (quick.levels[i].area_mm2() - slow.levels[i].area_mm2()).abs() < 0.05 }
+}
+
+test "a thin fin on a thick block is covered and stays inside" {
+    let area = geom.union(rect(0, 0, 10000, 10000), rect(9000, 4000, 25000, 4900))
+    let o = walls.build(area, area, 1, 200, conf.Settings.default())
+    assert check_inside(area, o.paths)
+    let total = o.inner.area_mm2()
+    for p in o.paths { total += covered([p.copied()]) - p.length() * 0.04292 / 1000.0 }
+    let ratio = total / area.area_mm2()
+    assert ratio > 0.95 && ratio < 1.05
+}
+
+test "a feature narrower than the least size is left out" {
+    let area = rect(0, 0, 20000, 80)
+    assert walls.build(area, area, 1, 200, conf.Settings.default()).paths.is_empty()
+    let o = walls.build(rect(0, 0, 20000, 200), rect(0, 0, 20000, 200), 1, 200, conf.Settings.default())
+    let (low, high) = narrow_and_wide(o)
+    assert low == 340 && high == 340
+}
+
+test "a shrunk outline with spurs stays inside it" {
+    // The outline that used to make `geom.offset` leave a loop outside.
+    let area = geom.clean(ring_of([geom.pt(3170, 10472), geom.pt(3758, 6883), geom.pt(3721, 6908), geom.pt(3759, 6878), geom.pt(4385, 3058), geom.pt(5082, 3526), geom.pt(5326, 5570), geom.pt(5384, 5583), geom.pt(6800, 4454), geom.pt(6948, 4779), geom.pt(5731, 5582), geom.pt(5713, 5560), geom.pt(5687, 5611), geom.pt(5641, 5641), geom.pt(5668, 5647)]))
+    let strips = geom.Strips.new(area)
+    for l in geom.offset(area, -361, geom.MITER).loops {
+        for q in l.pts { assert strips.contains(q) && clearance(area, q) > 355.0 }
+    }
+}
+
+priv fn share_filled(area: geom.Polys) -> f64 {
+    let o = walls.build(area, area, 1, 200, conf.Settings.default())
+    assert check_inside(area, o.paths)
+    let total = o.inner.area_mm2()
+    for p in o.paths { total += covered([p.copied()]) - p.length() * 0.04292 / 1000.0 }
+    total / area.area_mm2()
+}
+
+test "thin rings, corners and junctions are filled" {
+    let angle = geom.union(rect(0, 0, 20000, 900), rect(0, 0, 900, 20000))
+    let tee = geom.union(rect(0, 0, 20000, 1300), rect(9000, 0, 10300, 15000))
+    let ring = annulus(10000.0, 9100.0)
+    let thick_ring = annulus(10000.0, 8500.0)
+    let box = geom.diff(rect(0, 0, 20000, 20000), rect(800, 800, 19200, 19200))
+    for case in [angle.clone(), tee.clone(), ring.clone(), thick_ring.clone(), box.clone()] {
+        let ratio = share_filled(case)
+        assert ratio > 0.95 && ratio < 1.05
+    }
+}
+
+test "a thin wall that hangs over is split and marked" {
+    let area = rect(0, 0, 20000, 500)
+    let o = walls.build(area, rect(10000, 0, 30000, 500), 1, 200, conf.Settings.default())
+    let hanging = 0.0
+    for p in o.paths {
+        if p.overhang > 0.5 {
+            assert p.role == .OverhangWall && p.overhang == 1.0
+            hanging += p.length()
+        }
+    }
+    assert hanging > 9000.0 && hanging < 10500.0
+}
+
+test "fuzzy skin on a variable-width line keeps a width for every point" {
+    let s = conf.Settings.default()
+    s.fuzzy_skin = .External
+    let area = rect(0, 0, 20000, 900)
+    let a = walls.build(area, area, 3, 200, s)
+    let b = walls.build(area, area, 3, 200, s)
+    assert check_inside(area, a.paths) && a.paths.len() == 1
+    assert a.paths[0].pts == b.paths[0].pts && a.paths[0].pts.len() > 40
+    assert a.paths[0].widths.is_empty() || a.paths[0].widths.len() == a.paths[0].pts.len()
+}
+
+test "a square pillar is two loops of four points" {
+    let area = rect(0, 0, 2000, 2000)
+    let o = walls.build(area, area, 1, 200, conf.Settings.default())
+    assert o.paths.len() == 2
+    for p in o.paths { assert p.closed && p.widths.is_empty() && p.pts.len() == 4 }
+    // The inner loop is widened to take up what two walls of the usual width leave.
+    assert o.paths[0].width > 640 && o.paths[0].width < 690 && o.paths[1].width == 420
+    assert share_filled(area) > 0.97 && share_filled(area) < 1.03
+}
+
+test "a grid of equally wide struts needs no ribs and is filled" {
+    let area = geom.Polys.none()
+    for i in 0..3i64 {
+        area = geom.union(area, rect(0, i * 10000, 22000, i * 10000 + 2000))
+        area = geom.union(area, rect(i * 10000, 0, i * 10000 + 2000, 22000))
+    }
+    let o = walls.build(area, area, 1, 200, conf.Settings.default())
+    for p in o.paths { assert p.closed }
+    for p in o.paths { assert p.widths.is_empty() }
+    for p in o.paths { assert p.pts.len() == 4 }
+    assert o.paths.len() >= 10
+    assert o.paths.len() <= 10
+    let ratio = share_filled(area)
+    assert ratio > 0.97 && ratio < 1.03
+}
+
+test "thinning keeps a line within 12 µm and its width within 5 µm" {
+    // A wedge's profile: a long ramp that bends, sampled every 80 µm.
+    let pts: Vec<geom.Pt> = []
+    let widths: Vec<i64> = []
+    for i in 0..400i64 {
+        pts.push(geom.pt(i * 80, i * i / 4000))
+        widths.push(340 + std.num.min(i, 250) * 2 + i * i / 2000)
+    }
+    let line = path.Path { pts: pts.clone(), widths: widths.clone(), role: .OuterWall, width: 500 }
+    thin_path(mut line, 12.0)
+    assert line.pts.len() < 40 && line.widths.len() == line.pts.len()
+    let at: u64 = 0
+    for i in 0..pts.len() {
+        if pts[i].x > line.pts[at + 1].x { at += 1 }
+        let (p, q) = (line.pts[at], line.pts[at + 1])
+        assert geom.dist_to(p, q, pts[i]) <= 12.0
+        let share = geom.dist(p, pts[i]) / geom.dist(p, q)
+        let there = line.widths[at].to_f64() + (line.widths[at + 1] - line.widths[at]).to_f64() * share
+        assert (there - widths[i].to_f64()).abs() <= 5.5
+    }
+}
+
+test "a straight side of many points becomes one, and one width is given once" {
+    let pts: Vec<geom.Pt> = [geom.pt(i * 80, 0) for i in 0..26i64]
+    let line = path.Path { pts, widths: [450 + i % 3 for i in 0..26i64], role: .InnerWall, width: 450 }
+    thin_path(mut line, 12.0)
+    assert line.pts.len() == 2 && line.widths.is_empty() && line.width == 451
+}
+
+test "rounding never makes a straight side look thin" {
+    // A bar 30 by 20 mm at many slight angles. Every rib on its sides has to reach the full depth.
+    let near: Vec<u32> = []
+    for turn in 0..90u64 {
+        let (sin, cos) = std.f64.sin_cos(turn.to_f64() * 0.0137 + 0.003)
+        let pts: Vec<geom.Pt> = []
+        let corners: [(f64, f64); 4] = [(0.0, 0.0), (30000.0, 0.0), (30000.0, 20000.0), (0.0, 20000.0)]
+        for c in corners { pts.push(geom.pt((c.0 * cos - c.1 * sin).round().to_i64(), (c.0 * sin + c.1 * cos).round().to_i64())) }
+        let w = wall_of(geom.Polys { loops: [geom.Loop { pts }] }, 500)
+        for k in 0..4u64 {
+            let (a, b) = (w.sides[k].0, w.sides[k].1)
+            let len = geom.dist(a, b)
+            let (nx, ny) = ((a.y - b.y).to_f64() / len, (b.x - a.x).to_f64() / len)
+            for j in 1..40u64 {
+                let t = 0.1 + j.to_f64() * 0.02
+                let r = rib_at(w, along(a, b, t), nx, ny, 0.0, 1008.0, mut near)
+                assert r.r > 1000.0
+                assert !r.central
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+/// Numbers as text, and the pressure advance command of each printer flavor.
+namespace calib
+
+/// `x` rounded to `decimals` digits after the point, with the zeros kept: 0.005 is "0.005" at three
+/// digits, and 2 is "2.00" at two.
+pub fn calib.fixed(x: f64, decimals: u64) -> str {
+    let scale: i64 = 1
+    for _ in 0..decimals { scale = scale * 10 }
+    let units = (x * scale.to_f64()).round().to_i64()
+    let neg = units < 0
+    let a = if neg { 0 - units } else { units }
+    let whole = a / scale
+    // Adding the scale puts a leading 1 in front of the digits, so that the zeros stay.
+    let digits: str = "${a % scale + scale}"
+    let tail: view str = digits[1..]
+    let body = if decimals == 0 { "${whole}" } else { "${whole}.${tail}" }
+    if neg { "-${body}" } else { body }
+}
+
+/// The G-code that sets the pressure advance `k` (text, as written) for a printer of `flavor`. Bambu
+/// printers have no command in this package, so their pressure advance steps are refused.
+pub fn calib.pressure_line(flavor: conf.Flavor, k: str) -> str fails { calib.Bad } {
+    match flavor {
+        .Marlin => "M900 K${k}\n",
+        .Klipper => "SET_PRESSURE_ADVANCE ADVANCE=${k}\n",
+        .RepRap => "M572 D0 S${k}\n",
+        .Bambu => fail calib.Bad { why: "Pressure advance steps are written for Marlin, Klipper and RepRap printers only." },
+    }
+}

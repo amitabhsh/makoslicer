@@ -1,0 +1,66 @@
+namespace model
+
+/// The triangle with its second and third corners swapped, which turns it round.
+priv fn fixture_flip(t: model.Tri) -> model.Tri { model.Tri { a: t.a, b: t.c, c: t.b } }
+
+test "welding the corners of the cube gives back eight corners and twelve triangles" {
+    let m = model.weld(fixture_corners(fixture_cube()))
+    assert m.verts.len() == 8
+    assert m.tris.len() == 12
+    assert m.open_edges() == 0
+}
+
+test "corners that differ only by the sign of a zero weld together, and the triangle they make is dropped" {
+    let corners = [model.v3(0.0, 0.0, 0.0), model.v3(-0.0, 0.0, 0.0), model.v3(1.0, 0.0, 0.0)]
+    let m = model.weld(corners)
+    assert m.verts.len() == 2
+    assert m.tris.len() == 0
+}
+
+test "a cube with one triangle missing has three open edges" {
+    let c = fixture_cube()
+    let tris: Vec<model.Tri> = []
+    for i in 1..12 { tris.push(c.tris[i]) }
+    let m = model.Mesh { verts: c.verts, tris }
+    assert m.open_edges() == 3
+}
+
+test "a cube with three flipped triangles is repaired to a closed solid of positive volume" {
+    let c = fixture_cube()
+    c.tris[0] = fixture_flip(c.tris[0])
+    c.tris[5] = fixture_flip(c.tris[5])
+    c.tris[7] = fixture_flip(c.tris[7])
+    let r = c.repaired()
+    assert r.tris.len() == 12
+    assert r.verts.len() == 8
+    assert r.open_edges() == 0
+    assert (r.volume() - 1000.0).abs() < 1.0e-6
+}
+
+test "a cube turned completely inside out has negative volume until it is repaired" {
+    let c = fixture_cube()
+    for i in 0..12 { c.tris[i] = fixture_flip(c.tris[i]) }
+    assert (c.volume() + 1000.0).abs() < 1.0e-6
+    let r = c.repaired()
+    assert (r.volume() - 1000.0).abs() < 1.0e-6
+}
+
+test "a doubled triangle and a triangle with two equal corners are dropped by repair" {
+    let c = fixture_cube()
+    let tris: Vec<model.Tri> = []
+    for i in 0..12 { tris.push(c.tris[i]) }
+    tris.push(c.tris[3])
+    tris.push(model.Tri { a: 0, b: 0, c: 1 })
+    let m = model.Mesh { verts: c.verts, tris }
+    let r = m.repaired()
+    assert r.tris.len() == 12
+    assert r.open_edges() == 0
+}
+
+test "repair drops corners that no triangle uses" {
+    let c = fixture_cube()
+    c.verts.push(model.v3(50.0, 50.0, 50.0))
+    let r = c.repaired()
+    assert r.verts.len() == 8
+    assert r.tris.len() == 12
+}

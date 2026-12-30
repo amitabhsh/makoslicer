@@ -1,0 +1,157 @@
+/// Wavefront OBJ files: vertices and faces, split into objects at `o` and `g` lines.
+namespace model
+
+/// What the OBJ reader collects while it goes through the lines. `group` is the object that the
+/// faces read now belong to, and `owner` holds the group of each face.
+priv struct model.ObjParts {
+    pub verts: Vec<model.V3>
+    pub faces: Vec<model.Tri>
+    pub owner: Vec<u64>
+    pub names: Vec<str>
+    pub fan: Vec<u64>
+    pub group: u64
+}
+
+/// The vertex on a `v` line, from `from` to the end of the line `e`.
+priv fn obj_vertex(bytes: [u8], from: u64, e: u64) -> model.V3 fails { model.BadFile } {
+    let (s1, e1) = text_word(bytes, from, e)
+    let (s2, e2) = text_word(bytes, e1, e)
+    let (s3, e3) = text_word(bytes, e2, e)
+    if s1 == e1 || s2 == e2 || s3 == e3 {
+        fail model.BadFile { why: "A vertex line in the OBJ file has fewer than three numbers." }
+    }
+    model.V3 { x: text_f32(bytes, s1, e1)?, y: text_f32(bytes, s2, e2)?, z: text_f32(bytes, s3, e3)? }
+}
+
+/// The vertex number in one corner of a face, such as `4`, `4/1` or `4//2`, as a position from zero.
+/// A negative number counts back from the vertices read so far.
+priv fn obj_index(bytes: [u8], s: u64, t: u64, have: u64) -> u64 fails { model.BadFile } {
+    let k = s
+    while k < t && bytes[k] != '/' { k += 1 }
+    let v = std.num.parse_i64_bytes(bytes[s..k]) catch {
+        _ => fail model.BadFile { why: "A face in the OBJ file has a vertex number that is not a whole number." }
+    }
+    if v == 0 {
+        fail model.BadFile { why: "A face in the OBJ file uses vertex 0, but vertex numbers start at 1." }
+    }
+    let at = if v > 0 { v - 1 } else { have.to_i64() + v }
+    if at < 0 {
+        fail model.BadFile { why: "A face in the OBJ file counts back past the first vertex." }
+    }
+    at.to_u64()
+}
+
+/// Adds the faces of an `f` line, fanning each polygon from its first corner.
+priv fn obj_face(bytes: [u8], from: u64, e: u64, mut p: model.ObjParts) fails { model.BadFile } {
+    p.fan.clear()
+    let at = from
+    loop {
+        let (s, t) = text_word(bytes, at, e)
+        if s == t { break }
+        at = t
+        p.fan.push(obj_index(bytes, s, t, p.verts.len())?)
+    }
+    if p.fan.len() < 3 {
+        fail model.BadFile { why: "A face in the OBJ file has fewer than three corners." }
+    }
+    for j in 1..p.fan.len() - 1 {
+        p.faces.push(model.Tri { a: p.fan[0].to_u32(), b: p.fan[j].to_u32(), c: p.fan[j + 1].to_u32() })
+        p.owner.push(p.group)
+    }
+}
+
+/// The name after an `o` or `g` keyword, from `from` to the end of the line.
+priv fn obj_name(bytes: [u8], from: u64, e: u64) -> str {
+    let (s, _) = text_word(bytes, from, e)
+    if s >= e { return "" }
+    (std.bytes.to_str(bytes[s..e]) ?? "").trim()
+}
+
+/// Reads one line from `s` to `e`: a vertex, a face, or a new object.
+priv fn obj_line(bytes: [u8], s: u64, e: u64, mut p: model.ObjParts) fails { model.BadFile } {
+    let (ks, ke) = text_word(bytes, s, e)
+    if ks == ke || bytes[ks] == '#' { return }
+    if text_is(bytes, ks, ke, "v") {
+        p.verts.push(obj_vertex(bytes, ke, e)?)
+    } else if text_is(bytes, ks, ke, "f") {
+        obj_face(bytes, ke, e, mut p)?
+    } else if text_is(bytes, ks, ke, "o") || text_is(bytes, ks, ke, "g") {
+        p.names.push(obj_name(bytes, ke, e))
+        p.group = p.names.len() - 1
+    }
+}
+
+/// The mesh of one object: the vertices its faces use, in the order they first appear, and its faces.
+/// `loc` holds, for each source vertex, its new number plus one; it is cleared again before returning.
+priv fn obj_group(faces: [model.Tri], src: [model.V3], mut loc: Vec<u64>) -> model.Mesh {
+    let verts: Vec<model.V3> = []
+    let used: Vec<u64> = []
+    let tris: Vec<model.Tri> = []
+    for t in faces {
+        let a = obj_local(mut loc, mut verts, mut used, src, t.a)
+        let b = obj_local(mut loc, mut verts, mut used, src, t.b)
+        let c = obj_local(mut loc, mut verts, mut used, src, t.c)
+        tris.push(model.Tri { a, b, c })
+    }
+    for u in used { loc[u] = 0 }
+    model.Mesh { verts, tris }
+}
+
+/// The new number of source vertex `i`, giving it one when it is first used.
+priv fn obj_local(mut loc: Vec<u64>, mut verts: Vec<model.V3>, mut used: Vec<u64>, src: [model.V3], i: u32) -> u32 {
+    let k = i.to_u64()
+    if loc[k] == 0 {
+        verts.push(src[k])
+        used.push(k)
+        loc[k] = verts.len()
+    }
+    (loc[k] - 1).to_u32()
+}
+
+/// The scene of the read parts: one object for each object or group that has faces.
+priv fn obj_scene(p: model.ObjParts) -> model.Scene fails { model.BadFile } {
+    if p.verts.len() == 0 { fail model.BadFile { why: "The OBJ file has no vertices." } }
+    if p.faces.len() == 0 { fail model.BadFile { why: "The OBJ file has no faces." } }
+    let count = p.verts.len()
+    for t in p.faces {
+        if t.a.to_u64() >= count || t.b.to_u64() >= count || t.c.to_u64() >= count {
+            fail model.BadFile { why: "A face in the OBJ file uses a vertex that the file does not define." }
+        }
+    }
+    let groups = p.names.len()
+    let start: Vec<u64> = Vec.filled(groups + 1, 0)
+    for g in p.owner { start[g + 1] += 1 }
+    for g in 0..groups { start[g + 1] += start[g] }
+    let fill = start.clone()
+    let order: Vec<u64> = Vec.filled(p.faces.len(), 0)
+    for f in 0..p.faces.len() {
+        let g = p.owner[f]
+        order[fill[g]] = f
+        fill[g] += 1
+    }
+    let loc: Vec<u64> = Vec.filled(count, 0)
+    let objects: Vec<model.Object> = []
+    for g in 0..groups {
+        if start[g + 1] == start[g] { continue }
+        let faces: Vec<model.Tri> = []
+        for j in start[g]..start[g + 1] { faces.push(p.faces[order[j]]) }
+        let name = p.names[g].clone()
+        let name = if name.len() == 0 { "Object ${objects.len() + 1}" } else { name }
+        objects.push(model.Object { name, mesh: obj_group(faces, p.verts, mut loc) })
+    }
+    model.Scene { objects }
+}
+
+/// Reads an OBJ file. Each `o` or `g` line starts an object; with only one such object the whole
+/// file is that one object.
+pub fn model.read_obj(bytes: [u8]) -> model.Scene fails { model.BadFile } {
+    let p = model.ObjParts { verts: [], faces: [], owner: [], names: [""], fan: [], group: 0 }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let e = at
+        while e < bytes.len() && bytes[e] != '\n' { e += 1 }
+        obj_line(bytes, at, e, mut p)?
+        at = e + 1
+    }
+    obj_scene(p)?
+}

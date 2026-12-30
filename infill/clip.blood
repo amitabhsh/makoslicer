@@ -1,0 +1,110 @@
+/// Cutting curved paths to the area. Unlike a walk that flips between inside and outside at every
+/// crossing, each piece is asked about by itself, so a path through a corner of the outline or
+/// along one of its sides cannot turn the rest inside out.
+namespace infill
+
+/// The outline pieces of an area, sorted into level strips.
+priv struct Clipper { strips: geom.Strips, y0: i64, h: i64, from: Vec<u64>, edges: Vec<(geom.Pt, geom.Pt)> }
+
+priv fn strip_of(c: Clipper, y: i64) -> u64 {
+    let r = std.i64.div_floor(y - c.y0, c.h)
+    std.num.clamp(r, 0, c.from.len().to_i64() - 2).to_u64()
+}
+
+priv fn clipper(area: geom.Polys) -> Clipper {
+    let box = geom.bounds(area)
+    let count: u64 = 0
+    for l in area.loops { count += l.pts.len() }
+    let rows = std.num.clamp(count / 2, 1, 4096)
+    let h = if box.is_empty() { 1 } else { (box.max.y - box.min.y) / rows.to_i64() + 1 }
+    let c = Clipper { strips: geom.Strips.new(area), y0: if box.is_empty() { 0 } else { box.min.y }, h, from: Vec.filled(rows + 1, 0), edges: [] }
+    let sides: Vec<(geom.Pt, geom.Pt)> = []
+    for l in area.loops {
+        let n = l.pts.len()
+        for i in 0..n { sides.push((l.pts[i], l.pts[(i + 1) % n])) }
+    }
+    for side in sides {
+        let (a, b) = side
+        for r in strip_of(c, std.num.min(a.y, b.y))..=strip_of(c, std.num.max(a.y, b.y)) { c.from[r + 1] += 1 }
+    }
+    for r in 0..rows { c.from[r + 1] += c.from[r] }
+    c.edges = Vec.filled(c.from[rows], (geom.pt(0, 0), geom.pt(0, 0)))
+    let next = c.from.clone()
+    for side in sides {
+        let (a, b) = side
+        for r in strip_of(c, std.num.min(a.y, b.y))..=strip_of(c, std.num.max(a.y, b.y)) {
+            c.edges[next[r]] = side
+            next[r] += 1
+        }
+    }
+    c
+}
+
+/// Adds how far along the way from `a` to `b`, strictly between 0 and 1, it meets an outline.
+/// Says whether any side of the outline comes near enough to touch the way at all.
+priv fn cuts(c: Clipper, a: geom.Pt, b: geom.Pt, mut ts: Vec<f64>) -> bool {
+    let (x0, x1) = (std.num.min(a.x, b.x), std.num.max(a.x, b.x))
+    let (y0, y1) = (std.num.min(a.y, b.y), std.num.max(a.y, b.y))
+    let (r0, r1) = (strip_of(c, y0), strip_of(c, y1))
+    let near = false
+    for r in r0..=r1 {
+        for k in c.from[r]..c.from[r + 1] {
+            let (p, q) = c.edges[k]
+            if std.num.max(p.x, q.x) < x0 || std.num.min(p.x, q.x) > x1 || std.num.max(p.y, q.y) < y0 || std.num.min(p.y, q.y) > y1 { continue }
+            near = true
+            // A side is in every strip it goes through. Count it in the first that both share.
+            if std.num.max(strip_of(c, std.num.min(p.y, q.y)), r0) != r { continue }
+            let (cp, cq) = (geom.cross(a, b, p), geom.cross(a, b, q))
+            if (cp > 0 && cq > 0) || (cp < 0 && cq < 0) { continue }
+            let (ca, cb) = (geom.cross(p, q, a), geom.cross(p, q, b))
+            if (ca >= 0 && cb >= 0) || (ca <= 0 && cb <= 0) { continue }
+            ts.push(ca.to_f64() / (ca - cb).to_f64())
+        }
+    }
+    near
+}
+
+/// Ends the piece being built, keeping it if it has a length.
+priv fn finish(mut cur: Vec<geom.Pt>, mut out: Vec<geom.Line>) {
+    if cur.len() >= 2 { out.push(geom.Line { pts: cur.clone() }) }
+    cur.clear()
+}
+
+/// Adds the step from `a` to `b` to the piece being built, or starts a new piece with it.
+priv fn extend(mut cur: Vec<geom.Pt>, mut out: Vec<geom.Line>, a: geom.Pt, b: geom.Pt) {
+    if cur.is_empty() || cur[cur.len() - 1] != a {
+        finish(mut cur, mut out)
+        cur.push(a)
+    }
+    cur.push(b)
+}
+
+/// Adds the parts of the path `pts` that are inside the area, and empties `pts`.
+priv fn clip_path(c: Clipper, mut pts: Vec<geom.Pt>, mut out: Vec<geom.Line>) {
+    let cur: Vec<geom.Pt> = []
+    let ts: Vec<f64> = []
+    // Whether the path is inside where it has got to, once that is known.
+    let inside: Option<bool> = .None
+    for i in 1..pts.len() {
+        let (a, b) = (pts[i - 1], pts[i])
+        if a == b { continue }
+        ts.clear()
+        if !cuts(c, a, b, mut ts) && inside is .Some(was) {
+            if was { extend(mut cur, mut out, a, b) }
+            continue
+        }
+        if ts.len() > 1 { sort_run(mut ts, 0, ts.len()) }
+        ts.push(1.0)
+        let start = a
+        for t in ts {
+            let end = geom.pt(a.x + ((b.x - a.x).to_f64() * t).round().to_i64(), a.y + ((b.y - a.y).to_f64() * t).round().to_i64())
+            if end == start { continue }
+            let within = c.strips.contains(geom.pt((start.x + end.x) / 2, (start.y + end.y) / 2))
+            if within { extend(mut cur, mut out, start, end) } else { finish(mut cur, mut out) }
+            inside = .Some(within)
+            start = end
+        }
+    }
+    finish(mut cur, mut out)
+    pts.clear()
+}

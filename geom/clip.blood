@@ -1,0 +1,275 @@
+/// Open paths against areas, and thinning out points.
+namespace geom
+
+/// The pieces of polygon outline that each level strip meets, for asking what is near a point or
+/// a short way without looking at everything.
+pub struct geom.Strips { priv y0: i64, priv h: i64, priv from: Vec<u32>, priv edges: Vec<(geom.Pt, geom.Pt)> }
+
+/// Prepares `p` for many `contains` and `clip` calls.
+pub fn geom.Strips.new(p: geom.Polys) -> geom.Strips {
+    let b = geom.bounds(p)
+    let count: u64 = 0
+    for l in p.loops { count += l.pts.len() }
+    if b.is_empty() || count == 0 { return geom.Strips { y0: 0, h: 1, from: [0, 0], edges: [] } }
+    let rows = std.num.clamp(count / 2, 1, 4096)
+    let h = std.num.max((b.max.y - b.min.y) / rows.to_i64() + 1, 1)
+    let from: Vec<u32> = Vec.filled(rows + 1, 0)
+    for l in p.loops {
+        let n = l.pts.len()
+        let a = l.pts[n - 1]
+        for q in l.pts {
+            let (r0, r1) = rows_of(b.min.y, h, a, q)
+            for r in r0..=r1 { from[r + 1] += 1 }
+            a = q
+        }
+    }
+    for r in 0..rows { from[r + 1] += from[r] }
+    let edges: Vec<(geom.Pt, geom.Pt)> = Vec.filled(from[rows].to_u64(), (geom.pt(0, 0), geom.pt(0, 0)))
+    let next = from.clone()
+    for l in p.loops {
+        let n = l.pts.len()
+        let a = l.pts[n - 1]
+        for q in l.pts {
+            let (r0, r1) = rows_of(b.min.y, h, a, q)
+            for r in r0..=r1 {
+                edges[next[r].to_u64()] = (a, q)
+                next[r] += 1
+            }
+            a = q
+        }
+    }
+    geom.Strips { y0: b.min.y, h, from, edges }
+}
+
+priv fn rows_of(y0: i64, h: i64, a: geom.Pt, b: geom.Pt) -> (u64, u64) {
+    (((std.num.min(a.y, b.y) - y0) / h).to_u64(), ((std.num.max(a.y, b.y) - y0) / h).to_u64())
+}
+
+/// Whether `at` is inside. Points on an outline may go either way.
+pub fn geom.Strips.contains(s: geom.Strips, at: geom.Pt) -> bool {
+    if at.y < s.y0 { return false }
+    let r = ((at.y - s.y0) / s.h).to_u64()
+    if r + 1 >= s.from.len() { return false }
+    let odd = false
+    for k in s.from[r].to_u64()..s.from[r + 1].to_u64() {
+        let (a, b) = s.edges[k]
+        if (a.y > at.y) != (b.y > at.y) {
+            let c = geom.cross(a, b, at)
+            if (b.y > a.y) == (c > 0) { odd = !odd }
+        }
+    }
+    odd
+}
+
+/// Whether the way from `a` to `b` crosses an outline.
+pub fn geom.Strips.crosses(s: geom.Strips, a: geom.Pt, b: geom.Pt) -> bool {
+    let rows = s.from.len() - 1
+    let top = s.y0 + s.h * rows.to_i64()
+    let (y0, y1) = (std.num.min(a.y, b.y), std.num.max(a.y, b.y))
+    if y1 < s.y0 || y0 >= top || s.edges.is_empty() { return false }
+    let r0 = ((std.num.max(y0, s.y0) - s.y0) / s.h).to_u64()
+    let r1 = std.num.min(((std.num.min(y1, top - 1) - s.y0) / s.h).to_u64(), rows - 1)
+    let (x0, x1) = (std.num.min(a.x, b.x), std.num.max(a.x, b.x))
+    for k in s.from[r0].to_u64()..s.from[r1 + 1].to_u64() {
+        let (p, q) = s.edges[k]
+        if (p.x < x0 && q.x < x0) || (p.x > x1 && q.x > x1) { continue }
+        if (geom.cross(a, b, p) > 0) == (geom.cross(a, b, q) > 0) { continue }
+        if (geom.cross(p, q, a) > 0) != (geom.cross(p, q, b) > 0) { return true }
+    }
+    false
+}
+
+/// Adds how far along the way from `a` to `b`, between 0 and 1, each outline is crossed. Also
+/// where a corner lies exactly on the way.
+priv fn crossings(s: geom.Strips, a: geom.Pt, b: geom.Pt, mut ts: Vec<f64>) {
+    let rows = s.from.len() - 1
+    let top = s.y0 + s.h * rows.to_i64()
+    let (y0, y1) = (std.num.min(a.y, b.y), std.num.max(a.y, b.y))
+    if y1 < s.y0 || y0 >= top { return }
+    let r0 = ((std.num.max(y0, s.y0) - s.y0) / s.h).to_u64()
+    let r1 = std.num.min(((std.num.min(y1, top - 1) - s.y0) / s.h).to_u64(), rows - 1)
+    let (x0, x1) = (std.num.min(a.x, b.x), std.num.max(a.x, b.x))
+    for r in r0..=r1 {
+        for k in s.from[r].to_u64()..s.from[r + 1].to_u64() {
+            let (p, q) = s.edges[k]
+            if std.num.max(p.x, q.x) < x0 || std.num.min(p.x, q.x) > x1 { continue }
+            // An edge is in every strip it goes through. Count it in the first that both share.
+            let first = std.num.max(((std.num.min(p.y, q.y) - s.y0) / s.h).to_u64(), r0)
+            if first != r { continue }
+            let (cp, cq) = (geom.cross(a, b, p), geom.cross(a, b, q))
+            if cp == 0 {
+                let size = geom.dist2(a, b).to_f64()
+                let t = ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)).to_f64() / size
+                if t > 0.0 && t < 1.0 { ts.push(t) }
+            }
+            if (cp > 0) == (cq > 0) { continue }
+            let (ca, cb) = (geom.cross(p, q, a), geom.cross(p, q, b))
+            if (ca > 0) == (cb > 0) { continue }
+            ts.push(ca.to_f64() / (ca - cb).to_f64())
+        }
+    }
+}
+
+/// The parts of `line` inside the area.
+pub fn geom.Strips.clip(s: geom.Strips, line: geom.Line, mut out: Vec<geom.Line>) {
+    let n = line.pts.len()
+    if n < 2 || s.edges.is_empty() { return }
+    let cur: Vec<geom.Pt> = []
+    let ts: Vec<f64> = []
+    for i in 1..n {
+        let (a, b) = (line.pts[i - 1], line.pts[i])
+        if a == b { continue }
+        ts.clear()
+        crossings(s, a, b, mut ts)
+        if ts.len() > 1 { ts.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } } }
+        ts.push(1.0)
+        // Ask at the middle of every piece. Counting crossings instead goes wrong for good when a
+        // point lies on a corner.
+        let from = 0.0
+        for t in ts {
+            if t <= from { continue }
+            if s.contains(along(a, b, (from + t) / 2.0)) {
+                if cur.is_empty() { cur.push(along(a, b, from)) }
+                cur.push(along(a, b, t))
+            } else {
+                flush(mut cur, mut out)
+            }
+            from = t
+        }
+    }
+    flush(mut cur, mut out)
+}
+
+@inline
+priv fn along(a: geom.Pt, b: geom.Pt, t: f64) -> geom.Pt {
+    if t >= 1.0 { return b }
+    geom.pt(a.x + ((b.x - a.x).to_f64() * t).round().to_i64(), a.y + ((b.y - a.y).to_f64() * t).round().to_i64())
+}
+
+priv fn flush(mut cur: Vec<geom.Pt>, mut out: Vec<geom.Line>) {
+    let pts: Vec<geom.Pt> = []
+    for p in cur { if pts.is_empty() || pts[pts.len() - 1] != p { pts.push(p) } }
+    if pts.len() >= 2 { out.push(geom.Line { pts }) }
+    cur.clear()
+}
+
+/// The parts of `lines` inside `p`.
+pub fn geom.clip_lines(lines: [geom.Line], p: geom.Polys) -> Vec<geom.Line> {
+    let s = geom.Strips.new(p)
+    let out: Vec<geom.Line> = []
+    for l in lines { s.clip(l, mut out) }
+    out
+}
+
+/// How far `p` is from the way from `a` to `b`, in micrometres.
+pub fn geom.dist_to(a: geom.Pt, b: geom.Pt, p: geom.Pt) -> f64 { geom.dist(geom.nearest_on(a, b, p), p) }
+
+/// The point nearest to `p` on the way from `a` to `b`.
+pub fn geom.nearest_on(a: geom.Pt, b: geom.Pt, p: geom.Pt) -> geom.Pt {
+    let (dx, dy) = ((b.x - a.x).to_f64(), (b.y - a.y).to_f64())
+    let size = dx * dx + dy * dy
+    if size == 0.0 { return a }
+    let t = (((p.x - a.x).to_f64() * dx + (p.y - a.y).to_f64() * dy) / size).max(0.0).min(1.0)
+    geom.pt(a.x + (dx * t).round().to_i64(), a.y + (dy * t).round().to_i64())
+}
+
+/// Marks the points of `pts[from..=to]` that have to stay so that none dropped is farther than
+/// `tol` from what is left (Douglas and Peucker).
+priv fn mark(pts: [geom.Pt], from: u64, to: u64, tol: f64, mut keep: Vec<bool>) {
+    let todo: Vec<(u64, u64)> = [(from, to)]
+    while (try todo.pop()).ok() is .Some(span) {
+        let (a, b) = span
+        if b <= a + 1 { continue }
+        let (far, k): (f64, u64) = (-1.0, a)
+        for i in a + 1..b {
+            let d = geom.dist_to(pts[a], pts[b], pts[i])
+            if d > far {
+                far = d
+                k = i
+            }
+        }
+        if far > tol {
+            keep[k] = true
+            todo.push((a, k))
+            todo.push((k, b))
+        }
+    }
+}
+
+/// The path with points left out that are within `tol` micrometres of it.
+pub fn geom.Line.simplified(l: geom.Line, tol: f64) -> geom.Line {
+    let n = l.pts.len()
+    if n < 3 { return l.clone() }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    mark(l.pts, 0, n - 1, tol, mut keep)
+    let pts: Vec<geom.Pt> = []
+    for i in 0..n { if keep[i] { pts.push(l.pts[i]) } }
+    geom.Line { pts }
+}
+
+/// The outline with points left out that are within `tol` micrometres of it. Empty when nothing
+/// with an area is left.
+pub fn geom.Loop.simplified(l: geom.Loop, tol: f64) -> geom.Loop {
+    let n = l.pts.len()
+    if n < 4 { return l.clone() }
+    // Start at the point farthest from the first, which is a corner for sure.
+    let (far, k): (i64, u64) = (0, 0)
+    for i in 1..n {
+        let d = geom.dist2(l.pts[0], l.pts[i])
+        if d > far {
+            far = d
+            k = i
+        }
+    }
+    if far == 0 { return geom.Loop { pts: [] } }
+    let ring: Vec<geom.Pt> = Vec.with_capacity(n + 1)
+    for i in 0..=n { ring.push(l.pts[(k + i) % n]) }
+    let keep: Vec<bool> = Vec.filled(n + 1, false)
+    keep[0] = true
+    keep[n - k] = true
+    mark(ring, 0, n - k, tol, mut keep)
+    mark(ring, n - k, n, tol, mut keep)
+    let pts: Vec<geom.Pt> = []
+    for i in 0..n { if keep[i] { pts.push(ring[i]) } }
+    if pts.len() < 3 { return geom.Loop { pts: [] } }
+    geom.Loop { pts }
+}
+
+/// Every outline simplified. With a small `tol` outlines do not cross afterwards in practice, but
+/// this is not promised: call `geom.clean` where it matters.
+pub fn geom.Polys.simplified(p: geom.Polys, tol: f64) -> geom.Polys {
+    let loops: Vec<geom.Loop> = []
+    for l in p.loops {
+        let s = l.simplified(tol)
+        if s.pts.len() >= 3 { loops.push(move s) }
+    }
+    geom.Polys { loops }
+}
+
+/// `p` in the form that `Polys` promises, whatever crosses.
+pub fn geom.clean(p: geom.Polys) -> geom.Polys { geom.combine(p.loops, [], .Union) }
+
+/// `p` without separate areas and holes smaller than `mm2`.
+pub fn geom.Polys.without_small(p: geom.Polys, mm2: f64) -> geom.Polys {
+    let loops: Vec<geom.Loop> = []
+    for l in p.loops { if l.area_mm2().abs() >= mm2 { loops.push(l.clone()) } }
+    geom.Polys { loops }
+}
+
+/// Whether `outer` covers all of `inner`, each with its strips. Where outlines touch, the answer
+/// may be no.
+pub fn geom.covers(outer: geom.Polys, os: geom.Strips, inner: geom.Polys, is: geom.Strips) -> bool {
+    for l in inner.loops {
+        if !os.contains(l.pts[0]) { return false }
+        let a = l.pts[l.pts.len() - 1]
+        for b in l.pts {
+            if os.crosses(a, b) { return false }
+            a = b
+        }
+    }
+    // No outline crosses, so one that has a point inside `inner` is inside as a whole.
+    for l in outer.loops { if is.contains(l.pts[0]) { return false } }
+    true
+}

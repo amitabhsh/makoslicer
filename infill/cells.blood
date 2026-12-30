@@ -1,0 +1,147 @@
+/// Straight lines filled cell by cell, so that the nozzle does not keep jumping over holes. A
+/// cell is a run of neighbouring lines whose pieces follow one another one to one; where a piece
+/// splits, merges, starts or ends, a new cell begins (boustrophedon decomposition).
+namespace infill
+
+/// A cell: its pieces from the lowest line up, how many cells below it are still to be printed,
+/// and the cells above that wait for it.
+priv struct Cell { segs: Vec<u64>, waiting: u64, above: Vec<u64> }
+
+/// The pairs of pieces on neighbouring lines that lie beside each other, lower piece first.
+/// `segs` is sorted by line and then along the line.
+priv fn touching(segs: [Seg], f: Frame) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    let (low, from): (u64, u64) = (0, 0)
+    while from < segs.len() {
+        let to = from + 1
+        while to < segs.len() && segs[to].row == segs[from].row { to += 1 }
+        if low < from && segs[low].row == segs[from].row - 1 {
+            let (i, j) = (low, from)
+            while i < from && j < to {
+                let (end_i, end_j) = (along(f, segs[i].b), along(f, segs[j].b))
+                if along(f, segs[i].a) < end_j && along(f, segs[j].a) < end_i { pairs.push((i, j)) }
+                if end_i < end_j { i += 1 } else { j += 1 }
+            }
+        }
+        low = from
+        from = to
+    }
+    pairs
+}
+
+priv fn cells_of(segs: [Seg], f: Frame) -> Vec<Cell> {
+    let pairs = touching(segs, f)
+    let up: Vec<u64> = Vec.filled(segs.len(), 0)
+    let down: Vec<u64> = Vec.filled(segs.len(), 0)
+    for (a, b) in pairs {
+        up[a] += 1
+        down[b] += 1
+    }
+    // The only piece below, for those that have just one.
+    let under: Vec<u64> = Vec.filled(segs.len(), segs.len())
+    for (a, b) in pairs { under[b] = a }
+    let cell: Vec<u64> = Vec.filled(segs.len(), 0)
+    let cells: Vec<Cell> = []
+    for k in 0..segs.len() {
+        if down[k] == 1 && up[under[k]] == 1 {
+            cell[k] = cell[under[k]]
+        } else {
+            cell[k] = cells.len()
+            cells.push(Cell { segs: [], waiting: 0, above: [] })
+        }
+        cells[cell[k]].segs.push(k)
+    }
+    for (a, b) in pairs {
+        if cell[a] == cell[b] { continue }
+        cells[cell[a]].above.push(cell[b])
+        cells[cell[b]].waiting += 1
+    }
+    cells
+}
+
+/// The order to print the pieces in, each with the end to start at (0 or 1). Of the cells whose
+/// neighbours below are done, the one with the nearest corner of its lowest line comes next; it is
+/// then filled upward as a zigzag.
+priv fn walk(segs: [Seg], mut cells: Vec<Cell>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(segs.len())
+    let ready: Vec<u64> = []
+    for c in 0..cells.len() { if cells[c].waiting == 0 { ready.push(c) } }
+    let at = if segs.is_empty() { geom.pt(0, 0) } else { segs[0].a }
+    while !ready.is_empty() {
+        let (best, end, far): (u64, u64, i64) = (0, 0, std.i64.MAX)
+        for i in 0..ready.len() {
+            let g = segs[cells[ready[i]].segs[0]]
+            let (da, db) = (geom.dist2(at, g.a), geom.dist2(at, g.b))
+            if da < far {
+                best = i
+                end = 0
+                far = da
+            }
+            if db < far {
+                best = i
+                end = 1
+                far = db
+            }
+        }
+        let c = ready[best]
+        ready[best] = ready[ready.len() - 1]
+        ready.truncate(ready.len() - 1)
+        for k in cells[c].segs {
+            out.push((k, end))
+            at = if end == 0 { segs[k].b } else { segs[k].a }
+            end = 1 - end
+        }
+        for k in 0..cells[c].above.len() {
+            let next = cells[c].above[k]
+            cells[next].waiting -= 1
+            if cells[next].waiting == 0 { ready.push(next) }
+        }
+    }
+    out
+}
+
+/// Lines of one family at `angle`, `pitch` apart, printed cell by cell. Every piece comes after
+/// the pieces that lie beside it on the line before. Where one piece ends next to the start of the
+/// next along the outline, at most `limit` micrometres away, the path goes on; a `limit` below
+/// zero leaves every piece by itself.
+priv fn cell_fill(area: geom.Polys, angle: f64, pitch: f64, shortest: f64, limit: f64) -> Vec<geom.Line> {
+    let segs: Vec<Seg> = []
+    scan(area, angle, pitch, pitch / 2.0, mut segs)
+    if shortest > 0.0 { segs.retain { g => geom.dist(g.a, g.b) >= shortest } }
+    let cells = cells_of(segs.view_of(), frame(angle))
+    let order = walk(segs.view_of(), mut cells)
+    // End `2 * k` of the pieces is where piece `k` starts, `2 * k + 1` where it stops.
+    let at: Vec<geom.Pt> = Vec.with_capacity(2 * segs.len())
+    for g in segs {
+        at.push(g.a)
+        at.push(g.b)
+    }
+    let none = at.len()
+    let after: Vec<u64> = Vec.filled(at.len(), none)
+    let before: Vec<u64> = Vec.filled(at.len(), none)
+    let ends: Vec<End> = []
+    if limit >= 0.0 {
+        ends = locate(area, at.view_of())
+        for n in neighbours(area, ends.view_of(), limit) {
+            after[n.a] = n.b
+            before[n.b] = n.a
+        }
+    }
+    let out: Vec<geom.Line> = []
+    let pts: Vec<geom.Pt> = []
+    let exit = none
+    for (k, end) in order {
+        let enter = 2 * k + end
+        if exit != none && (after[exit] == enter || before[exit] == enter) {
+            follow(area, ends[exit], ends[enter], after[exit] == enter, mut pts)
+        } else {
+            if pts.len() >= 2 { out.push(geom.Line { pts: pts.clone() }) }
+            pts.clear()
+        }
+        exit = enter ^ 1
+        step_to(mut pts, at[enter])
+        step_to(mut pts, at[exit])
+    }
+    if pts.len() >= 2 { out.push(geom.Line { pts }) }
+    out
+}

@@ -1,0 +1,50 @@
+/// Turning a plan of paths into printer commands. See docs/ARCHITECTURE.md.
+namespace gcode
+
+/// What a print costs: time, filament and money.
+pub struct gcode.Stats { pub seconds: f64, pub filament_mm: Vec<f64>, pub filament_g: Vec<f64>, pub cost: f64, pub layers: u64, pub by_role: Vec<(path.Role, f64)> }
+
+/// The G-code file and its statistics.
+/// `unknown` has the placeholders of the user's texts that could not be worked out. They are in the
+/// file as they were, and a printer may stop at them or not heat up.
+pub struct gcode.Out { pub text: Vec<u8>, pub stats: gcode.Stats, pub unknown: Vec<str> }
+
+/// How many roles `path.Role` has.
+priv const ROLES: u64 = 17
+
+priv fn role_of(i: u64) -> path.Role {
+    match i {
+        0 => .OuterWall, 1 => .InnerWall, 2 => .OverhangWall, 3 => .GapFill, 4 => .SparseFill,
+        5 => .SolidFill, 6 => .TopSurface, 7 => .BottomSurface, 8 => .Bridge, 9 => .InternalBridge,
+        10 => .Ironing, 11 => .Support, 12 => .SupportInterface, 13 => .Skirt, 14 => .Brim,
+        15 => .Raft, _ => .PrimeTower
+    }
+}
+
+priv fn role_index(r: path.Role) -> u64 {
+    match r {
+        .OuterWall => 0, .InnerWall => 1, .OverhangWall => 2, .GapFill => 3, .SparseFill => 4,
+        .SolidFill => 5, .TopSurface => 6, .BottomSurface => 7, .Bridge => 8, .InternalBridge => 9,
+        .Ironing => 10, .Support => 11, .SupportInterface => 12, .Skirt => 13, .Brim => 14,
+        .Raft => 15, .PrimeTower => 16
+    }
+}
+
+/// The name that G-code viewers know for a role.
+priv fn role_name(r: path.Role) -> str {
+    match r {
+        .OuterWall => "Outer wall", .InnerWall => "Inner wall", .OverhangWall => "Overhang wall",
+        .GapFill => "Gap infill", .SparseFill => "Sparse infill", .SolidFill => "Internal solid infill",
+        .TopSurface => "Top surface", .BottomSurface => "Bottom surface", .Bridge => "Bridge",
+        .InternalBridge => "Internal Bridge", .Ironing => "Ironing", .Support => "Support",
+        .SupportInterface => "Support interface", .Skirt => "Skirt", .Brim => "Brim",
+        .Raft => "Raft", .PrimeTower => "Prime tower"
+    }
+}
+
+/// The filament that extruder `tool` holds. A tool past the last one uses the last.
+priv fn filament(s: conf.Settings, tool: u8) -> conf.Filament {
+    let n = s.filaments.len()
+    if n == 0 { return conf.Filament {} }
+    s.filaments[std.num.min(tool.to_u64(), n - 1)].clone()
+}

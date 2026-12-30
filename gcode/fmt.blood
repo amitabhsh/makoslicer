@@ -1,0 +1,53 @@
+/// Writing whole numbers that stand for fixed decimals, without going through floating point text.
+namespace gcode
+
+/// Up to 16 characters packed into two words, the first one in the lowest byte, so that a whole
+/// number is added to the output at once.
+@derive(Copy)
+priv struct Word { lo: u64, hi: u64, len: u64 }
+
+@inline
+priv fn before(w: Word, c: u8) -> Word {
+    Word { lo: (w.lo << 8) | c.to_u64(), hi: (w.hi << 8) | (w.lo >> 56), len: w.len + 1 }
+}
+
+/// The characters of `v / 10^places` with trailing zeros and a bare point left out. `v` must stay
+/// within 13 digits, far more than any length or filament count needs.
+@inline
+priv fn fixed(v: i64, places: u64) -> Word {
+    let n = (if v < 0 { 0 - v } else { v }).to_u64()
+    let w = Word { lo: 0, hi: 0, len: 0 }
+    for i in 0..places {
+        let d = (n % 10).to_u8()
+        n /= 10
+        if d != 0 || w.len > 0 { w = before(w, '0' + d) }
+    }
+    if w.len > 0 { w = before(w, '.') }
+    w = before(w, '0' + (n % 10).to_u8())
+    n /= 10
+    while n > 0 {
+        w = before(w, '0' + (n % 10).to_u8())
+        n /= 10
+    }
+    if v < 0 { w = before(w, '-') }
+    w
+}
+
+@inline
+priv fn push_packed(mut out: std.bytes.Bytes, w: Word) {
+    let end = out.len() + w.len
+    out.push_u64_le(w.lo)
+    if w.len > 8 { out.push_u64_le(w.hi) }
+    out.truncate(end)
+}
+
+/// Writes a fixed decimal.
+priv fn push_fixed(mut out: std.bytes.Bytes, v: i64, places: u64) { push_packed(mut out, fixed(v, places)) }
+
+/// Writes a space, a letter and a fixed decimal: ` X12.5`.
+priv fn push_word(mut out: std.bytes.Bytes, letter: u8, v: i64, places: u64) {
+    push_packed(mut out, before(before(fixed(v, places), letter), ' '))
+}
+
+/// Writes millimetres (or any amount) with up to three decimals.
+priv fn push_amount(mut out: std.bytes.Bytes, v: f64) { push_fixed(mut out, (v * 1000.0).round().to_i64(), 3) }

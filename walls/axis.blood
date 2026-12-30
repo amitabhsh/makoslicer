@@ -1,0 +1,356 @@
+/// Lines along the middle of thin areas, with their widths: the chordal axis of a triangulation
+/// (Prasad 1997), with the width taken from the distance to the outline.
+namespace walls
+
+/// What the lines of one kind of area may be like.
+@derive(Copy)
+priv struct Limits {
+    least: i64,
+    most: i64,
+    /// Added to the measured thickness to make the line's width.
+    extra: i64,
+    /// Whole lines shorter than this are dropped.
+    shortest: i64,
+    role: path.Role,
+}
+
+/// A point of the middle line and the area's thickness there. `cap` marks a line that runs into
+/// the flat end of a strip.
+@derive(Copy)
+priv struct Node { at: geom.Pt, thick: i64, cap: bool = false }
+
+@derive(Copy)
+priv struct Link { a: u64, b: u64, used: bool }
+
+priv struct Graph { nodes: Vec<Node>, links: Vec<Link>, of: Vec<Vec<u32>> }
+
+priv fn add_node(mut g: Graph, at: geom.Pt, thick: i64) -> u64 {
+    g.nodes.push(Node { at, thick })
+    g.of.push([])
+    g.nodes.len() - 1
+}
+
+priv fn add_link(mut g: Graph, a: u64, b: u64) {
+    if g.nodes[a].at == g.nodes[b].at { g.nodes[b].thick = std.num.max(g.nodes[a].thick, g.nodes[b].thick) }
+    let id = g.links.len().to_u32()
+    g.links.push(Link { a, b, used: false })
+    g.of[a].push(id)
+    g.of[b].push(id)
+}
+
+/// The outline's sides, for measuring how far a point is from it.
+priv struct Wall { sides: Vec<(geom.Pt, geom.Pt)>, grid: Grid, within: geom.Strips }
+
+priv fn wall_of(area: geom.Polys, cell: i64) -> Wall {
+    let w = Wall { sides: [], grid: grid_new(geom.bounds(area), cell), within: geom.Strips.new(area) }
+    for l in area.loops {
+        let n = l.pts.len()
+        for i in 0..n {
+            let (a, b) = (l.pts[i], l.pts[(i + 1) % n])
+            grid_add(mut w.grid, w.sides.len(), a, b)
+            w.sides.push((a, b))
+        }
+    }
+    w
+}
+
+/// Twice the distance from `at` to the outline.
+priv fn thickness(w: Wall, at: geom.Pt, mut near: Vec<u32>) -> i64 {
+    let reach = w.grid.cell
+    for _ in 0..40 {
+        let (lo, hi) = (geom.pt(at.x - reach, at.y - reach), geom.pt(at.x + reach, at.y + reach))
+        grid_near(w.grid, lo, hi, mut near)
+        let best: f64 = 1.0e30
+        for id in near {
+            let (a, b) = w.sides[id.to_u64()]
+            best = best.min(geom.dist_to(a, b, at))
+        }
+        if best <= reach.to_f64() || grid_inside(w.grid, lo, hi) { return (best.min(1.0e8) * 2.0).round().to_i64() }
+        reach *= 2
+    }
+    0
+}
+
+priv fn mid(a: geom.Pt, b: geom.Pt) -> geom.Pt { geom.pt((a.x + b.x) / 2, (a.y + b.y) / 2) }
+
+/// The end of the middle line in a triangle with one neighbour, beyond its side `k`.
+priv fn tip(mut g: Graph, m: Mesh, t: Tri, k: u64, from: u64) -> u64 {
+    let (i, j, o) = (m.at[corner(t, k)], m.at[corner(t, (k + 1) % 3)], m.at[corner(t, (k + 2) % 3)])
+    let door = geom.dist2(i, j)
+    let (one, two) = (geom.dist2(j, o), geom.dist2(o, i))
+    // A point ends a wedge; a short side ends a strip, which keeps its width to the end.
+    if one >= door && two >= door { return add_node(mut g, o, 0) }
+    let at = if one < two { mid(j, o) } else { mid(o, i) }
+    let thick = g.nodes[from].thick
+    let node = add_node(mut g, at, thick)
+    g.nodes[node].cap = true
+    node
+}
+
+/// Joins the midpoints of the inner sides of each triangle.
+priv fn axis_of(m: Mesh, w: Wall) -> Graph {
+    let g = Graph { nodes: [], links: [], of: [] }
+    let door: Map<u64, u64> = Map.new()
+    let near: Vec<u32> = []
+    for n in 0..m.tris.len() {
+        let t = m.tris[n]
+        let own: Vec<(u64, u64)> = []
+        for k in 0..3u64 {
+            let other = beyond(t, k)
+            if other < 0 { continue }
+            let low = std.num.min(n, other.to_u64())
+            let high = std.num.max(n, other.to_u64())
+            let id = key(low, high)
+            if door.lookup(id) is .Some(node) {
+                own.push((k, node))
+                continue
+            }
+            let at = mid(m.at[corner(t, k)], m.at[corner(t, (k + 1) % 3)])
+            let thick = thickness(w, at, mut near)
+            let node = add_node(mut g, at, thick)
+            door.insert(id, node)
+            own.push((k, node))
+        }
+        if own.len() == 2 {
+            add_link(mut g, own[0].1, own[1].1)
+        } else if own.len() == 3 {
+            let (a, b, c) = (m.at[t.v.0], m.at[t.v.1], m.at[t.v.2])
+            let at = geom.pt((a.x + b.x + c.x) / 3, (a.y + b.y + c.y) / 3)
+            let thick = thickness(w, at, mut near)
+            let hub = add_node(mut g, at, thick)
+            for o in own { add_link(mut g, hub, o.1) }
+        } else if own.len() == 1 {
+            let end = tip(mut g, m, t, own[0].0, own[0].1)
+            add_link(mut g, own[0].1, end)
+        }
+    }
+    g
+}
+
+priv fn other_end(l: Link, n: u64) -> u64 { if l.a == n { l.b } else { l.a } }
+
+/// Removes short side branches, which corners of the outline make.
+priv fn prune(mut g: Graph) {
+    for leaf in 0..g.nodes.len() {
+        if g.of[leaf].len() != 1 { continue }
+        let trail: Vec<u64> = []
+        let at = leaf
+        let came = g.links.len()
+        let long = 0.0
+        while trail.len() <= g.links.len() {
+            let next = g.links.len()
+            for id in g.of[at] { if id.to_u64() != came && !g.links[id.to_u64()].used { next = id.to_u64() } }
+            if next == g.links.len() { break }
+            let to = other_end(g.links[next], at)
+            long += geom.dist(g.nodes[at].at, g.nodes[to].at)
+            trail.push(next)
+            at = to
+            came = next
+            let open: u64 = 0
+            for id in g.of[at] { if !g.links[id.to_u64()].used { open += 1 } }
+            if open != 2 {
+                if open > 2 && long < g.nodes[at].thick.to_f64() * 0.8 { for id in trail { g.links[id].used = true } }
+                break
+            }
+        }
+    }
+}
+
+/// Follows unused links from `start`, going as straight on as it can where there is a choice.
+priv fn trace(mut g: Graph, start: u64) -> Vec<Node> {
+    let line: Vec<Node> = [g.nodes[start]]
+    let at = start
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    loop {
+        let best: Option<u64> = .None
+        let score = -2.0
+        let p = g.nodes[at].at
+        for id in g.of[at] {
+            let i = id.to_u64()
+            if g.links[i].used { continue }
+            let q = g.nodes[other_end(g.links[i], at)].at
+            let len = geom.dist(p, q).max(1.0)
+            let straight = (dx * (q.x - p.x).to_f64() + dy * (q.y - p.y).to_f64()) / len
+            if straight > score {
+                score = straight
+                best = .Some(i)
+            }
+        }
+        let .Some(i) = best else { break }
+        g.links[i].used = true
+        at = other_end(g.links[i], at)
+        let q = g.nodes[at].at
+        let len = geom.dist(p, q)
+        if len > 0.0 {
+            dx = (q.x - p.x).to_f64() / len
+            dy = (q.y - p.y).to_f64() / len
+        }
+        line.push(g.nodes[at])
+    }
+    line
+}
+
+/// Adds the middle lines of `area` to `out`. `step` is the longest outline piece used.
+priv fn middle_lines(area: geom.Polys, step: i64, limits: Limits, mut out: Vec<path.Path>) {
+    let fine = subdivided(area.simplified(8.0), step)
+    if fine.is_empty() { return }
+    let m = triangulate(fine, step)
+    let w = wall_of(fine, step)
+    let g = axis_of(m, w)
+    prune(mut g)
+    for start in 0..g.nodes.len() {
+        if g.of[start].len() != 2 {
+            loop {
+                let line = trace(mut g, start)
+                if line.len() < 2 { break }
+                put_line(line, w, limits, mut out)
+            }
+        }
+    }
+    for start in 0..g.nodes.len() {
+        let line = trace(mut g, start)
+        if line.len() >= 2 { put_line(line, w, limits, mut out) }
+    }
+}
+
+/// The outline with points added so that no side is longer than `step`.
+priv fn subdivided(p: geom.Polys, step: i64) -> geom.Polys {
+    let loops: Vec<geom.Loop> = []
+    for l in p.loops {
+        let pts: Vec<geom.Pt> = []
+        let n = l.pts.len()
+        for i in 0..n {
+            let (a, b) = (l.pts[i], l.pts[(i + 1) % n])
+            let parts = (geom.dist(a, b) / step.to_f64()).ceil().max(1.0).to_i64()
+            for k in 0..parts { pts.push(geom.pt(a.x + (b.x - a.x) * k / parts, a.y + (b.y - a.y) * k / parts)) }
+        }
+        loops.push(geom.Loop { pts })
+    }
+    geom.Polys { loops }
+}
+
+/// The point nearest to `a` on the way to `b` where the area is `least` thick, given that it is
+/// at `b` and not at `a`.
+priv fn crossing(a: Node, b: Node, least: i64, edge: Wall, mut near: Vec<u32>) -> Node {
+    let (lo, hi): (f64, f64) = (0.0, 1.0)
+    for _ in 0..10 {
+        let half = (lo + hi) * 0.5
+        if thickness(edge, along(a.at, b.at, half), mut near) < least { lo = half } else { hi = half }
+    }
+    Node { at: along(a.at, b.at, hi), thick: least }
+}
+
+/// Cuts away the parts of a line that are too thin and adds what is left.
+priv fn put_line(line: [Node], edge: Wall, limits: Limits, mut out: Vec<path.Path>) {
+    let near: Vec<u32> = []
+    let part: Vec<Node> = []
+    for i in 0..line.len() {
+        let n = line[i]
+        if n.thick >= limits.least && (n.cap || edge.within.contains(n.at)) {
+            if part.is_empty() && i > 0 && line[i - 1].thick < limits.least { part.push(crossing(line[i - 1], n, limits.least, edge, mut near)) }
+            part.push(n)
+        } else if !part.is_empty() {
+            part.push(crossing(n, line[i - 1], limits.least, edge, mut near))
+            put_part(part, edge, limits, mut out)
+            part.clear()
+        }
+    }
+    put_part(part, edge, limits, mut out)
+}
+
+priv fn put_part(part: [Node], edge: Wall, limits: Limits, mut out: Vec<path.Path>) {
+    if part.len() < 2 { return }
+    let pulled = pulled_back(pulled_back(part, false), true)
+    // Pulling an end back can leave it closer to the outline than a line may be.
+    let near: Vec<u32> = []
+    let (from, to): (u64, u64) = (0, pulled.len())
+    while from < to && !roomy(pulled[from], edge, limits.least, mut near) { from += 1 }
+    while to > from && !roomy(pulled[to - 1], edge, limits.least, mut near) { to -= 1 }
+    if to - from < 2 { return }
+    let line = pulled.view_of()[from..to]
+    let long = 0.0
+    for i in 1..line.len() { long += geom.dist(line[i - 1].at, line[i].at) }
+    if long < limits.shortest.to_f64() { return }
+    let kept = thinned(line, 10.0)
+    let closed = kept.len() > 3 && kept[0].at == kept[kept.len() - 1].at
+    if closed { kept.truncate(kept.len() - 1) }
+    let pts: Vec<geom.Pt> = []
+    let widths: Vec<i64> = []
+    let sum: i64 = 0
+    for n in kept {
+        let wide = std.num.min(n.thick + limits.extra, limits.most)
+        pts.push(n.at)
+        widths.push(wide)
+        sum += wide
+    }
+    let width = sum / widths.len().to_i64()
+    out.push(path.Path { pts, widths, width, role: limits.role, closed })
+}
+
+/// Whether the area is nearly `least` thick at the node, wherever the node's own figure came from.
+priv fn roomy(n: Node, edge: Wall, least: i64, mut near: Vec<u32>) -> bool {
+    edge.within.contains(n.at) && thickness(edge, n.at, mut near) >= least - 2
+}
+
+/// The line with its end at a cap, the last one when `back`, moved in by half the thickness, so
+/// that the round end of the extruded line stops where the area does.
+priv fn pulled_back(part: [Node], back: bool) -> Vec<Node> {
+    let n = part.len()
+    let line: Vec<Node> = [part[if back { n - 1 - i } else { i }] for i in 0..n]
+    if n > 1 && line[0].cap {
+        let cut = line[0].thick.to_f64() * 0.5
+        let walked = 0.0
+        let first: u64 = 1
+        while first < n && walked + geom.dist(line[first - 1].at, line[first].at) <= cut {
+            walked += geom.dist(line[first - 1].at, line[first].at)
+            first += 1
+        }
+        if first == n { return [] }
+        let (a, b) = (line[first - 1], line[first])
+        let t = (cut - walked) / geom.dist(a.at, b.at)
+        let out: Vec<Node> = [Node { at: along(a.at, b.at, t), thick: a.thick }]
+        for i in first..n { out.push(line[i]) }
+        line = move out
+    }
+    if back { line.reverse() }
+    line
+}
+
+/// Leaves out points whose place their neighbours already give within `tol`, and whose thickness
+/// they give within 5 µm.
+priv fn thinned(part: [Node], tol: f64) -> Vec<Node> {
+    let n = part.len()
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let todo: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try todo.pop()).ok() is .Some(span) {
+        let (a, b) = span
+        if b <= a + 1 { continue }
+        let (worst, k): (f64, u64) = (-1.0, a)
+        let (p, q) = (part[a], part[b])
+        for i in a + 1..b {
+            let c = part[i]
+            let (near, far) = (geom.dist(p.at, c.at), geom.dist(q.at, c.at))
+            let t = near / (near + far).max(1.0)
+            let wider = (c.thick.to_f64() - p.thick.to_f64() - (q.thick - p.thick).to_f64() * t).abs()
+            // As a share of what is allowed.
+            let off = (geom.dist_to(p.at, q.at, c.at) / tol).max(wider / 5.0)
+            if off > worst {
+                worst = off
+                k = i
+            }
+        }
+        if worst > 1.0 {
+            keep[k] = true
+            todo.push((a, k))
+            todo.push((k, b))
+        }
+    }
+    let out: Vec<Node> = []
+    for i in 0..n {
+        if keep[i] && (out.is_empty() || out[out.len() - 1].at != part[i].at) { out.push(part[i]) }
+    }
+    out
+}

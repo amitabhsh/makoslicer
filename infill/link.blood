@@ -1,0 +1,172 @@
+/// Joining line ends along the outline.
+namespace infill
+
+/// How far from an outline, in micrometres, a line end may be and still count as on it.
+priv const ON_OUTLINE: f64 = 3.0
+
+/// A line end that lies on an outline: `s` is the way along outline `ring` from its first point,
+/// and `edge` the number of the edge it is on. `ring` is `NOWHERE` for an end inside the area.
+@derive(Copy)
+priv struct End { ring: u64, edge: u64, s: f64 }
+
+priv const NOWHERE: u64 = 0xFFFF_FFFF
+
+/// Two neighbouring ends of an outline, `way` micrometres apart going forward from `a` to `b`.
+@derive(Copy)
+priv struct Near { a: u64, b: u64, way: f64 }
+
+/// The first place in `order`, sorted by height, whose point is not below `y`.
+priv fn first_at(at: [geom.Pt], order: [u64], y: i64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, order.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if at[order[mid]].y < y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Where on the outlines each point of `at` lies.
+priv fn locate(area: geom.Polys, at: [geom.Pt]) -> Vec<End> {
+    let order: Vec<u64> = [i for i in 0..at.len()]
+    order.sort_by { i, j => at[i].y.cmp(at[j].y) }
+    let ends: Vec<End> = Vec.filled(at.len(), End { ring: NOWHERE, edge: 0, s: 0.0 })
+    let best: Vec<f64> = Vec.filled(at.len(), ON_OUTLINE)
+    for ring in 0..area.loops.len() {
+        let n = area.loops[ring].pts.len()
+        let start = 0.0
+        for edge in 0..n {
+            let a = area.loops[ring].pts[edge]
+            let b = area.loops[ring].pts[(edge + 1) % n]
+            let size = geom.dist(a, b)
+            let k = first_at(at, order.view_of(), std.num.min(a.y, b.y) - 3)
+            while k < order.len() && at[order[k]].y <= std.num.max(a.y, b.y) + 3 {
+                let i = order[k]
+                let p = at[i]
+                k += 1
+                if p.x < std.num.min(a.x, b.x) - 3 || p.x > std.num.max(a.x, b.x) + 3 { continue }
+                let d = geom.dist_to(a, b, p)
+                if d <= best[i] {
+                    best[i] = d
+                    ends[i] = End { ring, edge, s: start + geom.dist(a, p).min(size) }
+                }
+            }
+            start += size
+        }
+    }
+    ends
+}
+
+/// The pairs of ends that follow each other on an outline with no other end between them and are
+/// at most `limit` apart.
+priv fn neighbours(area: geom.Polys, ends: [End], limit: f64) -> Vec<Near> {
+    let order: Vec<u64> = []
+    for i in 0..ends.len() { if ends[i].ring != NOWHERE { order.push(i) } }
+    order.sort_by { i, j =>
+        match ends[i].ring.cmp(ends[j].ring) {
+            .Equal => if ends[i].s < ends[j].s { .Less } else if ends[i].s > ends[j].s { .Greater } else { i.cmp(j) },
+            other => other,
+        }
+    }
+    let out: Vec<Near> = []
+    let from: u64 = 0
+    while from < order.len() {
+        let ring = ends[order[from]].ring
+        let to = from + 1
+        while to < order.len() && ends[order[to]].ring == ring { to += 1 }
+        if to - from >= 2 {
+            let round = area.loops[ring].length()
+            for k in from..to {
+                let a = order[k]
+                let b = order[if k + 1 == to { from } else { k + 1 }]
+                let way = if k + 1 == to { round - ends[a].s + ends[b].s } else { ends[b].s - ends[a].s }
+                if way <= limit { out.push(Near { a, b, way }) }
+            }
+        }
+        from = to
+    }
+    out
+}
+
+/// Adds `p` unless the path is already there.
+priv fn step_to(mut pts: Vec<geom.Pt>, p: geom.Pt) {
+    if pts.is_empty() || pts[pts.len() - 1] != p { pts.push(p) }
+}
+
+/// Adds the corners passed on the way along the outline from `a` to `b`, forward or backward.
+priv fn follow(area: geom.Polys, a: End, b: End, forward: bool, mut pts: Vec<geom.Pt>) {
+    let ring = a.ring
+    let n = area.loops[ring].pts.len()
+    // `from` is where the forward way starts.
+    let (from, to) = if forward { (a, b) } else { (b, a) }
+    let count = (to.edge + n - from.edge) % n
+    if count == 0 && to.s < from.s { count = n }
+    for k in 0..count {
+        let v = if forward { (from.edge + 1 + k) % n } else { (from.edge + count - k) % n }
+        step_to(mut pts, area.loops[ring].pts[v])
+    }
+}
+
+/// The set that `i` belongs to.
+priv fn root(mut set: Vec<u64>, i: u64) -> u64 {
+    let k = i
+    while set[k] != k {
+        set[k] = set[set[k]]
+        k = set[k]
+    }
+    k
+}
+
+/// Adds the points of `line`, starting at its end number `end` (0 or 1).
+priv fn run_line(line: geom.Line, end: u64, mut pts: Vec<geom.Pt>) {
+    let n = line.pts.len()
+    for k in 0..n { step_to(mut pts, line.pts[if end == 0 { k } else { n - 1 - k }]) }
+}
+
+/// Makes long paths of `lines` by joining ends along the outline where the way is at most `limit`
+/// micrometres and no other line ends between them. End `2 * i + 1` is the far end of line `i`.
+priv fn connect_lines(area: geom.Polys, move lines: Vec<geom.Line>, limit: f64) -> Vec<geom.Line> {
+    let count = lines.len()
+    let at: Vec<geom.Pt> = Vec.with_capacity(2 * count)
+    for l in lines {
+        at.push(l.pts[0])
+        at.push(l.pts[l.pts.len() - 1])
+    }
+    let ends = locate(area, at.view_of())
+    let near = neighbours(area, ends.view_of(), limit)
+    let none = 2 * count
+    let link: Vec<u64> = Vec.filled(2 * count, none)
+    let forward: Vec<bool> = Vec.filled(2 * count, false)
+    let set: Vec<u64> = [i for i in 0..count]
+    // Taken in the order of the outline: along one side every second gap is joined, and the other
+    // side then gets the gaps between, which makes long zigzags.
+    for k in 0..near.len() {
+        let (a, b) = (near[k].a, near[k].b)
+        if link[a] != none || link[b] != none { continue }
+        let (ra, rb) = (root(mut set, a / 2), root(mut set, b / 2))
+        if ra == rb { continue }
+        set[ra] = rb
+        link[a] = b
+        link[b] = a
+        forward[a] = true
+    }
+    // No rings were made, so every chain starts at a free end.
+    let used: Vec<bool> = Vec.filled(count, false)
+    let out: Vec<geom.Line> = []
+    for first in 0..count {
+        if used[first] || (link[2 * first] != none && link[2 * first + 1] != none) { continue }
+        let enter = if link[2 * first] == none { 2 * first } else { 2 * first + 1 }
+        let pts: Vec<geom.Pt> = []
+        loop {
+            let i = enter / 2
+            used[i] = true
+            run_line(lines[i], enter % 2, mut pts)
+            let exit = enter ^ 1
+            let next = link[exit]
+            if next == none { break }
+            follow(area, ends[exit], ends[next], forward[exit], mut pts)
+            enter = next
+        }
+        out.push(geom.Line { pts })
+    }
+    out
+}

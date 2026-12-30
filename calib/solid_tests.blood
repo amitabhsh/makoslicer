@@ -1,0 +1,71 @@
+namespace calib
+
+/// A mesh from prism corners, as the builders make it.
+priv fn solid_mesh(shape: geom.Polys, z0: i64, z1: i64) -> model.Mesh fails { calib.Bad } {
+    model.weld(calib.prism(shape, z0, z1)?)
+}
+
+/// The area in mm² of a regular polygon with `n` corners on a circle of radius `r` mm.
+priv fn solid_poly_area(r: f64, n: u64) -> f64 {
+    0.5 * n.to_f64() * r * r * std.f64.sin(6.283185307179586 / n.to_f64())
+}
+
+/// Closed, with a positive volume, and standing on the plate.
+priv fn assert_closed_on_plate(m: model.Mesh) {
+    assert m.open_edges() == 0
+    assert m.volume() > 0.0
+    assert m.bounds().min.z.abs() < 0.001
+}
+
+test "a rectangular prism has the volume of its box" {
+    let m = solid_mesh(geom.Polys { loops: [calib.rect(0, 0, 10000, 20000)] }, 0, 5000)?
+    assert_closed_on_plate(m)
+    assert (m.volume() - 1000.0).abs() < 1.0e-3
+}
+
+test "an L-shaped outline is cut into triangles that cover its whole area" {
+    let l = geom.Loop { pts: [geom.pt(0, 0), geom.pt(2000, 0), geom.pt(2000, 1000), geom.pt(1000, 1000), geom.pt(1000, 2000), geom.pt(0, 2000)] }
+    let m = solid_mesh(geom.Polys { loops: [l] }, 0, 1000)?
+    assert_closed_on_plate(m)
+    assert (m.volume() - 3.0).abs() < 1.0e-3
+}
+
+test "a round plate with a round hole, zipped together, is closed and has the area of the plate less the hole" {
+    let frame = geom.Polys { loops: [calib.disc(10000, 10000, 10000, 64)] }
+    let hole = geom.Polys { loops: [calib.disc(10000, 10000, 5000, 32)] }
+    let m = solid_mesh(geom.diff(frame, hole), 0, 4000)?
+    assert_closed_on_plate(m)
+    let want = (solid_poly_area(10.0, 64) - solid_poly_area(5.0, 32)) * 4.0
+    // Corners are whole micrometres, so each wall is off by up to half a micrometre.
+    assert (m.volume() - want).abs() < 0.1
+}
+
+test "a ring between two wavy outlines is closed and has the area between them" {
+    let n: u64 = 120
+    let outer: Vec<geom.Pt> = []
+    let inner: Vec<geom.Pt> = []
+    for k in 0..n {
+        let a = 6.283185307179586 * k.to_f64() / n.to_f64()
+        let r = 25.0 + 1.5 * std.f64.sin(8.0 * a)
+        outer.push(geom.pt(conf.um(r * std.f64.cos(a)), conf.um(r * std.f64.sin(a))))
+        inner.push(geom.pt(conf.um((r - 1.2) * std.f64.cos(a)), conf.um((r - 1.2) * std.f64.sin(a))))
+    }
+    let ring = geom.Polys { loops: [geom.Loop { pts: outer }, calib.reversed(geom.Loop { pts: inner })] }
+    let m = solid_mesh(ring, 0, 5000)?
+    assert_closed_on_plate(m)
+    assert (m.volume() / 5.0 - 184.0).abs() < 1.0
+}
+
+test "two shapes with no hole stay two closed shells" {
+    let posts = geom.Polys { loops: [calib.disc(-30000, 0, 3000, 32), calib.disc(30000, 0, 3000, 32)] }
+    let m = solid_mesh(posts, 0, 20000)?
+    assert_closed_on_plate(m)
+    assert (m.volume() - 2.0 * solid_poly_area(3.0, 32) * 20.0).abs() < 0.5
+}
+
+test "a shape with two holes is refused" {
+    let frame = geom.Polys { loops: [calib.rect(0, 0, 20000, 20000)] }
+    let two = geom.diff(geom.diff(frame, geom.Polys { loops: [calib.disc(5000, 5000, 1000, 16)] }), geom.Polys { loops: [calib.disc(15000, 15000, 1000, 16)] })
+    let refused = try { solid_mesh(two, 0, 1000)?; false } catch { calib.Bad { .. } => true }
+    assert refused
+}

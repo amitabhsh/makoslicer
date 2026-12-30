@@ -1,0 +1,156 @@
+/// Every setting changed in a kept session must give the G-code that a fresh session gives.
+namespace engine
+
+priv fn box_of(mut c: Vec<model.V3>, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) {
+    let p: Vec<model.V3> = [
+        model.v3(x0, y0, z0), model.v3(x1, y0, z0), model.v3(x1, y1, z0), model.v3(x0, y1, z0),
+        model.v3(x0, y0, z1), model.v3(x1, y0, z1), model.v3(x1, y1, z1), model.v3(x0, y1, z1),
+    ]
+    let t: Vec<u64> = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
+    for i in t { c.push(p[i]) }
+}
+
+/// A bridge on two pillars with arms that hang over, and a small block with settings of its own.
+priv fn cache_scene(own: bool) -> model.Scene {
+    let a: Vec<model.V3> = []
+    box_of(mut a, 100.0, 100.0, 0.0, 106.0, 112.0, 5.0)
+    box_of(mut a, 118.0, 100.0, 0.0, 124.0, 112.0, 5.0)
+    box_of(mut a, 94.0, 100.0, 5.0, 130.0, 112.0, 7.0)
+    let b: Vec<model.V3> = []
+    box_of(mut b, 140.0, 100.0, 0.0, 150.0, 108.0, 3.0)
+    box_of(mut b, 142.0, 102.0, 3.0, 146.0, 106.0, 5.0)
+    let mine: Vec<(str, str)> = if own { [("wall_loops", "3"), ("print_flow_ratio", "1.2"), ("sparse_infill_density", "30%")] } else { [] }
+    model.Scene { objects: [
+        model.Object { name: "a", mesh: model.weld(a) },
+        model.Object { name: "b", mesh: model.weld(b), tool: 1, settings: mine },
+    ] }
+}
+
+priv fn base_of(which: u64) -> conf.Settings {
+    let s = conf.Settings.default()
+    let kv: Vec<(str, str)> = if which == 0 {
+        []
+    } else if which == 1 {
+        [("enable_support", "1"), ("support_type", "normal(auto)"), ("enable_prime_tower", "1"), ("brim_type", "outer_only"), ("skirt_loops", "2"),
+            ("nozzle_temperature[1]", "240"), ("ironing_type", "top"), ("only_one_wall_top", "1")]
+    } else if which == 2 {
+        [("enable_support", "1"), ("support_type", "tree(auto)"), ("raft_layers", "2"), ("sparse_infill_pattern", "lightning"),
+            ("wall_generator", "classic"), ("seam_slope_type", "all"), ("z_hop_types", "spiral")]
+    } else {
+        [("enable_support", "1"), ("infill_combination", "1"), ("sparse_infill_pattern", "gyroid"), ("fuzzy_skin", "external"), ("alternate_extra_wall", "1")]
+    }
+    for p in kv { s.set(p.0, p.1) catch { conf.Unknown { .. } => assert false, conf.BadValue { .. } => assert false } }
+    s
+}
+
+/// Other valid values for a key.
+priv fn others(k: conf.KeyInfo, s: conf.Settings) -> Vec<str> {
+    let now = s.get(k.key) ?? ""
+    let tries: Vec<str> = []
+    match k.kind {
+        .Toggle => { tries.push(if now == "1" { "0" } else { "1" }) }
+        .Choice => { for c in k.choices { tries.push(c.clone()) } }
+        .Text => { tries.push("${now}; changed\n") }
+        _ => {
+            let bare = now.replace("%", "")
+            let x = std.num.parse_f64(bare) ?? 0.0
+            let pct = now.contains("%")
+            let x2 = if pct { x / 100.0 } else { x }
+            for y in [x2 * 0.5, x2 * 1.5, x2 + 1.0, x2 - 1.0, k.min, k.max, 2.0, 0.5] {
+                let v = if y < k.min { k.min } else if y > k.max { k.max } else { y }
+                let t = if k.kind is .Whole { std.text.show(v.to_i64()) } else { std.text.show(v) }
+                tries.push(t)
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for t in tries {
+        let c = s.clone()
+        c.set(k.key, t) catch { conf.Unknown { .. } => continue, conf.BadValue { .. } => continue }
+        let got = c.get(k.key) ?? ""
+        if got == now || !c.problems().is_empty() || out.contains(got) { continue }
+        out.push(got)
+        if out.len() >= (if k.kind is .Choice { 3 } else { 2 }) { break }
+    }
+    out
+}
+
+/// The G-code, or the reason why there is none.
+priv fn gcode_of(mut e: engine.Session, s: conf.Settings) -> str needs { std.tasks.Tasks } {
+    let made = e.slice(s, true) catch { engine.Refused { why } => return "REFUSED $why" }
+    std.text.from_utf8_slice(made.out.text) catch { std.Malformed { .. } => "not text" }
+}
+
+priv fn first_difference(a: str, b: str) -> str {
+    let (x, y) = (a.lines(), b.lines())
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] != y[i] { return "line ${i + 1}: kept '${x[i]}' fresh '${y[i]}'" }
+    }
+    "lengths ${x.len()} kept, ${y.len()} fresh"
+}
+
+priv fn sweep(which: u64, own: bool) -> u64 needs { std.tasks.Tasks } {
+    let base = base_of(which)
+    let first = engine.Session.new(cache_scene(own))
+    let want = gcode_of(mut first, base)
+    assert !want.starts_with("REFUSED")
+    let kept = engine.Session.new(cache_scene(own))
+    let _ = gcode_of(mut kept, base)
+    let bad: u64 = 0
+    for k in conf.keys() {
+        let keys: Vec<str> = [k.key.clone()]
+        if k.category == "Filament" { keys.push("${k.key}[1]") }
+        for key in keys {
+            let info = k.clone()
+            info.key = key.clone()
+            for v in others(info, base) {
+                let s = base.clone()
+                s.set(key, v) catch { conf.Unknown { .. } => continue, conf.BadValue { .. } => continue }
+                let fresh = engine.Session.new(cache_scene(own))
+                let right = gcode_of(mut fresh, s)
+                if right.starts_with("REFUSED") { continue }
+                let got = gcode_of(mut kept, s)
+                if got != right {
+                    bad += 1
+                    dbg("base $which own=$own STALE $key -> $v: ${first_difference(got, right)}")
+                    kept = engine.Session.new(cache_scene(own))
+                    let _ = gcode_of(mut kept, base)
+                    continue
+                }
+                let back = gcode_of(mut kept, base)
+                if back != want {
+                    bad += 1
+                    dbg("base $which own=$own STALE back from $key = $v: ${first_difference(back, want)}")
+                    kept = engine.Session.new(cache_scene(own))
+                    let _ = gcode_of(mut kept, base)
+                }
+            }
+        }
+    }
+    bad
+}
+
+test "kept session matches fresh: defaults" { provide { std.tasks.PoolTasks } { assert sweep(0, false) == 0 } }
+test "kept session matches fresh: supports, tower, brim, two tools" { provide { std.tasks.PoolTasks } { assert sweep(1, false) == 0 } }
+test "kept session matches fresh: raft, tree, lightning" { provide { std.tasks.PoolTasks } { assert sweep(2, false) == 0 } }
+test "kept session matches fresh: combined gyroid, fuzzy" { provide { std.tasks.PoolTasks } { assert sweep(3, false) == 0 } }
+test "kept session matches fresh: object with its own settings" { provide { std.tasks.PoolTasks } { assert sweep(0, true) == 0 } }
+
+/// A slice that is refused must not leave the session half changed.
+priv fn after_refusal(changed: [(str, str)]) -> bool needs { std.tasks.Tasks } {
+    let base = base_of(0)
+    let e = engine.Session.new(cache_scene(false))
+    let want = gcode_of(mut e, base)
+    let s = base.clone()
+    for p in changed { s.set(p.0, p.1) catch { conf.Unknown { .. } => assert false, conf.BadValue { .. } => assert false } }
+    assert gcode_of(mut e, s).starts_with("REFUSED")
+    gcode_of(mut e, base) == want
+}
+
+test "a refused brim leaves no stale stage" {
+    provide { std.tasks.PoolTasks } { assert after_refusal([("wall_loops", "5"), ("brim_type", "outer_only"), ("brim_width", "100"), ("brim_object_gap", "5")]) }
+}
+
+test "a refused bed size leaves the session usable" {
+    provide { std.tasks.PoolTasks } { assert after_refusal([("wall_loops", "5"), ("bed_size_x", "100")]) }
+}

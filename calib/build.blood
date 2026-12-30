@@ -1,0 +1,132 @@
+/// The objects and steps of each calibration print. Lengths here are micrometres or millimetres as the
+/// name says; the regions are drawn in whole micrometres and turned into meshes by `model.weld`.
+namespace calib
+
+/// A point at distance `r` millimetres from the origin, at angle `a` radians.
+priv fn build_polar(r: f64, a: f64) -> geom.Pt {
+    geom.pt(conf.um(r * std.f64.cos(a)), conf.um(r * std.f64.sin(a)))
+}
+
+/// The outline of the temperature tower, seen from the side: `x` across and `z` up, in micrometres.
+/// Each 10 mm block has a 45 degree overhang on its right, a short bridge out from the column, and a
+/// thin post on the bridge's end. The column runs the full height, so the outline has no hole.
+priv fn build_tower_outline(blocks: u64) -> geom.Polys {
+    let parts: Vec<geom.Polys> = Vec.with_capacity(3 * blocks + 1)
+    parts.push(geom.Polys { loops: [calib.rect(0, 0, 10000, 10000 * blocks.to_i64())] })
+    for i in 0..blocks {
+        let zb = 10000 * i.to_i64()
+        let wedge = geom.Loop { pts: [geom.pt(9000, zb), geom.pt(15000, zb), geom.pt(10000, zb + 5000), geom.pt(9000, zb + 5000)] }
+        parts.push(geom.Polys { loops: [wedge] })
+        parts.push(geom.Polys { loops: [calib.rect(9000, zb + 6000, 16000, zb + 7000)] })
+        parts.push(geom.Polys { loops: [calib.rect(14000, zb + 6000, 15000, zb + 9000)] })
+    }
+    geom.union_all(parts)
+}
+
+/// The temperature tower: one object, one block per value, and a step at the height of each block
+/// that sets its nozzle temperature.
+priv fn build_temperature(vals: [f64]) -> calib.Test fails { calib.Bad } {
+    let blocks = vals.len()
+    let corners = calib.prism(build_tower_outline(blocks), 0, 10000)?
+    // The outline lies in the x and z plane and is pushed out along y; turn it up on its side.
+    let t = model.Transform.identity().rotate_x(90.0).r#move(0.0, 10.0, 0.0)
+    let mesh = model.Mesh.transformed(model.weld(corners), t)
+    let steps: Vec<calib.Step> = Vec.with_capacity(blocks)
+    for i in 0..blocks {
+        let temp = vals[i].round().to_i64()
+        steps.push(calib.Step { z: 10000 * i.to_i64(), gcode: "M104 S${temp}\n", label: "${temp} C" })
+    }
+    calib.Test { scene: model.Scene { objects: [model.Object { name: "temperature tower", mesh }] }, steps }
+}
+
+/// One 30 by 30 mm plate per flow ratio. Each plate sets its own flow ratio and is printed solid.
+priv fn build_flow(vals: [f64]) -> calib.Test fails { calib.Bad } {
+    let objects: Vec<model.Object> = Vec.with_capacity(vals.len())
+    for v in vals {
+        let plate = calib.prism(geom.Polys { loops: [calib.rect(0, 0, 30000, 30000)] }, 0, 1200)?
+        let settings: Vec<(str, str)> = Vec.with_capacity(1)
+        settings.push(("print_flow_ratio", calib.fixed(v, 2)))
+        objects.push(model.Object { name: "flow ${calib.fixed(v, 2)}", mesh: model.weld(plate), settings })
+    }
+    let steps: Vec<calib.Step> = []
+    calib.Test { scene: model.Scene { objects }, steps }
+}
+
+/// A square tower with sharp corners, 5 mm per value. At each 5 mm the pressure advance changes to the
+/// next value, in the words of the printer's flavor.
+priv fn build_pressure(vals: [f64], s: conf.Settings) -> calib.Test fails { calib.Bad } {
+    let n = vals.len()
+    let corners = calib.prism(geom.Polys { loops: [calib.rect(0, 0, 20000, 20000)] }, 0, 5000 * n.to_i64())?
+    let steps: Vec<calib.Step> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = calib.fixed(vals[i], 3)
+        let line = calib.pressure_line(s.gcode_flavor, k)?
+        steps.push(calib.Step { z: 5000 * i.to_i64(), gcode: line, label: "K ${k}" })
+    }
+    let mesh = model.weld(corners)
+    calib.Test { scene: model.Scene { objects: [model.Object { name: "pressure advance tower", mesh }] }, steps }
+}
+
+/// The outline of the ring for the maximum flow test: a wave of 1.5 mm on a 25 mm radius, 1.2 mm
+/// thick, with 120 corners on each side.
+priv fn build_ribbon() -> geom.Polys {
+    let n: u64 = 120
+    let outer: Vec<geom.Pt> = Vec.with_capacity(n)
+    let inner: Vec<geom.Pt> = Vec.with_capacity(n)
+    for k in 0..n {
+        let a = 6.283185307179586 * k.to_f64() / n.to_f64()
+        let r = 25.0 + 1.5 * std.f64.sin(8.0 * a)
+        outer.push(build_polar(r, a))
+        inner.push(build_polar(r - 1.2, a))
+    }
+    geom.Polys { loops: [geom.Loop { pts: outer }, calib.reversed(geom.Loop { pts: inner })] }
+}
+
+/// The ring for the maximum flow test. Each value is a volumetric flow in mm³/s, set as a feedrate
+/// factor of the outer wall speed: the flow is line width times layer height times speed, so the
+/// factor is the value over that product. The ring is one wall in spiral mode.
+priv fn build_max_flow(vals: [f64], s: conf.Settings) -> calib.Test fails { calib.Bad } {
+    let n = vals.len()
+    let per_percent = s.outer_wall_line_width * s.layer_height * s.outer_wall_speed
+    if !(per_percent > 0.0) { fail calib.Bad { why: "The outer wall line width, layer height and speed must all be more than zero." } }
+    let corners = calib.prism(build_ribbon(), 0, 5000 * n.to_i64())?
+    let steps: Vec<calib.Step> = Vec.with_capacity(n)
+    for i in 0..n {
+        let pct = (vals[i] / per_percent * 100.0).round().to_i64()
+        steps.push(calib.Step { z: 5000 * i.to_i64(), gcode: "M220 S${pct}\n", label: "${calib.fixed(vals[i], 1)} mm3/s" })
+    }
+    let mesh = model.weld(corners)
+    calib.Test { scene: model.Scene { objects: [model.Object { name: "maximum flow ring", mesh }] }, steps }
+}
+
+/// The retraction tower: two 6 mm posts 60 mm apart on a thin base plate, one object. Each 4 mm of
+/// height is one value, and its step sets the retraction of those layers. The base and the posts
+/// overlap, as two closed shells in one mesh; the slicer merges them.
+priv fn build_retraction(vals: [f64]) -> calib.Test fails { calib.Bad } {
+    let n = vals.len()
+    let base = calib.prism(geom.Polys { loops: [calib.rect(-34000, -4000, 34000, 4000)] }, 0, 1000)?
+    let posts = calib.prism(geom.Polys { loops: [calib.disc(-30000, 0, 3000, 32), calib.disc(30000, 0, 3000, 32)] }, 0, 4000 * n.to_i64())?
+    let corners: Vec<model.V3> = Vec.with_capacity(base.len() + posts.len())
+    for c in base { corners.push(c) }
+    for c in posts { corners.push(c) }
+    let steps: Vec<calib.Step> = Vec.with_capacity(n)
+    for i in 0..n {
+        steps.push(calib.Step { z: 4000 * i.to_i64(), gcode: "", label: "${calib.fixed(vals[i], 2)} mm", retraction: vals[i] })
+    }
+    calib.Test { scene: model.Scene { objects: [model.Object { name: "retraction tower", mesh: model.weld(corners) }] }, steps }
+}
+
+/// For each gap, a 20 mm round plate with a hole of 10 mm plus the gap, and a loose 10 mm pin.
+priv fn build_tolerance(vals: [f64]) -> calib.Test fails { calib.Bad } {
+    let objects: Vec<model.Object> = Vec.with_capacity(2 * vals.len())
+    for g in vals {
+        let hole = calib.disc(10000, 10000, conf.um(5.0 + g / 2.0), 32)
+        let frame = geom.Polys { loops: [calib.disc(10000, 10000, 10000, 64)] }
+        let plate = calib.prism(geom.diff(frame, geom.Polys { loops: [hole] }), 0, 4000)?
+        let pin = calib.prism(geom.Polys { loops: [calib.disc(0, 0, 5000, 32)] }, 0, 10000)?
+        objects.push(model.Object { name: "plate gap ${calib.fixed(g, 2)} mm", mesh: model.weld(plate) })
+        objects.push(model.Object { name: "pin gap ${calib.fixed(g, 2)} mm", mesh: model.weld(pin) })
+    }
+    let steps: Vec<calib.Step> = []
+    calib.Test { scene: model.Scene { objects }, steps }
+}

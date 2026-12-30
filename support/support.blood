@@ -1,0 +1,141 @@
+/// Supports and everything that helps the print stick to the plate.
+namespace support
+
+/// What support prints on one layer: the sparse body and the dense layers next to the model.
+@derive(std.Show)
+pub struct support.Areas { pub body: geom.Polys, pub interface: geom.Polys }
+
+/// Support areas smaller than this, in mm², are not printed.
+priv const SPECK_MM2: f64 = 0.3
+
+/// The model as support sees it: thinned outlines, the area support must keep out of on every
+/// layer, and the z gaps counted in layers.
+priv struct Model { outlines: Vec<geom.Polys>, grown: Vec<geom.Polys>, xy: i64 }
+
+priv fn no_areas(n: u64) -> Vec<support.Areas> { [support.Areas { body: geom.Polys.none(), interface: geom.Polys.none() } for _ in 0..n] }
+
+/// Where support goes on every layer of the plate. `outlines` is the area of all models per layer.
+pub fn support.plan(outlines: [geom.Polys], slabs: [path.Slab], s: conf.Settings) -> Vec<support.Areas> needs { std.tasks.Tasks } {
+    let n = std.num.min(outlines.len(), slabs.len())
+    if !s.enable_support || n < 2 { return no_areas(outlines.len()) }
+    let contacts = contact_areas(outlines[0..n], slabs[0..n], s)
+    if all_empty(contacts) { return no_areas(outlines.len()) }
+    // Nothing above the highest contact gets support; the model matters a z gap further.
+    let top = n
+    while contacts[top - 1].is_empty() { top -= 1 }
+    let model = prepare(outlines[0..std.num.min(n, top + gap_layers(slabs, top, s.support_top_z_distance) + 1)], s)
+    let out = match s.support_type {
+        .NormalAuto => normal_areas(model, contacts[0..top], slabs[0..n], s),
+        .TreeAuto => tree_areas(model, contacts[0..top], slabs[0..n], s),
+    }
+    while out.len() < outlines.len() { out.push(support.Areas { body: geom.Polys.none(), interface: geom.Polys.none() }) }
+    out
+}
+
+priv fn all_empty(parts: [geom.Polys]) -> bool {
+    for p in parts { if !p.is_empty() { return false } }
+    true
+}
+
+priv fn indices(n: u64) -> Vec<u64> { [i for i in 0..n] }
+
+priv fn prepare(outlines: [geom.Polys], s: conf.Settings) -> Model needs { std.tasks.Tasks } {
+    let xy = std.num.max(conf.um(s.support_object_xy_distance), 0)
+    let all = indices(outlines.len())
+    let thin: Vec<geom.Polys> = std.tasks.par_map_dynamic(all, 4, { i => outlines[i].simplified(10.0) })
+    // Ten micrometres more than asked make up for the thinning.
+    // Upright walls repeat their outline: grow each different one once.
+    let fresh: Vec<u64> = []
+    for i in all { if i == 0 || thin[i] != thin[i - 1] { fresh.push(i) } }
+    let made: Vec<geom.Polys> = std.tasks.par_map_dynamic(fresh, 2, { i => geom.offset(thin[i], xy + 10, geom.MITER) })
+    let grown: Vec<geom.Polys> = Vec.with_capacity(outlines.len())
+    let k: u64 = 0
+    for i in all {
+        if k + 1 < fresh.len() && fresh[k + 1] == i { k += 1 }
+        grown.push(made[k].clone())
+    }
+    Model { outlines: thin, grown, xy }
+}
+
+/// Adds copies of the outlines of `p` to `loops`.
+priv fn gather(mut loops: Vec<geom.Loop>, p: geom.Polys) { for l in p.loops { loops.push(l.clone()) } }
+
+/// Everything that any of `parts[from..to]` covers.
+priv fn union_range(parts: [geom.Polys], from: u64, to: u64) -> geom.Polys {
+    let loops: Vec<geom.Loop> = []
+    for i in from..std.num.min(to, parts.len()) { gather(mut loops, parts[i]) }
+    if loops.is_empty() { return geom.Polys.none() }
+    geom.combine(loops, [], .Union)
+}
+
+/// How many whole layers below layer `i` make up the z distance `mm`: rounded, and at least one
+/// unless the distance is zero.
+priv fn gap_layers(slabs: [path.Slab], i: u64, mm: f64) -> u64 {
+    let want = conf.um(mm)
+    if want <= 0 { return 0 }
+    let (sum, k): (i64, u64) = (0, 0)
+    while k < i {
+        let h = slabs[i - 1 - k].height()
+        if sum + h / 2 >= want { break }
+        sum += h
+        k += 1
+    }
+    std.num.max(k, 1)
+}
+
+/// Takes from `area`, on layer `j`, what comes too close to the model: beside it, under it within
+/// `up` layers and on top of it within `down` layers.
+priv fn trimmed(area: geom.Polys, m: Model, j: u64, up: u64, down: u64) -> geom.Polys {
+    if area.is_empty() { return geom.Polys.none() }
+    let cut: Vec<geom.Loop> = []
+    gather(mut cut, m.grown[j])
+    for k in j - std.num.min(down, j)..j { gather(mut cut, m.grown[k]) }
+    for k in j + 1..std.num.min(j + 1 + up, m.outlines.len()) { gather(mut cut, m.outlines[k]) }
+    cut_away(area, cut).without_small(SPECK_MM2)
+}
+
+priv fn box_of(l: geom.Loop) -> geom.Box {
+    let b = geom.Box.none()
+    for p in l.pts { b = b.with(p) }
+    b
+}
+
+/// `area` without `cut`. When the area has no holes, its outlines far from everything cut are
+/// kept as they are.
+priv fn cut_away(area: geom.Polys, cut: [geom.Loop]) -> geom.Polys {
+    if cut.len() == 0 { return area.clone() }
+    for l in area.loops { if l.area2() <= 0 { return geom.combine(area.loops, cut, .Diff) } }
+    let boxes = [box_of(l) for l in cut]
+    let far: Vec<geom.Loop> = []
+    let near: Vec<geom.Loop> = []
+    for l in area.loops {
+        let b = box_of(l)
+        let met = for c in boxes { if c.meets(b) { break true } } else { false }
+        if met { near.push(l.clone()) } else { far.push(l.clone()) }
+    }
+    if !near.is_empty() {
+        for l in geom.combine(near, cut, .Diff).loops { far.push(l.clone()) }
+    }
+    geom.Polys { loops: far }
+}
+
+/// Splits the support on layer `j` into body and interface. `marks[k]` is what lies right under an
+/// overhang on layer `k`.
+priv fn split(area: geom.Polys, m: Model, marks: [geom.Polys], slabs: [path.Slab], j: u64, s: conf.Settings) -> support.Areas {
+    if area.is_empty() { return support.Areas { body: geom.Polys.none(), interface: geom.Polys.none() } }
+    let dense: Vec<geom.Loop> = []
+    if s.support_interface_top_layers > 0 {
+        let near = union_range(marks, j, j + std.num.min(s.support_interface_top_layers, marks.len()))
+        gather(mut dense, near)
+    }
+    if s.support_interface_bottom_layers > 0 {
+        let top = j - std.num.min(gap_layers(slabs, j, s.support_bottom_z_distance), j)
+        let from = top - std.num.min(s.support_interface_bottom_layers, top)
+        let reach = geom.bounds(area)
+        for k in from..top { if geom.bounds(m.outlines[k]).meets(reach) { gather(mut dense, m.outlines[k]) } }
+    }
+    if dense.is_empty() { return support.Areas { body: area.clone(), interface: geom.Polys.none() } }
+    let interface = geom.combine(area.loops, geom.combine(dense, [], .Union).loops, .Intersect).without_small(SPECK_MM2)
+    let body = if interface.is_empty() { area.clone() } else { geom.diff(area, interface).without_small(SPECK_MM2) }
+    support.Areas { body, interface }
+}

@@ -1,0 +1,86 @@
+/// What the nozzle does, before it is written as G-code. Every module that makes something to
+/// print answers with `path.Path`s. Lengths are whole micrometres.
+namespace path
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum path.Role {
+    OuterWall
+    InnerWall
+    /// A wall, or a part of one, with little or nothing below it.
+    OverhangWall
+    /// A thin line between walls.
+    GapFill
+    SparseFill
+    /// Solid layers inside the print.
+    SolidFill
+    TopSurface
+    BottomSurface
+    Bridge
+    InternalBridge
+    Ironing
+    Support
+    SupportInterface
+    Skirt
+    Brim
+    Raft
+    PrimeTower
+}
+
+/// One continuous extrusion. `widths` is empty when the line has the same `width` all along;
+/// otherwise it has one width for each point. A `closed` path also extrudes from its last point
+/// to its first, and may start at any of its points.
+@derive(std.Show)
+pub struct path.Path {
+    pub pts: Vec<geom.Pt>
+    pub role: path.Role
+    pub width: i64
+    pub widths: Vec<i64> = []
+    /// Thickness of the line. Zero means the layer's.
+    pub height: i64 = 0
+    pub closed: bool = false
+    pub tool: u8 = 0
+    /// mm/s. Zero means the setting for the role.
+    pub speed: f64 = 0.0
+    /// Multiplies how much is extruded.
+    pub flow: f64 = 1.0
+    /// How much of the line hangs over nothing, 0 to 1, for speed and fan.
+    pub overhang: f64 = 0.0
+}
+
+/// Where a layer is: its material fills the height from `bottom` to `top`.
+@derive(Copy, std.Eq, std.Show)
+pub struct path.Slab { pub bottom: i64, pub top: i64 }
+
+pub fn path.Slab.height(s: path.Slab) -> i64 { s.top - s.bottom }
+/// Where the model is cut for this layer.
+pub fn path.Slab.middle(s: path.Slab) -> i64 { (s.bottom + s.top) / 2 }
+
+/// Everything that is printed at one height, in printing order. `outline` is the area that the
+/// model covers here, for travel that keeps inside. `object` tells whose each path is.
+pub struct path.Layer {
+    pub slab: path.Slab
+    pub paths: Vec<path.Path>
+    pub object: Vec<u32> = []
+    pub outline: geom.Polys
+    /// G-code to write before the layer, such as a new temperature for a test print.
+    pub before: str = ""
+    /// Retraction length in millimetres for this layer. Below zero means the setting.
+    pub retraction: f64 = -1.0
+}
+
+pub struct path.Plan { pub layers: Vec<path.Layer>, pub objects: Vec<str> }
+
+pub fn path.Path.length(p: path.Path) -> f64 {
+    let sum = 0.0
+    for i in 1..p.pts.len() { sum += geom.dist(p.pts[i - 1], p.pts[i]) }
+    if p.closed && p.pts.len() > 2 { sum += geom.dist(p.pts[p.pts.len() - 1], p.pts[0]) }
+    sum
+}
+
+/// The cross-section in mm² of a line `width` wide and `height` thick, both in micrometres: a
+/// box with round sides.
+pub fn path.section(width: i64, height: i64) -> f64 {
+    let (w, h) = (width.to_f64() / 1000.0, height.to_f64() / 1000.0)
+    if w <= h { return 0.7853981633974483 * w * h }
+    h * (w - h * 0.21460183660255172)
+}

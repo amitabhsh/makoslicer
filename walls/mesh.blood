@@ -1,0 +1,170 @@
+/// Constrained Delaunay triangulation of one area, by moving a front in from its outline.
+namespace walls
+
+/// A triangle, counterclockwise. `next[k]` is the triangle beyond the side from corner `k` to the
+/// one after it, or -1 when that side is on the outline.
+@derive(Copy)
+priv struct Tri { v: (u64, u64, u64), next: (i64, i64, i64) }
+
+/// A side of the part not yet filled, which lies to the left of the way from `a` to `b`.
+@derive(Copy)
+priv struct Front { a: u64, b: u64, tri: i64, side: u64, live: bool }
+
+priv struct Mesh { at: Vec<geom.Pt>, tris: Vec<Tri>, front: Vec<Front>, open: Map<u64, u64>, verts: Grid, sides: Grid }
+
+priv fn corner(t: Tri, k: u64) -> u64 { if k == 0 { t.v.0 } else if k == 1 { t.v.1 } else { t.v.2 } }
+priv fn beyond(t: Tri, k: u64) -> i64 { if k == 0 { t.next.0 } else if k == 1 { t.next.1 } else { t.next.2 } }
+priv fn link(mut t: Tri, k: u64, to: i64) { if k == 0 { t.next.0 = to } else if k == 1 { t.next.1 = to } else { t.next.2 = to } }
+
+priv fn key(a: u64, b: u64) -> u64 { a * 4_294_967_296 + b }
+
+priv fn add_front(mut m: Mesh, a: u64, b: u64, tri: i64, side: u64) {
+    let id = m.front.len()
+    m.front.push(Front { a, b, tri, side, live: true })
+    m.open.insert(key(a, b), id)
+    grid_add(mut m.sides, id, m.at[a], m.at[b])
+}
+
+/// Whether the straight way from corner `i` to corner `j` stays clear of the front.
+priv fn clear_way(m: Mesh, i: u64, j: u64, mut near: Vec<u32>) -> bool {
+    let (p, q) = (m.at[i], m.at[j])
+    let lo = geom.pt(std.num.min(p.x, q.x), std.num.min(p.y, q.y))
+    let hi = geom.pt(std.num.max(p.x, q.x), std.num.max(p.y, q.y))
+    grid_near(m.sides, lo, hi, mut near)
+    for id in near {
+        let f = m.front[id.to_u64()]
+        if !f.live { continue }
+        let (r, s) = (m.at[f.a], m.at[f.b])
+        let (c1, c2) = (geom.cross(p, q, r), geom.cross(p, q, s))
+        if c1 == 0 && f.a != i && f.a != j && between(p, q, r) { return false }
+        if (c1 > 0 && c2 > 0) || (c1 < 0 && c2 < 0) || c1 == 0 || c2 == 0 { continue }
+        let (c3, c4) = (geom.cross(r, s, p), geom.cross(r, s, q))
+        if (c3 > 0 && c4 < 0) || (c3 < 0 && c4 > 0) { return false }
+    }
+    true
+}
+
+/// Whether `r`, on the line through `p` and `q`, lies strictly between them.
+priv fn between(p: geom.Pt, q: geom.Pt, r: geom.Pt) -> bool {
+    (r.x - p.x) * (q.x - p.x) + (r.y - p.y) * (q.y - p.y) > 0 && (r.x - q.x) * (p.x - q.x) + (r.y - q.y) * (p.y - q.y) > 0
+}
+
+/// The cosine of the angle at `c` that looks at the side from `a` to `b`.
+priv fn view_cos(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> f64 {
+    let dot = (a.x - c.x) * (b.x - c.x) + (a.y - c.y) * (b.y - c.y)
+    dot.to_f64() / (geom.dist(a, c) * geom.dist(b, c))
+}
+
+/// The box around the circle through three points that are not in line.
+priv fn circle_box(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> (geom.Pt, geom.Pt) {
+    let (bx, by) = ((b.x - a.x).to_f64(), (b.y - a.y).to_f64())
+    let (cx, cy) = ((c.x - a.x).to_f64(), (c.y - a.y).to_f64())
+    let d = 2.0 * (bx * cy - by * cx)
+    let (b2, c2) = (bx * bx + by * by, cx * cx + cy * cy)
+    let (ux, uy) = ((cy * b2 - by * c2) / d, (bx * c2 - cx * b2) / d)
+    let r = (ux * ux + uy * uy).sqrt().min(40_000_000.0)
+    let (mx, my) = (ux.max(-40_000_000.0).min(40_000_000.0), uy.max(-40_000_000.0).min(40_000_000.0))
+    (geom.pt(a.x + (mx - r).to_i64() - 1, a.y + (my - r).to_i64() - 1), geom.pt(a.x + (mx + r).to_i64() + 1, a.y + (my + r).to_i64() + 1))
+}
+
+/// The third corner for front side `a` to `b`: the one that sees it under the widest angle among
+/// those in reach without crossing the front.
+priv fn third(m: Mesh, strips: geom.Strips, a: u64, b: u64, mut near: Vec<u32>, mut scratch: Vec<u32>) -> Option<u64> {
+    let (p, q) = (m.at[a], m.at[b])
+    let lo = geom.pt(std.num.min(p.x, q.x) - m.verts.cell, std.num.min(p.y, q.y) - m.verts.cell)
+    let hi = geom.pt(std.num.max(p.x, q.x) + m.verts.cell, std.num.max(p.y, q.y) + m.verts.cell)
+    let reach = m.verts.cell
+    // The areas that are filled this way are narrow, and their sides no longer than a cell. Looking
+    // farther finds nothing of use, and on an outline with thousands of spikes takes for ever.
+    let found: Option<u64> = .None
+    for _ in 0..3 {
+        grid_near(m.verts, lo, hi, mut near)
+        let best: Option<u64> = .None
+        let best_cos = 2.0
+        for id in near {
+            let c = id.to_u64()
+            if c == a || c == b || geom.cross(p, q, m.at[c]) <= 0 { continue }
+            let cos = view_cos(p, q, m.at[c])
+            if cos >= best_cos { continue }
+            let r = m.at[c]
+            let middle = geom.pt((p.x + q.x + r.x) / 3, (p.y + q.y + r.y) / 3)
+            if !strips.contains(middle) || !clear_way(m, a, c, mut scratch) || !clear_way(m, c, b, mut scratch) { continue }
+            best = .Some(c)
+            best_cos = cos
+        }
+        let all = grid_inside(m.verts, lo, hi)
+        if best is .Some(c) {
+            let (l, h) = circle_box(p, q, m.at[c])
+            if all || (l.x >= lo.x && l.y >= lo.y && h.x <= hi.x && h.y <= hi.y) { return .Some(c) }
+        } else if all {
+            return .None
+        }
+        found = best
+        reach *= 2
+        lo = geom.pt(lo.x - reach, lo.y - reach)
+        hi = geom.pt(hi.x + reach, hi.y + reach)
+    }
+    found
+}
+
+/// Closes the side from `a` to `b` of triangle `t` against the front, or adds it to the front,
+/// turned round, as the part still to fill lies beyond it.
+priv fn attach(mut m: Mesh, t: u64, side: u64, a: u64, b: u64) {
+    if m.open.lookup(key(a, b)) is .Some(id) {
+        let f = m.front[id]
+        if f.live {
+            m.front[id].live = false
+            if f.tri >= 0 {
+                link(mut m.tris[t], side, f.tri)
+                link(mut m.tris[f.tri.to_u64()], f.side, t.to_i64())
+            }
+            return
+        }
+    }
+    add_front(mut m, b, a, t.to_i64(), side)
+}
+
+/// Fills the area with triangles whose corners are the points of its outline.
+priv fn triangulate(area: geom.Polys, cell: i64) -> Mesh {
+    let b = geom.bounds(area)
+    let m = Mesh { at: [], tris: [], front: [], open: Map.new(), verts: grid_new(b, cell), sides: grid_new(b, cell) }
+    let seen: Map<geom.Pt, u64> = Map.new()
+    let sides: Vec<(u64, u64)> = []
+    for l in area.loops {
+        let ids: Vec<u64> = []
+        for p in l.pts {
+            if seen.lookup(p) is .Some(i) {
+                ids.push(i)
+                continue
+            }
+            let i = m.at.len()
+            m.at.push(p)
+            grid_add(mut m.verts, i, p, p)
+            seen.insert(p, i)
+            ids.push(i)
+        }
+        for k in 0..ids.len() {
+            let (i, j) = (ids[k], ids[(k + 1) % ids.len()])
+            if i != j { sides.push((i, j)) }
+        }
+    }
+    for s in sides { add_front(mut m, s.0, s.1, -1, 0) }
+    let strips = geom.Strips.new(area)
+    let near: Vec<u32> = []
+    let scratch: Vec<u32> = []
+    let limit = 3 * m.at.len() + 8
+    let k: u64 = 0
+    while k < m.front.len() && m.tris.len() < limit {
+        let f = m.front[k]
+        k += 1
+        if !f.live { continue }
+        m.front[k - 1].live = false
+        let .Some(c) = third(m, strips, f.a, f.b, mut near, mut scratch) else { continue }
+        let t = m.tris.len()
+        m.tris.push(Tri { v: (f.a, f.b, c), next: (f.tri, -1, -1) })
+        if f.tri >= 0 { link(mut m.tris[f.tri.to_u64()], f.side, t.to_i64()) }
+        attach(mut m, t, 1, f.b, c)
+        attach(mut m, t, 2, c, f.a)
+    }
+    m
+}

@@ -1,0 +1,114 @@
+/// Combinations of settings that cannot print. Each problem is a plain sentence with its numbers.
+namespace conf
+
+/// The problems with these settings, in the order of the checks. An empty list means no known problem.
+pub fn conf.Settings.problems(s: conf.Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    conf.shape_problems(mut out, s)
+    conf.layer_problems(mut out, s)
+    conf.width_problems(mut out, s)
+    conf.layer_range_problems(mut out, s)
+    conf.temperature_problems(mut out, s)
+    conf.plate_problems(mut out, s)
+    conf.mode_problems(mut out, s)
+    out
+}
+
+/// A length as a plain number of millimetres, rounded to a micrometre.
+priv fn conf.mm(x: f64) -> str { "${fmt(round3(x))} mm" }
+
+/// A bed, a height or a nozzle that has no size.
+priv fn conf.shape_problems(mut out: Vec<str>, s: conf.Settings) {
+    if s.bed_size_x <= 0.0 { out.push("The bed is ${conf.mm(s.bed_size_x)} wide, which cannot print.") }
+    if s.bed_size_y <= 0.0 { out.push("The bed is ${conf.mm(s.bed_size_y)} deep, which cannot print.") }
+    if s.printable_height <= 0.0 { out.push("The printable height is ${conf.mm(s.printable_height)}, which cannot print.") }
+    if s.nozzle_diameter <= 0.0 { out.push("The nozzle is ${conf.mm(s.nozzle_diameter)} across, which cannot print.") }
+}
+
+/// Layers that are thinner than nothing or thicker than 80% of the nozzle.
+priv fn conf.layer_problems(mut out: Vec<str>, s: conf.Settings) {
+    let limit = 0.8 * s.nozzle_diameter
+    let heights: Vec<(str, f64)> = [("Layer height", s.layer_height), ("First layer height", s.initial_layer_print_height)]
+    for i in 0..heights.len() {
+        let (name, h) = heights[i]
+        if h <= 0.0 {
+            out.push("$name is ${conf.mm(h)}, which cannot print.")
+        } else if h > limit {
+            out.push("$name is ${conf.mm(h)}, over 80% of the ${conf.mm(s.nozzle_diameter)} nozzle, which allows ${conf.mm(limit)} at most.")
+        }
+    }
+}
+
+/// A smallest layer that is taller than the largest layer, which leaves no height to choose from.
+priv fn conf.layer_range_problems(mut out: Vec<str>, s: conf.Settings) {
+    if s.min_layer_height > s.max_layer_height {
+        out.push("The smallest layer is ${conf.mm(s.min_layer_height)}, taller than the largest layer, which is ${conf.mm(s.max_layer_height)}.")
+    }
+}
+
+/// Lines that are under 60% or over 250% of the nozzle. A width of zero is automatic and is 1.05 times
+/// the nozzle, so it never fires.
+priv fn conf.width_problems(mut out: Vec<str>, s: conf.Settings) {
+    let low = 0.6 * s.nozzle_diameter
+    let high = 2.5 * s.nozzle_diameter
+    let widths: Vec<(str, f64)> = [
+        ("Line width", s.line_width),
+        ("First layer line width", s.initial_layer_line_width),
+        ("Outer wall line width", s.outer_wall_line_width),
+        ("Inner wall line width", s.inner_wall_line_width),
+        ("Top surface line width", s.top_surface_line_width),
+        ("Solid infill line width", s.internal_solid_infill_line_width),
+        ("Sparse infill line width", s.sparse_infill_line_width),
+        ("Support line width", s.support_line_width),
+    ]
+    for i in 0..widths.len() {
+        let (name, w) = widths[i]
+        let actual = s.width_or_auto(w)
+        if actual < low {
+            out.push("$name is ${conf.mm(actual)}, under 60% of the ${conf.mm(s.nozzle_diameter)} nozzle, which is ${conf.mm(low)} at least.")
+        } else if actual > high {
+            out.push("$name is ${conf.mm(actual)}, over 250% of the ${conf.mm(s.nozzle_diameter)} nozzle, which is ${conf.mm(high)} at most.")
+        }
+    }
+}
+
+/// Nozzle temperatures over 320 °C, for the first layer and the rest, for each extruder.
+priv fn conf.temperature_problems(mut out: Vec<str>, s: conf.Settings) {
+    for i in 0..s.filaments.len() {
+        let f = s.filaments[i].clone()
+        let number = i + 1
+        if f.nozzle_temperature > 320 {
+            out.push("Filament $number prints at ${f.nozzle_temperature} °C, over the 320 °C limit of the hot end.")
+        }
+        if f.nozzle_temperature_initial_layer > 320 {
+            out.push("Filament $number starts at ${f.nozzle_temperature_initial_layer} °C on the first layer, over the 320 °C limit of the hot end.")
+        }
+    }
+}
+
+/// Heated beds over 130 °C, for the first layer and the rest, for each extruder.
+priv fn conf.plate_problems(mut out: Vec<str>, s: conf.Settings) {
+    for i in 0..s.filaments.len() {
+        let f = s.filaments[i].clone()
+        let number = i + 1
+        if f.hot_plate_temp > 130 {
+            out.push("Filament $number has a bed at ${f.hot_plate_temp} °C, over the 130 °C limit of the plate.")
+        }
+        if f.hot_plate_temp_initial_layer > 130 {
+            out.push("Filament $number has a bed at ${f.hot_plate_temp_initial_layer} °C on the first layer, over the 130 °C limit of the plate.")
+        }
+    }
+}
+
+/// Spiral vase mode prints one wall and nothing else, and zero walls with zero infill prints no walls at all.
+priv fn conf.mode_problems(mut out: Vec<str>, s: conf.Settings) {
+    if s.spiral_mode {
+        if s.wall_loops > 1 { out.push("Spiral vase mode prints one wall, but wall loops is ${s.wall_loops}.") }
+        if s.sparse_infill_density > 0.0 { out.push("Spiral vase mode prints no infill, but the infill density is ${fmt(round3(s.sparse_infill_density * 100.0))}%.") }
+        if s.top_shell_layers > 0 { out.push("Spiral vase mode prints no top layers, but there are ${s.top_shell_layers}.") }
+        if s.enable_support { out.push("Spiral vase mode cannot carry support, but support is on.") }
+    }
+    if s.wall_loops == 0 && s.sparse_infill_density == 0.0 {
+        out.push("There are zero walls and zero infill, so the object has no walls or infill to print.")
+    }
+}

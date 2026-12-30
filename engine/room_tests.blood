@@ -1,0 +1,63 @@
+/// What does not fit on the printer, and what several tools need.
+namespace engine
+
+priv fn plate_of(x0: f32, y0: f32, x1: f32, y1: f32, z: f32) -> engine.Session {
+    let a: Vec<model.V3> = []
+    box_of(mut a, x0, y0, 0.0, x1, y1, z)
+    engine.Session.new(model.Scene { objects: [model.Object { name: "plate", mesh: model.weld(a) }] })
+}
+
+priv fn with(kv: [(str, str)]) -> conf.Settings {
+    let s = conf.Settings.default()
+    for p in kv { s.set(p.0, p.1) catch { conf.Unknown { .. } => assert false, conf.BadValue { .. } => assert false } }
+    s
+}
+
+test "a skirt that does not fit is left out" {
+    provide { std.tasks.PoolTasks } {
+        let e = plate_of(1.0, 1.0, 249.0, 249.0, 1.0)
+        let r = e.slice(with([("skirt_loops", "2"), ("brim_type", "no_brim")]), false) catch { engine.Refused { .. } => { assert false; return } }
+        assert std.text.join(r.warnings, " ").contains("skirt was left out")
+        for p in r.plan.layers[0].paths { assert !(p.role is .Skirt) }
+    }
+}
+
+test "a brim or raft over the edge is refused" {
+    provide { std.tasks.PoolTasks } {
+        let e = plate_of(1.0, 1.0, 249.0, 249.0, 1.0)
+        assert gcode_of(mut e, with([("brim_type", "outer_only"), ("brim_width", "5")])).starts_with("REFUSED")
+        assert gcode_of(mut e, with([("brim_type", "no_brim"), ("raft_layers", "3"), ("raft_expansion", "5")])).starts_with("REFUSED")
+    }
+}
+
+test "a raft counts towards the height" {
+    provide { std.tasks.PoolTasks } {
+        let e = plate_of(100.0, 100.0, 110.0, 110.0, 10.0)
+        assert !gcode_of(mut e, with([("printable_height", "10")])).starts_with("REFUSED")
+        assert gcode_of(mut e, with([("printable_height", "10"), ("raft_layers", "3")])).starts_with("REFUSED")
+    }
+}
+
+test "the prime tower stays clear of the model" {
+    provide { std.tasks.PoolTasks } {
+        let two: [(str, str); 3] = [("enable_prime_tower", "1"), ("sparse_infill_filament", "2"), ("brim_type", "no_brim")]
+        let e = plate_of(5.0, 60.0, 245.0, 245.0, 3.0)
+        let r = e.slice(with(two), false) catch { engine.Refused { .. } => { assert false; return } }
+        assert std.text.join(r.warnings, " ").contains("prime tower was in the way")
+        for l in r.plan.layers { for p in l.paths { if p.role is .PrimeTower { for q in p.pts { assert q.y < 60_000 } } } }
+        let full = plate_of(5.0, 5.0, 245.0, 245.0, 3.0)
+        assert gcode_of(mut full, with(two)).starts_with("REFUSED")
+    }
+}
+
+test "tools with hotends of their own are heated before and cooled after" {
+    provide { std.tasks.PoolTasks } {
+        let e = plate_of(100.0, 100.0, 120.0, 120.0, 3.0)
+        let apart = gcode_of(mut e, with([("wall_filament", "2"), ("single_extruder_multi_material", "0")]))
+        assert apart.contains("M104 T0 S0") && apart.contains("M104 T1 S0")
+        assert apart.contains("M104 T1 S220") || apart.contains("M104 T0 S220")
+        let shared = gcode_of(mut e, with([("wall_filament", "2")]))
+        assert !shared.contains("M104 T1 S220") && !shared.contains("M104 T0 S220")
+        assert shared.contains("T1\nM109 S220") || shared.contains("T0\nM109 S220")
+    }
+}

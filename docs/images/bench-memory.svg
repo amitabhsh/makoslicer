@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="546" viewBox="0 0 820 546" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title id="title">Peak memory on real models</title>
+<desc id="desc">MakoSlicer against OrcaSlicer 2.5.5. 3DBenchy 62 MB against 214 MB (3.5 times less); Voron drive frame 51 MB against 198 MB (3.9 times less); Voron XY joint 88 MB against 220 MB (2.5 times less); Voron filter housing 83 MB against 222 MB (2.7 times less); Voron thread test 32 MB against 159 MB (5.1 times less); Armadillo scan 161 MB against 340 MB (2.1 times less); Dragon scan 120 MB against 305 MB (2.5 times less); Nefertiti scan 91 MB against 270 MB (3.0 times less); Lucy scan 113 MB against 265 MB (2.4 times less).</desc>
+<rect x="0.5" y="0.5" width="819" height="545" rx="10" fill="#ffffff" stroke="#d0d0d0"/>
+<text x="24" y="34" font-size="18" fill="#191919" text-anchor="start" font-weight="600">Peak memory on real models</text>
+<text x="24" y="56" font-size="13" fill="#555555" text-anchor="start" font-weight="400">Highest memory use while slicing. Shorter is better.</text>
+<rect x="24" y="75" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="42" y="86" font-size="13" fill="#191919" text-anchor="start" font-weight="400">MakoSlicer</text>
+<rect x="140" y="75" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="158" y="86" font-size="13" fill="#191919" text-anchor="start" font-weight="400">OrcaSlicer 2.5.5</text>
+<text x="796" y="86" font-size="12" fill="#555555" text-anchor="end" font-weight="400">MakoSlicer uses less by</text>
+<text x="172" y="133" font-size="13" fill="#191919" text-anchor="end" font-weight="400">3DBenchy</text>
+<path d="M184.00 112.00h75.96a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-75.96z" fill="#257de0"/>
+<text x="269.96" y="124" font-size="12" fill="#555555" text-anchor="start" font-weight="400">62 MB</text>
+<path d="M184.00 129.00h272.97a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-272.97z" fill="#f47230"/>
+<text x="466.97" y="141" font-size="12" fill="#555555" text-anchor="start" font-weight="400">214 MB</text>
+<text x="796" y="133" font-size="14" fill="#191919" text-anchor="end" font-weight="600">3.5×</text>
+<text x="172" y="175" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Voron drive frame</text>
+<path d="M184.00 154.00h62.36a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-62.36z" fill="#257de0"/>
+<text x="256.36" y="166" font-size="12" fill="#555555" text-anchor="start" font-weight="400">51 MB</text>
+<path d="M184.00 171.00h252.13a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-252.13z" fill="#f47230"/>
+<text x="446.13" y="183" font-size="12" fill="#555555" text-anchor="start" font-weight="400">198 MB</text>
+<text x="796" y="175" font-size="14" fill="#191919" text-anchor="end" font-weight="600">3.9×</text>
+<text x="172" y="217" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Voron XY joint</text>
+<path d="M184.00 196.00h109.63a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-109.63z" fill="#257de0"/>
+<text x="303.63" y="208" font-size="12" fill="#555555" text-anchor="start" font-weight="400">88 MB</text>
+<path d="M184.00 213.00h280.87a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-280.87z" fill="#f47230"/>
+<text x="474.87" y="225" font-size="12" fill="#555555" text-anchor="start" font-weight="400">220 MB</text>
+<text x="796" y="217" font-size="14" fill="#191919" text-anchor="end" font-weight="600">2.5×</text>
+<text x="172" y="259" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Voron filter housing</text>
+<path d="M184.00 238.00h103.64a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-103.64z" fill="#257de0"/>
+<text x="297.64" y="250" font-size="12" fill="#555555" text-anchor="start" font-weight="400">83 MB</text>
+<path d="M184.00 255.00h283.20a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-283.20z" fill="#f47230"/>
+<text x="477.2" y="267" font-size="12" fill="#555555" text-anchor="start" font-weight="400">222 MB</text>
+<text x="796" y="259" font-size="14" fill="#191919" text-anchor="end" font-weight="600">2.7×</text>
+<text x="172" y="301" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Voron thread test</text>
+<path d="M184.00 280.00h36.79a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-36.79z" fill="#257de0"/>
+<text x="230.79" y="292" font-size="12" fill="#555555" text-anchor="start" font-weight="400">32 MB</text>
+<path d="M184.00 297.00h202.02a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-202.02z" fill="#f47230"/>
+<text x="396.02" y="309" font-size="12" fill="#555555" text-anchor="start" font-weight="400">159 MB</text>
+<text x="796" y="301" font-size="14" fill="#191919" text-anchor="end" font-weight="600">5.1×</text>
+<text x="172" y="343" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Armadillo scan</text>
+<path d="M184.00 322.00h204.15a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-204.15z" fill="#257de0"/>
+<text x="398.15" y="334" font-size="12" fill="#555555" text-anchor="start" font-weight="400">161 MB</text>
+<path d="M184.00 339.00h436.00a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-436.00z" fill="#f47230"/>
+<text x="630" y="351" font-size="12" fill="#555555" text-anchor="start" font-weight="400">340 MB</text>
+<text x="796" y="343" font-size="14" fill="#191919" text-anchor="end" font-weight="600">2.1×</text>
+<text x="172" y="385" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Dragon scan</text>
+<path d="M184.00 364.00h152.03a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-152.03z" fill="#257de0"/>
+<text x="346.03" y="376" font-size="12" fill="#555555" text-anchor="start" font-weight="400">120 MB</text>
+<path d="M184.00 381.00h390.81a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-390.81z" fill="#f47230"/>
+<text x="584.81" y="393" font-size="12" fill="#555555" text-anchor="start" font-weight="400">305 MB</text>
+<text x="796" y="385" font-size="14" fill="#191919" text-anchor="end" font-weight="600">2.5×</text>
+<text x="172" y="427" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Nefertiti scan</text>
+<path d="M184.00 406.00h114.32a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-114.32z" fill="#257de0"/>
+<text x="308.32" y="418" font-size="12" fill="#555555" text-anchor="start" font-weight="400">91 MB</text>
+<path d="M184.00 423.00h345.36a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-345.36z" fill="#f47230"/>
+<text x="539.36" y="435" font-size="12" fill="#555555" text-anchor="start" font-weight="400">270 MB</text>
+<text x="796" y="427" font-size="14" fill="#191919" text-anchor="end" font-weight="600">3.0×</text>
+<text x="172" y="469" font-size="13" fill="#191919" text-anchor="end" font-weight="400">Lucy scan</text>
+<path d="M184.00 448.00h142.00a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-142.00z" fill="#257de0"/>
+<text x="336" y="460" font-size="12" fill="#555555" text-anchor="start" font-weight="400">113 MB</text>
+<path d="M184.00 465.00h339.27a4 4 0 0 1 4 4v7a4 4 0 0 1 -4 4h-339.27z" fill="#f47230"/>
+<text x="533.27" y="477" font-size="12" fill="#555555" text-anchor="start" font-weight="400">265 MB</text>
+<text x="796" y="469" font-size="14" fill="#191919" text-anchor="end" font-weight="600">2.4×</text>
+<line x1="184" y1="106" x2="184" y2="486" stroke="#999999"/>
+<text x="24" y="514" font-size="12" fill="#555555" text-anchor="start" font-weight="400">Peak resident memory over all runs. Same Voron 2.4 profiles, 0.20 mm layers, PLA, no brim.</text>
+<text x="24" y="532" font-size="12" fill="#555555" text-anchor="start" font-weight="400">Linux VM (arm64, 4 cores, 4 GB) on an Apple silicon Mac. OrcaSlicer 2.5.5. 29 December 2026.</text>
+</svg>

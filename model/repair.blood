@@ -1,0 +1,200 @@
+/// Repair: dropping bad triangles, making the winding agree, counting open edges and measuring volume.
+namespace model
+
+/// The signed volume, in mm³, of the tetrahedron from the origin to triangle `t`. It is positive when
+/// the triangle's corners run counterclockwise seen from outside the solid.
+priv fn repair_tri_volume(m: model.Mesh, t: model.Tri) -> f64 {
+    let a = m.verts[t.a.to_u64()]
+    let b = m.verts[t.b.to_u64()]
+    let c = m.verts[t.c.to_u64()]
+    let (ax, ay, az) = (a.x.to_f64(), a.y.to_f64(), a.z.to_f64())
+    let (bx, by, bz) = (b.x.to_f64(), b.y.to_f64(), b.z.to_f64())
+    let (cx, cy, cz) = (c.x.to_f64(), c.y.to_f64(), c.z.to_f64())
+    (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6.0
+}
+
+/// The signed volume of the mesh in mm³. It is positive when the triangles face outward.
+pub fn model.Mesh.volume(m: model.Mesh) -> f64 {
+    let v: f64 = 0.0
+    for t in m.tris { v += repair_tri_volume(m, t) }
+    v
+}
+
+/// Every edge of the mesh as a sorted list. The key holds the two corner numbers, lower first. The
+/// value holds twice the triangle number, plus one when the triangle runs from the higher corner to
+/// the lower one along this edge.
+priv fn repair_edges(m: model.Mesh) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(m.tris.len() * 3)
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        let c = [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()]
+        for k in 0..3 {
+            let p = c[k]
+            let q = c[(k + 1) % 3]
+            let up: u64 = if p < q { 0 } else { 1 }
+            out.push(((std.num.min(p, q) << 32) | std.num.max(p, q), i * 2 + up))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The number of edges that belong to only one triangle: the open edges of the mesh. Zero for a closed
+/// mesh.
+pub fn model.Mesh.open_edges(m: model.Mesh) -> u64 {
+    let keys = repair_edges(m)
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < keys.len() {
+        let j = i + 1
+        while j < keys.len() && keys[j].0 == keys[i].0 { j += 1 }
+        if j - i == 1 { n += 1 }
+        i = j
+    }
+    n
+}
+
+/// The mesh without triangles that have two equal corners, no area, or the same three corners as an
+/// earlier triangle.
+priv fn repair_drop(move m: model.Mesh) -> model.Mesh {
+    let keys: Vec<(u64, u64)> = Vec.with_capacity(m.tris.len())
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        let (a, b, c) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
+        if a == b || b == c || a == c || repair_area2(m, t) <= 1.0e-18 { continue }
+        let lo = std.num.min(a, std.num.min(b, c))
+        let hi = std.num.max(a, std.num.max(b, c))
+        let mid = a + b + c - lo - hi
+        keys.push(((lo << 32) | mid, (hi << 32) | i))
+    }
+    keys.sort()
+    let keep: Vec<u64> = []
+    for j in 0..keys.len() {
+        let (ab, cv) = keys[j]
+        let same = j > 0 && keys[j - 1].0 == ab && (keys[j - 1].1 >> 32) == (cv >> 32)
+        if !same { keep.push(cv & 0xFFFF_FFFF) }
+    }
+    keep.sort()
+    let tris: Vec<model.Tri> = Vec.with_capacity(keep.len())
+    for i in keep { tris.push(m.tris[i]) }
+    model.Mesh { verts: m.verts, tris }
+}
+
+/// Twice the squared area of triangle `t`, in mm⁴.
+priv fn repair_area2(m: model.Mesh, t: model.Tri) -> f64 {
+    let a = m.verts[t.a.to_u64()]
+    let b = m.verts[t.b.to_u64()]
+    let c = m.verts[t.c.to_u64()]
+    let (ux, uy, uz) = (b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64(), b.z.to_f64() - a.z.to_f64())
+    let (vx, vy, vz) = (c.x.to_f64() - a.x.to_f64(), c.y.to_f64() - a.y.to_f64(), c.z.to_f64() - a.z.to_f64())
+    let (nx, ny, nz) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    nx * nx + ny * ny + nz * nz
+}
+
+/// For each triangle, 1 when it must be turned round and 0 when it keeps its winding. Neighbours
+/// across an edge agree; each connected piece is then turned, if needed, so that its volume is positive.
+priv fn repair_flips(m: model.Mesh) -> Vec<u64> {
+    let n = m.tris.len()
+    let edges = repair_edges(m)
+    let links: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    while i < edges.len() {
+        let j = i + 1
+        while j < edges.len() && edges[j].0 == edges[i].0 { j += 1 }
+        if j - i == 2 {
+            let (t1, d1) = (edges[i].1 >> 1, edges[i].1 & 1)
+            let (t2, d2) = (edges[i + 1].1 >> 1, edges[i + 1].1 & 1)
+            if t1 != t2 {
+                let rel = 1 ^ d1 ^ d2
+                links.push((t1, t2, rel))
+                links.push((t2, t1, rel))
+            }
+        }
+        i = j
+    }
+    links.sort()
+    let start: Vec<u64> = Vec.filled(n + 1, 0)
+    for l in links { start[l.0 + 1] += 1 }
+    for t in 0..n { start[t + 1] += start[t] }
+    let pos = start.clone()
+    let adj: Vec<(u64, u64)> = Vec.filled(links.len(), (0, 0))
+    for l in links {
+        adj[pos[l.0]] = (l.1, l.2)
+        pos[l.0] += 1
+    }
+    repair_walk(m, start, adj)
+}
+
+/// The walk over the neighbour lists of `repair_flips`, one connected piece at a time.
+priv fn repair_walk(m: model.Mesh, start: Vec<u64>, adj: Vec<(u64, u64)>) -> Vec<u64> {
+    let n = m.tris.len()
+    let flip: Vec<u64> = Vec.filled(n, 2)
+    let queue: Vec<u64> = Vec.with_capacity(n)
+    for s in 0..n {
+        if flip[s] != 2 { continue }
+        flip[s] = 0
+        let first = queue.len()
+        queue.push(s)
+        let head = first
+        while head < queue.len() {
+            let t = queue[head]
+            head += 1
+            for j in start[t]..start[t + 1] {
+                let (u, rel) = adj[j]
+                if flip[u] == 2 {
+                    flip[u] = flip[t] ^ rel
+                    queue.push(u)
+                }
+            }
+        }
+        let vol: f64 = 0.0
+        for j in first..queue.len() {
+            let t = queue[j]
+            let v = repair_tri_volume(m, m.tris[t])
+            vol += if flip[t] == 1 { -v } else { v }
+        }
+        if vol < 0.0 {
+            for j in first..queue.len() { flip[queue[j]] ^= 1 }
+        }
+    }
+    flip
+}
+
+/// Turns the flagged triangles of the mesh round, in place.
+priv fn repair_turn(mut m: model.Mesh, flip: Vec<u64>) {
+    for i in 0..m.tris.len() {
+        if flip[i] == 1 {
+            let t = m.tris[i]
+            m.tris[i] = model.Tri { a: t.a, b: t.c, c: t.b }
+        }
+    }
+}
+
+/// The mesh with only the corners that some triangle uses, numbered in the order they first appear.
+priv fn repair_compact(m: model.Mesh) -> model.Mesh {
+    let new: Vec<u64> = Vec.filled(m.verts.len(), 0)
+    let verts: Vec<model.V3> = []
+    for t in m.tris {
+        for k in [t.a, t.b, t.c] {
+            let at = k.to_u64()
+            if new[at] == 0 {
+                verts.push(m.verts[at])
+                new[at] = verts.len()
+            }
+        }
+    }
+    let tris: Vec<model.Tri> = Vec.with_capacity(m.tris.len())
+    for t in m.tris {
+        tris.push(model.Tri { a: (new[t.a.to_u64()] - 1).to_u32(), b: (new[t.b.to_u64()] - 1).to_u32(), c: (new[t.c.to_u64()] - 1).to_u32() })
+    }
+    model.Mesh { verts, tris }
+}
+
+/// The mesh without bad triangles, with its winding made to agree and its unused corners dropped.
+/// Corners are not moved; a closed mesh that was inside out comes out with positive volume.
+pub fn model.Mesh.repaired(m: model.Mesh) -> model.Mesh {
+    let kept = repair_drop(m.clone())
+    let flip = repair_flips(kept)
+    repair_turn(mut kept, flip)
+    repair_compact(kept)
+}

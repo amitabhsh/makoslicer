@@ -1,0 +1,134 @@
+/// A cheap look at outlines that tells whether the costly steps would change anything.
+namespace cut
+
+/// `sound`: the outlines already are what `geom.Polys` promises, so no union is needed.
+/// `narrow`: some gap may be narrower than the closing distance.
+@derive(Copy)
+priv struct State { sound: bool, narrow: bool }
+
+@derive(Copy)
+priv struct Edge { x0: i64, x1: i64, a: geom.Pt, b: geom.Pt, ring: u32, at: u32, count: u32 }
+
+priv fn edges_of(loops: [geom.Loop]) -> Vec<Edge> {
+    let total: u64 = 0
+    for l in loops { total += l.pts.len() }
+    let out: Vec<Edge> = Vec.with_capacity(total)
+    for r in 0..loops.len() {
+        let n = loops[r].pts.len()
+        for i in 0..n {
+            let a = loops[r].pts[i]
+            let b = loops[r].pts[if i + 1 == n { 0 } else { i + 1 }]
+            out.push(Edge { x0: std.num.min(a.x, b.x), x1: std.num.max(a.x, b.x), a, b, ring: r.to_u32(), at: i.to_u32(), count: n.to_u32() })
+        }
+    }
+    out
+}
+
+@inline
+priv fn apart_in_y(e: Edge, f: Edge, by: i64) -> bool {
+    std.num.min(f.a.y, f.b.y) > std.num.max(e.a.y, e.b.y) + by || std.num.min(e.a.y, e.b.y) > std.num.max(f.a.y, f.b.y) + by
+}
+
+/// Looks at every pair of edges that come within `reach` of each other.
+priv fn inspect(loops: [geom.Loop], reach: i64) -> State {
+    let edges = edges_of(loops)
+    edges.sort_by { a, b => if a.x0 != b.x0 { a.x0.cmp(b.x0) } else if a.ring != b.ring { a.ring.cmp(b.ring) } else { a.at.cmp(b.at) } }
+    let state = State { sound: true, narrow: false }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let j = i + 1
+        while j < edges.len() && edges[j].x0 <= e.x1 + reach {
+            let f = edges[j]
+            j += 1
+            if apart_in_y(e, f, reach) { continue }
+            if e.ring == f.ring && ((e.at + 1) % e.count == f.at || (f.at + 1) % e.count == e.at) {
+                let (first, then) = if (e.at + 1) % e.count == f.at { (e, f) } else { (f, e) }
+                look_at_corner(first, then, reach, mut state)
+                continue
+            }
+            if state.sound && meet_or_cross(e, f) { state.sound = false }
+            if !state.narrow && faces_closely(e, f, reach) { state.narrow = true }
+        }
+    }
+    if state.sound { state.sound = nesting_is_right(loops) }
+    // A hole narrower than the reach may have no two edges that are not neighbours.
+    for l in loops {
+        if l.pts.len() > 4 || l.area2() >= 0 { continue }
+        let b = geom.bounds(geom.Polys { loops: [l.clone()] })
+        if b.max.x - b.min.x < reach * 2 && b.max.y - b.min.y < reach * 2 { state.narrow = true }
+    }
+    state
+}
+
+/// Two edges that follow each other: they may fold back onto each other, or make a slit.
+priv fn look_at_corner(e: Edge, f: Edge, reach: i64, mut state: State) {
+    let turn = geom.cross(e.a, e.b, f.b)
+    let dot = (e.b.x - e.a.x) * (f.b.x - f.a.x) + (e.b.y - e.a.y) * (f.b.y - f.a.y)
+    if turn == 0 && dot < 0 { state.sound = false }
+    // A right turn of more than 150 degrees with long sides is a slit into the material.
+    if turn < 0 && dot < 0 && geom.dist2(e.a, e.b) > reach * reach && geom.dist2(f.a, f.b) > reach * reach {
+        if dot.to_f64() < -0.866 * geom.dist(e.a, e.b) * geom.dist(f.a, f.b) { state.narrow = true }
+    }
+}
+
+priv fn meet_or_cross(e: Edge, f: Edge) -> bool {
+    if e.x1 < f.x0 || f.x1 < e.x0 || apart_in_y(e, f, 0) { return false }
+    let d1 = geom.cross(e.a, e.b, f.a)
+    let d2 = geom.cross(e.a, e.b, f.b)
+    if (d1 > 0 && d2 > 0) || (d1 < 0 && d2 < 0) { return false }
+    let d3 = geom.cross(f.a, f.b, e.a)
+    let d4 = geom.cross(f.a, f.b, e.b)
+    !((d3 > 0 && d4 > 0) || (d3 < 0 && d4 < 0))
+}
+
+/// Whether the two edges are within `reach` with empty space between them.
+priv fn faces_closely(e: Edge, f: Edge, reach: i64) -> bool {
+    // The outside is at the right of each edge; the two outsides must look at each other.
+    let (ex, ey) = (e.b.y - e.a.y, e.a.x - e.b.x)
+    let (fx, fy) = (f.b.y - f.a.y, f.a.x - f.b.x)
+    if ex * fx + ey * fy >= 0 { return false }
+    let limit = reach.to_f64()
+    closer(e.a, f, ex, ey, limit) || closer(e.b, f, ex, ey, limit) || closer(f.a, e, fx, fy, limit) || closer(f.b, e, fx, fy, limit)
+}
+
+/// Whether `p` is within `limit` of `e` and `e` is to the outside, `(nx, ny)`, of `p`'s edge.
+priv fn closer(p: geom.Pt, e: Edge, nx: i64, ny: i64, limit: f64) -> bool {
+    let q = geom.nearest_on(e.a, e.b, p)
+    (q.x - p.x) * nx + (q.y - p.y) * ny > 0 && geom.dist(p, q) < limit
+}
+
+/// For outlines that do not touch: whether each outer one lies in empty space and each hole in
+/// material.
+priv fn nesting_is_right(loops: [geom.Loop]) -> bool {
+    let n = loops.len()
+    if n == 1 { return loops[0].area2() > 0 }
+    let boxes: Vec<geom.Box> = Vec.with_capacity(n)
+    let turns: Vec<i64> = Vec.with_capacity(n)
+    for l in loops {
+        let b = geom.Box.none()
+        for p in l.pts { b = b.with(p) }
+        boxes.push(b)
+        turns.push(if l.area2() > 0 { 1 } else { -1 })
+    }
+    for i in 0..n {
+        let p = loops[i].pts[0]
+        let around: i64 = 0
+        for j in 0..n {
+            let b = boxes[j]
+            if i == j || p.x < b.min.x || p.x > b.max.x || p.y < b.min.y || p.y > b.max.y { continue }
+            if inside(loops[j], p) { around += turns[j] }
+        }
+        if around != (if turns[i] > 0 { 0 } else { 1 }) { return false }
+    }
+    true
+}
+
+priv fn inside(l: geom.Loop, at: geom.Pt) -> bool {
+    let odd = false
+    let a = l.pts[l.pts.len() - 1]
+    for b in l.pts {
+        if (a.y > at.y) != (b.y > at.y) && (b.y > a.y) == (geom.cross(a, b, at) > 0) { odd = !odd }
+        a = b
+    }
+    odd
+}

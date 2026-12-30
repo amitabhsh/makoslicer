@@ -1,0 +1,119 @@
+/// Families of parallel lines, clipped to an area in one pass over its outlines.
+namespace infill
+
+/// A turn of the plane. `u` runs along the lines of a family and `v` across them.
+@derive(Copy)
+priv struct Frame { c: f64, s: f64 }
+
+priv fn frame(angle: f64) -> Frame {
+    let (s, c) = std.f64.sin_cos(angle)
+    Frame { c, s }
+}
+
+@inline
+priv fn along(f: Frame, p: geom.Pt) -> f64 { p.x.to_f64() * f.c + p.y.to_f64() * f.s }
+
+@inline
+priv fn across(f: Frame, p: geom.Pt) -> f64 { p.y.to_f64() * f.c - p.x.to_f64() * f.s }
+
+/// The point of the plane at `u` along and `v` across.
+@inline
+priv fn unturn(f: Frame, u: f64, v: f64) -> geom.Pt {
+    geom.pt((u * f.c - v * f.s).round().to_i64(), (u * f.s + v * f.c).round().to_i64())
+}
+
+/// One piece of a straight line: it lies on line number `row` of its family.
+@derive(Copy)
+priv struct Seg { row: i64, a: geom.Pt, b: geom.Pt }
+
+/// The number of the first line at or above `v`.
+@inline
+priv fn row_of(v: f64, pitch: f64, phase: f64) -> i64 { ((v - phase) / pitch).ceil().to_i64() }
+
+/// Adds the parts inside `area` of the lines `v = phase + row * pitch` of the family at `angle`,
+/// ordered by row and then along the line. Each outline edge is visited once per crossing.
+priv fn scan(area: geom.Polys, angle: f64, pitch: f64, phase: f64, mut out: Vec<Seg>) {
+    let f = frame(angle)
+    let (lo, hi) = (std.f64.MAX, -std.f64.MAX)
+    for l in area.loops {
+        for p in l.pts {
+            let v = across(f, p)
+            lo = lo.min(v)
+            hi = hi.max(v)
+        }
+    }
+    if !(hi > lo) { return }
+    let first = row_of(lo, pitch, phase)
+    let rows = (row_of(hi, pitch, phase) - first).to_u64()
+    if rows == 0 { return }
+    // Count the crossings of every row, then put them in place.
+    let from: Vec<u64> = Vec.filled(rows + 1, 0)
+    for l in area.loops {
+        let n = l.pts.len()
+        if n < 3 { continue }
+        let prev = row_of(across(f, l.pts[n - 1]), pitch, phase)
+        for q in l.pts {
+            let next = row_of(across(f, q), pitch, phase)
+            for r in std.num.min(prev, next)..std.num.max(prev, next) { from[(r - first).to_u64() + 1] += 1 }
+            prev = next
+        }
+    }
+    for r in 0..rows { from[r + 1] += from[r] }
+    let us: Vec<f64> = Vec.filled(from[rows], 0.0)
+    let fill_at = from.clone()
+    for l in area.loops {
+        let n = l.pts.len()
+        if n < 3 { continue }
+        let a = l.pts[n - 1]
+        let (au, av) = (along(f, a), across(f, a))
+        for q in l.pts {
+            let (bu, bv) = (along(f, q), across(f, q))
+            let (ra, rb) = (row_of(av, pitch, phase), row_of(bv, pitch, phase))
+            for r in std.num.min(ra, rb)..std.num.max(ra, rb) {
+                let t = ((phase + r.to_f64() * pitch - av) / (bv - av)).max(0.0).min(1.0)
+                let k = (r - first).to_u64()
+                us[fill_at[k]] = au + (bu - au) * t
+                fill_at[k] += 1
+            }
+            au = bu
+            av = bv
+        }
+    }
+    for k in 0..rows {
+        let (a, b) = (from[k], from[k + 1])
+        sort_run(mut us, a, b)
+        let row = first + k.to_i64()
+        let v = phase + row.to_f64() * pitch
+        let i = a
+        while i + 1 < b {
+            let (p, q) = (unturn(f, us[i], v), unturn(f, us[i + 1], v))
+            if p != q { out.push(Seg { row, a: p, b: q }) }
+            i += 2
+        }
+    }
+}
+
+/// Sorts `us[a..b]`. Rows rarely have more than a few crossings.
+priv fn sort_run(mut us: Vec<f64>, a: u64, b: u64) {
+    for i in a + 1..b {
+        let x = us[i]
+        let j = i
+        while j > a && us[j - 1] > x {
+            us[j] = us[j - 1]
+            j -= 1
+        }
+        us[j] = x
+    }
+}
+
+/// The lines of several families, each given as angle, pitch and phase.
+priv fn straight_fill(area: geom.Polys, families: [(f64, f64, f64)]) -> Vec<geom.Line> {
+    let segs: Vec<Seg> = []
+    for k in 0..families.len() {
+        let (angle, pitch, phase) = families[k]
+        scan(area, angle, pitch, phase, mut segs)
+    }
+    let out: Vec<geom.Line> = Vec.with_capacity(segs.len())
+    for g in segs { out.push(geom.Line { pts: [g.a, g.b] }) }
+    out
+}

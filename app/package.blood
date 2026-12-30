@@ -1,0 +1,15 @@
+Package {
+    name: "makoslicer"
+    version: "0.1.0"
+    entry: "makoslicer.main"
+    caps: [.Fs, .Net, .Env, .Stdio, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "geom", caps: [] }
+        Dep { name: "model", caps: [] }
+        Dep { name: "conf", caps: [] }
+        Dep { name: "path", caps: [] }
+        Dep { name: "gcode", caps: [] }
+        Dep { name: "engine", caps: [] }
+        Dep { name: "calib", caps: [] }
+    ]
+}

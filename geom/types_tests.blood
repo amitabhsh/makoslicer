@@ -1,0 +1,7 @@
+namespace geom
+
+test "cross tells left from right" {
+    assert geom.cross(geom.pt(0, 0), geom.pt(10, 0), geom.pt(5, 5)) > 0
+    assert geom.cross(geom.pt(0, 0), geom.pt(10, 0), geom.pt(5, -5)) < 0
+    assert geom.dist(geom.pt(0, 0), geom.pt(3000, 4000)) == 5000.0
+}

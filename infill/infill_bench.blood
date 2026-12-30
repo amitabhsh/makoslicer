@@ -1,0 +1,45 @@
+namespace infill
+
+priv fn plate() -> geom.Polys {
+    geom.Polys { loops: [geom.Loop { pts: [geom.pt(0, 0), geom.pt(200000, 0), geom.pt(200000, 200000), geom.pt(0, 200000)] }] }
+}
+
+priv fn timed(mut b: std.perf.Bencher, pattern: conf.Pattern, density: f64, connect: bool) -> u64 {
+    let area = plate()
+    let s = infill.Spec { pattern, spacing: 420, density, angle: 45.0, layer: 0, z: 1000, height: 200, connect }
+    let n: u64 = 0
+    while b.step() { n += infill.fill(area, s).len() }
+    n
+}
+
+pub fn infill.bench_solid_rectilinear(mut b: std.perf.Bencher) -> u64 { timed(mut b, .Rectilinear, 1.0, false) }
+pub fn infill.bench_solid_rectilinear_joined(mut b: std.perf.Bencher) -> u64 { timed(mut b, .Rectilinear, 1.0, true) }
+pub fn infill.bench_solid_monotonic(mut b: std.perf.Bencher) -> u64 { timed(mut b, .Monotonic, 1.0, true) }
+pub fn infill.bench_gyroid_15(mut b: std.perf.Bencher) -> u64 { timed(mut b, .Gyroid, 0.15, false) }
+pub fn infill.bench_gyroid_15_joined(mut b: std.perf.Bencher) -> u64 { timed(mut b, .Gyroid, 0.15, true) }
+pub fn infill.bench_grid_15_joined(mut b: std.perf.Bencher) -> u64 { timed(mut b, .Grid, 0.15, true) }
+pub fn infill.bench_concentric_solid(mut b: std.perf.Bencher) -> u64 { timed(mut b, .Concentric, 1.0, false) }
+pub fn infill.bench_zigzag_solid(mut b: std.perf.Bencher) -> u64 { timed(mut b, .ZigZag, 1.0, false) }
+pub fn infill.bench_quarter_cubic_15(mut b: std.perf.Bencher) -> u64 { timed(mut b, .QuarterCubic, 0.15, false) }
+pub fn infill.bench_honeycomb_3d_15(mut b: std.perf.Bencher) -> u64 { timed(mut b, .Honeycomb3D, 0.15, false) }
+pub fn infill.bench_lateral_honeycomb_15(mut b: std.perf.Bencher) -> u64 { timed(mut b, .LateralHoneycomb, 0.15, false) }
+pub fn infill.bench_lateral_lattice_15(mut b: std.perf.Bencher) -> u64 { timed(mut b, .LateralLattice, 0.15, false) }
+pub fn infill.bench_tpms_d_15(mut b: std.perf.Bencher) -> u64 { timed(mut b, .TpmsD, 0.15, false) }
+pub fn infill.bench_tpms_fk_15(mut b: std.perf.Bencher) -> u64 { timed(mut b, .TpmsFK, 0.15, false) }
+
+/// 200 layers of a 100 mm pyramid stump: the walls move on every layer and every layer has a
+/// ring of surface to hold up, with a roof over the last.
+pub fn infill.bench_lightning_200_layers(mut b: std.perf.Bencher) -> u64 {
+    let areas: Vec<geom.Polys> = []
+    for i in 0i64..200 {
+        let (low, high) = (i * 100, 100000 - i * 100)
+        areas.push(geom.Polys { loops: [geom.Loop { pts: [geom.pt(low, low), geom.pt(high, low), geom.pt(high, high), geom.pt(low, high)] }] })
+    }
+    let tops: Vec<geom.Polys> = []
+    for i in 0..199 { tops.push(geom.diff(areas[i], areas[i + 1])) }
+    tops.push(areas[199].clone())
+    let s = conf.Settings.default()
+    let n: u64 = 0
+    while b.step() { n += infill.lightning(areas.view_of(), tops.view_of(), 420, s).len() }
+    n
+}

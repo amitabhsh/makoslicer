@@ -1,0 +1,44 @@
+/// Fuzzy skin: small sideways steps that depend only on the layer and the place.
+namespace walls
+
+/// A well mixed number from the layer and a place (the finisher of SplitMix64).
+@overflow(wrap)
+priv fn scramble(layer: u64, p: geom.Pt, salt: u64) -> u64 {
+    let x = layer * 0x9E3779B97F4A7C15 + p.x.to_u64() * 0xC2B2AE3D27D4EB4F + p.y.to_u64() * 0x165667B19E3779F9 + salt
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    x ^ (x >> 31)
+}
+
+/// A number from -0.5 to 0.5.
+priv fn shake(layer: u64, p: geom.Pt, salt: u64) -> f64 { (scramble(layer, p, salt) % 1_000_001).to_f64() / 1_000_000.0 - 0.5 }
+
+/// The loop with points about every `step`, each moved sideways by at most half of `thick`, and not at all
+/// where that, or the way to it, would leave `keep`. `side` gets the number of the side that each
+/// point lies on.
+priv fn fuzzed(pts: [geom.Pt], closed: bool, keep: geom.Strips, layer: u64, thick: i64, step: i64, mut side: Vec<u64>) -> Vec<geom.Pt> {
+    let out: Vec<geom.Pt> = []
+    let n = pts.len()
+    let apart = std.num.max(step, 50).to_f64()
+    for i in 0..(if closed { n } else { n - 1 }) {
+        let (a, b) = (pts[i], pts[(i + 1) % n])
+        let len = geom.dist(a, b)
+        if len == 0.0 { continue }
+        let (nx, ny) = ((b.y - a.y).to_f64() / len, (a.x - b.x).to_f64() / len)
+        let walked = 0.0
+        while walked < len {
+            let base = along(a, b, walked / len)
+            let off = shake(layer, base, 1) * thick.to_f64()
+            let moved = geom.pt(base.x + (nx * off).round().to_i64(), base.y + (ny * off).round().to_i64())
+            let leaves = !keep.contains(moved) || (!out.is_empty() && keep.crosses(out[out.len() - 1], moved))
+            out.push(if leaves { base } else { moved })
+            side.push(i)
+            walked += apart * (1.0 + 0.5 * shake(layer, base, 2))
+        }
+    }
+    if !closed {
+        out.push(pts[n - 1])
+        side.push(n - 1)
+    }
+    out
+}

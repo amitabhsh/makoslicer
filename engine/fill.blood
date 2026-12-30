@@ -1,0 +1,83 @@
+/// Turning the areas of a layer into lines.
+namespace engine
+
+/// Distance between the centres of two lines whose round sides just fill the space.
+@inline
+priv fn spacing(width: i64, height: i64) -> i64 { std.num.max(width - (height.to_f64() * 0.21460183660255172).round().to_i64(), width / 2) }
+
+/// One kind of area to fill.
+@derive(Copy)
+priv struct Job { role: path.Role, tool: u8, pattern: conf.Pattern, width: i64, density: f64, angle: f64, flow: f64, connect: bool }
+
+@derive(Copy)
+priv struct Place { layer: u64, z: i64, height: i64, tool: u8 }
+
+/// The extruder that a setting names, from 1, or the object's own when it names none.
+pub fn engine.tool_for(setting: u64, own: u8) -> u8 { if setting == 0 { own } else { std.num.min(setting - 1, 15).to_u8() } }
+
+priv fn fill_area(area: geom.Polys, j: Job, at: Place, overlap: f64, mut out: Vec<path.Path>) {
+    if area.is_empty() { return }
+    // The centres of the lines stay half a line inside, less what they overlap the walls.
+    let room = geom.offset(area, -(j.width.to_f64() * (0.5 - overlap)).round().to_i64(), geom.MITER)
+    if room.is_empty() { return }
+    let spec = infill.Spec { pattern: j.pattern, spacing: spacing(j.width, at.height), density: j.density, angle: j.angle, layer: at.layer, z: at.z, height: at.height, connect: j.connect }
+    let lines = infill.fill(room, spec)
+    for l in move lines {
+        let geom.Line { pts } = move l
+        if pts.len() < 2 { continue }
+        out.push(path.Path { pts: move pts, role: j.role, width: j.width, tool: j.tool, flow: j.flow })
+    }
+}
+
+priv fn width_on(first: bool, w: f64, s: conf.Settings) -> i64 { conf.um(if first && s.initial_layer_line_width > 0.0 { s.initial_layer_line_width } else { w }) }
+
+/// Sparse infill that two layers share: `thick` is printed on this layer for the one below too,
+/// `skipped` is left to the layer above.
+priv struct Pair { thick: geom.Polys, skipped: geom.Polys }
+
+/// The lines inside the walls of one layer of one object, in printing order.
+priv fn fills(a: surf.Areas, at: Place, lightning: [geom.Line], pair: Pair, topmost: bool, s: conf.Settings) -> Vec<path.Path> {
+    let out: Vec<path.Path> = []
+    let first = at.layer == 0
+    let overlap = s.infill_wall_overlap
+    let solid = width_on(first, s.internal_solid_infill_line_width, s)
+    let dir = s.infill_direction
+    let filled = engine.tool_for(s.solid_infill_filament, at.tool)
+    fill_area(a.bridge, Job { role: .Bridge, tool: filled, pattern: .AlignedRectilinear, width: solid, density: 1.0, angle: a.bridge_angle, flow: s.bridge_flow, connect: true }, at, overlap, mut out)
+    fill_area(a.bottom, Job { role: .BottomSurface, tool: filled, pattern: s.bottom_surface_pattern, width: solid, density: 1.0, angle: dir, flow: 1.0, connect: true }, at, overlap, mut out)
+    fill_area(a.internal_bridge, Job { role: .InternalBridge, tool: filled, pattern: .AlignedRectilinear, width: solid, density: 1.0, angle: dir + 90.0, flow: 1.0, connect: true }, at, overlap, mut out)
+    fill_area(a.solid, Job { role: .SolidFill, tool: filled, pattern: s.internal_solid_infill_pattern, width: solid, density: 1.0, angle: dir, flow: 1.0, connect: true }, at, overlap, mut out)
+    let sparse = width_on(first, s.sparse_infill_line_width, s)
+    if s.sparse_infill_pattern is .Lightning {
+        for l in lightning { if l.pts.len() > 1 { out.push(path.Path { pts: l.pts.clone(), role: .SparseFill, width: sparse, tool: engine.tool_for(s.sparse_infill_filament, at.tool)}) } }
+    } else {
+        let own = geom.diff(geom.diff(a.sparse, pair.thick), pair.skipped)
+        let job = Job { role: .SparseFill, tool: engine.tool_for(s.sparse_infill_filament, at.tool), pattern: s.sparse_infill_pattern, width: sparse, density: s.sparse_infill_density, angle: dir, flow: 1.0, connect: true }
+        fill_area(own, job, at, overlap, mut out)
+        if !pair.thick.is_empty() {
+            let from = out.len()
+            // Patterns that turn on every layer have to see one layer for each pair.
+            fill_area(pair.thick, job, Place { layer: at.layer / 2, height: at.height * 2, ..at }, overlap, mut out)
+            for k in from..out.len() { out[k].height = at.height * 2 }
+        }
+    }
+    let top = width_on(first, s.top_surface_line_width, s)
+    fill_area(a.top, Job { role: .TopSurface, tool: filled, pattern: s.top_surface_pattern, width: top, density: 1.0, angle: dir, flow: 1.0, connect: !(s.top_surface_pattern is .MonotonicLine) }, at, overlap, mut out)
+    let iron = match s.ironing_type { .None => false, .Topmost => topmost, _ => true }
+    if iron {
+        let tight = conf.um(s.ironing_spacing)
+        let rooms: Vec<geom.Polys> = [geom.offset(a.top, -top / 2, geom.MITER)]
+        if s.ironing_type is .AllSolid { rooms.push(geom.offset(a.solid, -top / 2, geom.MITER)) }
+        for room in rooms {
+            if room.is_empty() || tight <= 0 { continue }
+            let spec = infill.Spec { pattern: .Monotonic, spacing: tight, density: 1.0, angle: dir + 45.0, layer: 0, z: at.z, height: at.height, connect: true }
+            let share = s.ironing_flow * tight.to_f64() / top.to_f64()
+            let lines = infill.fill(room, spec)
+            for l in move lines {
+                let geom.Line { pts } = move l
+                if pts.len() > 1 { out.push(path.Path { pts: move pts, role: .Ironing, width: top, tool: filled, flow: share, speed: s.ironing_speed }) }
+            }
+        }
+    }
+    out
+}

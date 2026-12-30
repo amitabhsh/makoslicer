@@ -1,0 +1,73 @@
+# A tag such as v0.1.0 builds the programs and puts them into a draft release. A person looks it over and publishes it.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, platform: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64 }
+    runs-on: ${{ matrix.runner }}
+    # An older system, so that the program also starts on older ones.
+    container: debian:12
+    timeout-minutes: 60
+    env:
+      BLOOD_CC: /usr/bin/clang-16
+    steps:
+      - run: apt-get update && apt-get install -y clang-16 lld-16 libc6-dev curl ca-certificates git python3 python3-numpy
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.26
+          "$HOME/.blood/bin/blood" build makoslicer.main --release -o makoslicer
+      - name: Test and pack
+        run: |
+          test "v$(./makoslicer --version | cut -d' ' -f2)" = "$GITHUB_REF_NAME"
+          python3 tools/test_mcp.py ./makoslicer models/tee.stl
+          python3 tools/test_server.py ./makoslicer models/shark.stl
+          ./makoslicer slice models/shark.stl -o shark.gcode
+          python3 tools/check_gcode.py shark.gcode --stl models/shark.stl
+          tools/package.sh ./makoslicer ${{ matrix.platform }} dist
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ matrix.platform }}", path: dist/, if-no-files-found: error }
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.26
+          "$HOME/.blood/bin/blood" build makoslicer.main --release -o makoslicer
+      - name: Test and pack
+        run: |
+          test "v$(./makoslicer --version | cut -d' ' -f2)" = "$GITHUB_REF_NAME"
+          python3 tools/test_mcp.py ./makoslicer models/tee.stl
+          python3 tools/test_server.py ./makoslicer models/shark.stl
+          ./makoslicer slice models/shark.stl -o shark.gcode
+          ./makoslicer check --bed 250,250,250 shark.gcode
+          tools/package.sh ./makoslicer macos-arm64 dist
+      - uses: actions/upload-artifact@v7
+        with: { name: macos-arm64, path: dist/, if-no-files-found: error }
+  draft:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: dist, merge-multiple: true }
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --title "MakoSlicer ${GITHUB_REF_NAME#v}" --notes-file docs/release-notes/"$GITHUB_REF_NAME".md

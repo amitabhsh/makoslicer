@@ -1,0 +1,57 @@
+namespace model
+
+test "a binary STL of the cube has 684 bytes and reads back as eight corners and twelve triangles" {
+    let bytes = model.write_stl(fixture_cube())
+    assert bytes.len() == 84 + 50 * 12
+    assert model.stl_is_binary(bytes)
+    let m = model.read_stl_binary(bytes)?
+    assert m.verts.len() == 8
+    assert m.tris.len() == 12
+    assert m.open_edges() == 0
+    assert (m.volume() - 1000.0).abs() < 1.0e-6
+}
+
+test "a binary STL whose header starts with solid is still read as binary" {
+    let bytes = model.write_stl(fixture_cube())
+    bytes[0] = 's'
+    bytes[1] = 'o'
+    bytes[2] = 'l'
+    bytes[3] = 'i'
+    bytes[4] = 'd'
+    assert model.stl_is_binary(bytes)
+    let m = model.read_stl_binary(bytes)?
+    assert m.tris.len() == 12
+}
+
+test "an ASCII STL of the cube reads back as eight corners and twelve triangles" {
+    let text = fixture_ascii(fixture_cube())
+    assert !model.stl_is_binary(text)
+    let m = model.read_stl_ascii(text)?
+    assert m.verts.len() == 8
+    assert m.tris.len() == 12
+    assert m.open_edges() == 0
+    assert (m.volume() - 1000.0).abs() < 1.0e-6
+}
+
+test "an ASCII STL without its endsolid line is refused as cut off" {
+    let text = fixture_ascii(fixture_cube())
+    let cut = text[0..text.len() - 12]
+    let r = try model.read_stl_ascii(cut)
+    assert r.is_err()
+}
+
+test "a binary STL with a count that the size does not match is refused with a cut-off sentence" {
+    let bytes = model.write_stl(fixture_cube())
+    let r = try model.read_stl_binary(bytes[0..bytes.len() - 1])
+    assert r.is_err()
+    if r.err() is .Some(e) {
+        assert e.why.contains("cut off")
+    }
+}
+
+test "the binary STL writer stores the unit normal of each triangle" {
+    let bytes = model.write_stl(fixture_cube())
+    // The first triangle is the bottom face (0, 2, 1), whose outward normal points down.
+    let nz = std.f32.from_bits(std.bytes.load_u32_le(bytes, 84 + 8))
+    assert nz == -1.0
+}

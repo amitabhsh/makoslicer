@@ -1,0 +1,41 @@
+/// Buckets for finding what is near a place.
+namespace walls
+
+/// Square cells over a box, each listing the numbers of the things that touch it.
+priv struct Grid { x0: i64, y0: i64, cell: i64, nx: u64, ny: u64, cells: Vec<Vec<u32>> }
+
+/// A grid over `b` with cells of at least `cell`, at most 256 in each direction.
+priv fn grid_new(b: geom.Box, cell: i64) -> Grid {
+    let span = std.num.max(std.num.max(b.max.x - b.min.x, b.max.y - b.min.y), 1)
+    let side = std.num.max(std.num.max(cell, span / 256 + 1), 1)
+    let nx = ((b.max.x - b.min.x) / side + 1).to_u64()
+    let ny = ((b.max.y - b.min.y) / side + 1).to_u64()
+    let cells: Vec<Vec<u32>> = Vec.with_capacity(nx * ny)
+    for _ in 0..nx * ny { cells.push([]) }
+    Grid { x0: b.min.x, y0: b.min.y, cell: side, nx, ny, cells }
+}
+
+priv fn grid_column(g: Grid, x: i64) -> u64 { std.num.min((std.num.max(x - g.x0, 0) / g.cell).to_u64(), g.nx - 1) }
+priv fn grid_row(g: Grid, y: i64) -> u64 { std.num.min((std.num.max(y - g.y0, 0) / g.cell).to_u64(), g.ny - 1) }
+
+/// Lists thing `id`, which reaches from `a` to `b`.
+priv fn grid_add(mut g: Grid, id: u64, a: geom.Pt, b: geom.Pt) {
+    let (c0, c1) = (grid_column(g, std.num.min(a.x, b.x)), grid_column(g, std.num.max(a.x, b.x)))
+    let (r0, r1) = (grid_row(g, std.num.min(a.y, b.y)), grid_row(g, std.num.max(a.y, b.y)))
+    for r in r0..=r1 { for c in c0..=c1 { g.cells[r * g.nx + c].push(id.to_u32()) } }
+}
+
+/// The numbers listed in the cells that the box from `lo` to `hi` meets, some more than once.
+priv fn grid_near(g: Grid, lo: geom.Pt, hi: geom.Pt, mut out: Vec<u32>) {
+    out.clear()
+    for r in grid_row(g, lo.y)..=grid_row(g, hi.y) {
+        for c in grid_column(g, lo.x)..=grid_column(g, hi.x) {
+            for id in g.cells[r * g.nx + c] { out.push(id) }
+        }
+    }
+}
+
+/// Whether the box from `lo` to `hi` holds the whole grid.
+priv fn grid_inside(g: Grid, lo: geom.Pt, hi: geom.Pt) -> bool {
+    lo.x <= g.x0 && lo.y <= g.y0 && hi.x >= g.x0 + g.cell * g.nx.to_i64() && hi.y >= g.y0 + g.cell * g.ny.to_i64()
+}

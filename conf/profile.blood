@@ -1,0 +1,156 @@
+/// Reading and writing profile files. A profile is a flat JSON object whose values are strings or
+/// arrays of strings; the first element of an array is the first extruder or the first printer.
+namespace conf
+
+/// What loading a profile found: its name and its parent, and which keys were applied and which were
+/// ignored because they are unknown or their value is not valid.
+pub struct conf.Report { pub name: str, pub applied: Vec<str>, pub ignored: Vec<str>, pub inherits: str }
+
+/// One key of a profile: its values, whether they came as an array, and whether all of them are text.
+priv struct conf.Entry { key: str, texts: Vec<str>, list: bool, ok: bool }
+
+/// Applies a profile to the settings. Unknown keys and values that are not valid are listed as
+/// ignored, and a key is applied as a whole or not at all. `printable_area` gives the bed size, the
+/// nozzle is set first so that percentages of it resolve, and filament keys take an array as one
+/// value per extruder. Fails only when the text is not a JSON object.
+pub fn conf.load_profile(mut s: conf.Settings, json: [u8]) -> conf.Report fails { conf.BadProfile } {
+    let v = std.json.Value.parse_bytes(json) catch {
+        std.json.Bad => fail conf.BadProfile { message: "The profile is not valid JSON." },
+    }
+    let .Object { keys, values } = v else { fail conf.BadProfile { message: "The profile is not a JSON object." } }
+    let entries: Vec<conf.Entry> = []
+    for i in 0..keys.len() { entries.push(conf.entry_of(keys[i].clone(), values[i].clone())) }
+    ensure_filaments(mut s, conf.extruders_in(entries))
+    let report = conf.Report { name: "", applied: [], ignored: [], inherits: "" }
+    for e in entries {
+        if e.key == "name" && e.texts.len() > 0 { report.name = e.texts[0].clone() }
+        if e.key == "inherits" && e.texts.len() > 0 { report.inherits = e.texts[0].clone() }
+    }
+    for e in entries {
+        if e.key == "nozzle_diameter" || e.key == "printable_area" { conf.apply_entry(mut s, mut report, e) }
+    }
+    // A percentage may be of another setting in the profile, so those come last.
+    for late in [false, true] {
+        for e in entries {
+            if e.key == "name" || e.key == "inherits" || e.key == "nozzle_diameter" || e.key == "printable_area" { continue }
+            let share = e.texts.len() > 0 && e.texts[0].ends_with("%")
+            if share == late { conf.apply_entry(mut s, mut report, e) }
+        }
+    }
+    report
+}
+
+/// The text of a JSON value that is a string, a number or a boolean; none for anything else.
+priv fn conf.text_of(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => .Some(bool_text(value)),
+        _ => .None,
+    }
+}
+
+/// Reads one JSON value as a key: its text, or its array of texts.
+priv fn conf.entry_of(move key: str, v: std.json.Value) -> conf.Entry {
+    match v {
+        .List { items } => {
+            let texts: Vec<str> = []
+            let ok = true
+            for i in 0..items.len() {
+                match conf.text_of(items[i].clone()) {
+                    .Some(t) => texts.push(t),
+                    .None => ok = false,
+                }
+            }
+            conf.Entry { key, texts, list: true, ok }
+        }
+        _ => match conf.text_of(v) {
+            .Some(t) => conf.Entry { key, texts: [t], list: false, ok: true },
+            .None => conf.Entry { key, texts: [], list: false, ok: false },
+        },
+    }
+}
+
+/// The number of extruders that the profile's filament arrays need, at least one.
+priv fn conf.extruders_in(entries: [conf.Entry]) -> u64 {
+    let n: u64 = 1
+    for e in entries {
+        if e.list && is_filament_name(e.key) && e.texts.len() > n { n = e.texts.len() }
+    }
+    n
+}
+
+/// Applies one entry to the settings and records it in the report. The settings change only when the
+/// whole entry is valid.
+priv fn conf.apply_entry(mut s: conf.Settings, mut report: conf.Report, e: conf.Entry) {
+    let trial = s.clone()
+    if e.ok && conf.apply_to(mut trial, e) {
+        s = trial
+        report.applied.push(e.key.clone())
+    } else {
+        report.ignored.push(e.key.clone())
+    }
+}
+
+/// Sets the entry's values in the settings. Fails when any value is refused.
+priv fn conf.apply_to(mut s: conf.Settings, e: conf.Entry) -> bool {
+    try {
+        apply_checked(mut s, e)?
+        true
+    } catch { conf.Unknown { .. } => false, conf.BadValue { .. } => false }
+}
+
+priv fn conf.apply_checked(mut s: conf.Settings, e: conf.Entry) fails { conf.Unknown, conf.BadValue } {
+    if e.key == "printable_area" {
+        conf.set_bed(mut s, e)?
+        return
+    }
+    if e.list && e.texts.len() > 1 && is_filament_name(e.key) {
+        for i in 0..e.texts.len() { s.set("${e.key}[$i]", e.texts[i].clone())? }
+        return
+    }
+    if e.texts.len() == 0 { fail conf.Unknown { key: e.key.clone() } }
+    s.set(e.key, e.texts[0])?
+}
+
+/// Sets the bed size to the largest corner of the printable area, given as points such as "250x0".
+priv fn conf.set_bed(mut s: conf.Settings, e: conf.Entry) fails { conf.Unknown, conf.BadValue } {
+    let bx: f64 = 0.0
+    let by: f64 = 0.0
+    for i in 0..e.texts.len() {
+        let parts = e.texts[i].split("x")
+        if parts.len() != 2 { fail conf.BadValue { message: "printable_area point ${e.texts[i]} is not written as XxY." } }
+        let .Some(x) = parse_num(parts[0].clone()) else { fail conf.BadValue { message: "printable_area point ${e.texts[i]} is not written as XxY." } }
+        let .Some(y) = parse_num(parts[1].clone()) else { fail conf.BadValue { message: "printable_area point ${e.texts[i]} is not written as XxY." } }
+        if x > bx { bx = x }
+        if y > by { by = y }
+    }
+    s.set("bed_size_x", fmt(bx))?
+    s.set("bed_size_y", fmt(by))?
+}
+
+/// The profile text of the settings: every key with its value, in the order of conf.keys(). A
+/// filament key lists one value per extruder when there is more than one. Reading the result back
+/// gives the same settings.
+pub fn conf.save_profile(s: conf.Settings) -> str {
+    let lines: Vec<str> = []
+    let n = s.filaments.len()
+    let names = key_names()
+    for i in 0..names.len() {
+        let key = names[i].clone()
+        let value = if n > 1 && is_filament_name(key) {
+            let parts: Vec<str> = []
+            for j in 0..n { parts.push(conf.encode(conf.Settings.get(s, "${key}[$j]") ?? "")) }
+            let joined = std.text.join(parts, ", ")
+            "[$joined]"
+        } else {
+            conf.encode(conf.Settings.get(s, key) ?? "")
+        }
+        lines.push("  ${conf.encode(key)}: $value")
+    }
+    let body = std.text.join(lines, ",\n")
+    "{\n$body\n}\n"
+}
+
+/// A text as a JSON string.
+priv fn conf.encode(t: str) -> str { std.json.encode(t) }

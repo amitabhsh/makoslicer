@@ -1,0 +1,5 @@
+namespace path
+
+test "a line's section is its box less the corners" {
+    assert (path.section(400, 200) - 0.0714159).abs() < 0.0001
+}

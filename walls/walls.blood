@@ -1,0 +1,418 @@
+/// Perimeters of one object on one layer: classic walls, thin walls, gap fill, overhang marking
+/// and fuzzy skin. Variable-width walls are in `arachne.blood`. `only_one_wall_top` and
+/// `extra_perimeters_on_overhangs` are left to the caller.
+namespace walls
+
+/// What one layer of one object gets: the lines to print, and the area left for infill.
+pub struct walls.Out { pub paths: Vec<path.Path>, pub inner: geom.Polys }
+
+/// The sizes that the walls of one layer are made with, all in micrometres.
+priv struct Plan {
+    outer: i64,
+    inner: i64,
+    /// Room that an outer and an inner line take: less than the width, as round sides overlap.
+    space_outer: i64,
+    space_inner: i64,
+    /// What a line's width exceeds its room by.
+    round: i64,
+    loops: u64,
+    /// Lines narrower than these are not printed.
+    min_thin: i64,
+    min_gap: i64,
+    thin: bool,
+}
+
+priv fn plan_of(layer: u64, height: i64, s: conf.Settings) -> Plan {
+    let first = layer == 0
+    let outer = std.num.max(conf.um(if first { s.initial_layer_line_width } else { s.outer_wall_line_width }), 50)
+    let inner = std.num.max(conf.um(if first { s.initial_layer_line_width } else { s.inner_wall_line_width }), 50)
+    let round = (std.num.max(height, 1).to_f64() * 0.21460183660255172).round().to_i64()
+    let arachne = s.wall_generator == .Arachne
+    let extra: u64 = if s.alternate_extra_wall && layer % 2 == 1 && s.wall_loops > 0 { 1 } else { 0 }
+    Plan {
+        outer,
+        inner,
+        space_outer: std.num.max(outer - round, outer / 4),
+        space_inner: std.num.max(inner - round, inner / 4),
+        round,
+        loops: std.num.min(s.wall_loops, 1000) + extra,
+        min_thin: std.num.max(conf.um(s.nozzle_diameter * 0.3), 40),
+        min_gap: std.num.max(inner / 4, 40),
+        thin: arachne || s.detect_thin_wall,
+    }
+}
+
+/// What one region gets. Classic walls are loops by depth, outermost depth first, with thin and
+/// gap lines in `lines`. `widths` holds the line width of each depth where it is not the usual one.
+/// Variable-width walls are all in `beads`, each with its depth.
+priv struct Region { levels: Vec<geom.Polys>, widths: Vec<i64> = [], lines: Vec<path.Path>, beads: Vec<Bead>, inner: geom.Polys }
+
+/// Makes the walls of `area`. `below` is the same object's outline one layer down, empty on the
+/// first layer. Paths come region by region, ordered by `wall_sequence`, gap fill last.
+pub fn walls.build(area: geom.Polys, below: geom.Polys, layer: u64, height: i64, s: conf.Settings) -> walls.Out {
+    let plan = plan_of(layer, height, s)
+    let clean = cleaned(area)
+    if plan.loops == 0 { return walls.Out { paths: [], inner: clean } }
+    let support = support_of(area, below, layer, s)
+    let paths: Vec<path.Path> = []
+    let inner: Vec<geom.Loop> = []
+    for island in geom.islands(clean) {
+        let r = region_walls(island, plan, s)
+        emit(island, r, plan, layer, mut support, s, mut paths)
+        for l in r.inner.loops { inner.push(l.clone()) }
+    }
+    // Loops of one width come straight from offsetting the outline; only lines that were
+    // measured or cut along the way hold points they can do without.
+    for i in 0..paths.len() {
+        if !paths[i].closed || !paths[i].widths.is_empty() { thin_path(mut paths[i], tolerance(s)) }
+    }
+    walls.Out { paths, inner: geom.Polys { loops: inner } }
+}
+
+/// `area` without points that the way between their neighbours passes within 4 µm of. One pass
+/// with a short look ahead, which is far cheaper than `simplified` and drops nearly as much.
+priv fn cleaned(area: geom.Polys) -> geom.Polys {
+    let loops: Vec<geom.Loop> = []
+    for l in area.loops {
+        let n = l.pts.len()
+        let pts: Vec<geom.Pt> = Vec.with_capacity(n)
+        let from: u64 = 0
+        while from < n {
+            pts.push(l.pts[from])
+            let to = from + 1
+            while to < from + 8 && to < n && close_by(l, from, to + 1) { to += 1 }
+            from = to
+        }
+        if pts.len() >= 3 { loops.push(geom.Loop { pts }) }
+    }
+    geom.Polys { loops }
+}
+
+/// Whether the points between `from` and `to` are all within 4 µm of the way between those two.
+priv fn close_by(l: geom.Loop, from: u64, to: u64) -> bool {
+    let n = l.pts.len()
+    let (a, b) = (l.pts[from], l.pts[to % n])
+    for i in from + 1..to { if geom.dist_to(a, b, l.pts[i]) > 4.0 { return false } }
+    true
+}
+
+/// How far what walls cover is grown before looking for gaps.
+priv const HAIR: i64 = 8
+
+/// How deep the centre line of wall `i` lies.
+priv fn centre_depth(i: u64, p: Plan, s: conf.Settings) -> i64 {
+    if i == 0 { return p.outer / 2 }
+    let apart = if s.precise_outer_wall { (p.outer + p.inner) / 2 } else { (p.space_outer + p.space_inner) / 2 }
+    p.outer / 2 + apart + (i - 1).to_i64() * p.space_inner
+}
+
+/// The walls of one region, the quickest way that gives the right answer for its shape.
+priv fn region_walls(island: geom.Polys, p: Plan, s: conf.Settings) -> Region {
+    let shape = shape_of(island)
+    if s.wall_generator != .Arachne { return classic_walls(island, shape, p, s) }
+    if !shape.sharp {
+        if thick_walls(island, shape, p, s, true) is .Some(r) { return r }
+        // The middle of a long side may face a junction, so a second place is tried.
+        for share in [0.5f64, 0.31] {
+            if even_walls(island, shape, width_at_longest_side(island, share, p), p, s) is .Some(r) { return r }
+        }
+    }
+    // The quick test also fails on small round features, so look properly before going on to
+    // variable widths: is anything narrower than two full sets of walls?
+    let last = p.loops - 1
+    let edge = centre_depth(last, p, s) + (if last == 0 { p.space_outer } else { p.space_inner }) / 2
+    let depth = edge + p.space_inner / 2
+    let deep = geom.offset(island, -depth, geom.MITER)
+    let grown = geom.offset(deep, depth + HAIR, geom.MITER)
+    if geom.diff(island, grown).without_small(0.02).is_empty() { return classic_walls(island, shape, p, s) }
+    variable_walls(island, deep, depth, p, s)
+}
+
+priv fn classic_walls(island: geom.Polys, shape: Shape, p: Plan, s: conf.Settings) -> Region {
+    if !shape.sharp && thick_walls(island, shape, p, s, false) is .Some(r) { return r }
+    shells(island, p, s)
+}
+
+/// For a region that is `t` wide all over, such as a square pillar or a grid of struts, and
+/// takes an even number of lines: the variable-width lines are then plain loops at the depths
+/// that the beading gives. `.None` when the region is not like that.
+priv fn even_walls(island: geom.Polys, shape: Shape, t: f64, p: Plan, s: conf.Settings) -> Option<Region> {
+    if p.loops == 0 || t <= 0.0 { return .None }
+    let b = beading_of(p, s)
+    let count = line_count(b, t)
+    if count < 2 || count % 2 != 0 { return .None }
+    // Nothing narrower than `t`, and as good as nothing wider.
+    let half = (t * 0.5).round().to_i64()
+    if !whole(island, shape, geom.offset(island, -(half - 8), geom.MITER), half - 8) { return .None }
+    if geom.offset(island, -(half + 40), geom.MITER).area_mm2() > 0.03 * shape.area { return .None }
+    let levels: Vec<geom.Polys> = []
+    let widths: Vec<i64> = []
+    let filled = 0.0
+    let last: i64 = 0
+    for k in 0..count / 2 {
+        let (depth, width) = place(b, k, count, t)
+        let loops = geom.offset(island, -depth.round().to_i64(), geom.MITER)
+        if loops.loops.len() != island.loops.len() { return .None }
+        for l in loops.loops { filled += l.length() * (width - b.round) / 1_000_000.0 }
+        last = width.round().to_i64()
+        widths.push(last)
+        levels.push(move loops)
+    }
+    let inner = geom.offset(levels[levels.len() - 1], -((last - p.round) / 2), geom.MITER)
+    let share = (filled + inner.area_mm2()) / shape.area
+    if share < 0.97 || share > 1.03 { return .None }
+    .Some(Region { levels, widths, lines: [], beads: [], inner })
+}
+
+/// Twice the radius of the largest circle that touches the outline's longest side at `share` of
+/// its length, or 0 when that is more than two full sets of walls.
+priv fn width_at_longest_side(island: geom.Polys, share: f64, p: Plan) -> f64 {
+    let (a, b): (geom.Pt, geom.Pt) = (geom.pt(0, 0), geom.pt(0, 0))
+    let longest: i64 = 0
+    for l in island.loops {
+        let n = l.pts.len()
+        for i in 0..n {
+            let d = geom.dist2(l.pts[i], l.pts[(i + 1) % n])
+            if d > longest {
+                longest = d
+                a = l.pts[i]
+                b = l.pts[(i + 1) % n]
+            }
+        }
+    }
+    if longest == 0 { return 0.0 }
+    let len = geom.dist(a, b)
+    let cap = (p.outer + 2 * p.inner).to_f64()
+    let near: Vec<u32> = []
+    let ball = rib_at(wall_of(island, std.num.max(p.outer, 200)), along(a, b, share), (a.y - b.y).to_f64() / len, (b.x - a.x).to_f64() / len, 0.0, cap, mut near)
+    if ball.r >= cap - 1.0 { 0.0 } else { 2.0 * ball.r }
+}
+
+/// The sums that say how large a shrunk outline is when no part of it vanishes on the way:
+/// area - length * d + turns * d², and whether a corner is sharper than 60 degrees.
+@derive(Copy)
+priv struct Shape { area: f64, length: f64, turns: f64, sharp: bool }
+
+priv fn shape_of(p: geom.Polys) -> Shape {
+    let shape = Shape { area: p.area_mm2(), length: 0.0, turns: 0.0, sharp: false }
+    for l in p.loops {
+        let n = l.pts.len()
+        let (a, b) = (l.pts[n - 1], l.pts[0])
+        let len0 = geom.dist(a, b)
+        let (x0, y0) = ((b.x - a.x).to_f64() / len0, (b.y - a.y).to_f64() / len0)
+        for i in 0..n {
+            let (q, r) = (l.pts[i], l.pts[(i + 1) % n])
+            let len = geom.dist(q, r)
+            if len == 0.0 { continue }
+            let (x1, y1) = ((r.x - q.x).to_f64() / len, (r.y - q.y).to_f64() / len)
+            let dot = x0 * x1 + y0 * y1
+            let turn = x0 * y1 - y0 * x1
+            // The tangent of half the turn.
+            shape.turns += turn / (1.0 + dot).max(0.000001)
+            if turn > 0.0 && dot < -0.5001 { shape.sharp = true }
+            shape.length += len / 1000.0
+            x0 = x1
+            y0 = y1
+        }
+    }
+    shape
+}
+
+/// Whether `deep`, the outline shrunk by `d`, has lost nothing to narrow places.
+priv fn whole(island: geom.Polys, shape: Shape, deep: geom.Polys, d: i64) -> bool {
+    if deep.loops.len() != island.loops.len() { return false }
+    let mm = d.to_f64() / 1000.0
+    let expected = shape.area - shape.length * mm + shape.turns * mm * mm
+    (deep.area_mm2() - expected).abs() < 0.02 + shape.length * 0.0004
+}
+
+/// Classic walls for a region that is wide everywhere, where each loop is just the one before,
+/// shrunk, and there are no gaps. `.None` when the region turns out not to be.
+priv fn thick_walls(island: geom.Polys, shape: Shape, p: Plan, s: conf.Settings, probe: bool) -> Option<Region> {
+    let levels: Vec<geom.Polys> = []
+    let left = island.clone()
+    let depth: i64 = 0
+    for i in 0..p.loops {
+        let centre = geom.offset(left, depth - centre_depth(i, p, s), geom.MITER)
+        if centre.loops.len() != island.loops.len() { return .None }
+        let space = if i == 0 { p.space_outer } else { p.space_inner }
+        depth = centre_depth(i, p, s) + space / 2
+        left = geom.offset(centre, -(space / 2), geom.MITER)
+        levels.push(move centre)
+    }
+    if probe {
+        // Variable widths also take a slot too narrow for infill, so look one half line deeper.
+        let more = p.space_inner / 2
+        if !whole(island, shape, geom.offset(left, -more, geom.MITER), depth + more) { return .None }
+    } else if !whole(island, shape, left, depth) {
+        return .None
+    }
+    .Some(Region { levels, lines: [], beads: [], inner: left })
+}
+
+/// Shrinks one region wall by wall and fills what the walls leave open.
+priv fn shells(island: geom.Polys, p: Plan, s: conf.Settings) -> Region {
+    let levels: Vec<geom.Polys> = []
+    let lines: Vec<path.Path> = []
+    let left = island.clone()
+    let depth: i64 = 0
+    for i in 0..p.loops {
+        let space = if i == 0 { p.space_outer } else { p.space_inner }
+        let deep = centre_depth(i, p, s)
+        // Parts too narrow for two sides of this wall disappear by shrinking further and
+        // growing back.
+        let slack = space * 2 / 5
+        let core = geom.offset(left, -(deep - depth + slack), geom.MITER)
+        let centre = geom.offset(core, slack, geom.MITER)
+        let reach = if i == 0 { p.outer / 2 } else { deep - depth }
+        // A little more than the line covers, so that rounding leaves no hairline gaps.
+        let covered = geom.offset(centre, std.num.min(reach, space) + HAIR, geom.MITER)
+        if i > 0 || p.thin { fill_gaps(left, covered, p, i == 0, mut lines) }
+        if centre.is_empty() {
+            left = geom.Polys.none()
+            break
+        }
+        left = geom.offset(centre, -(space / 2), geom.MITER)
+        depth = deep + space / 2
+        levels.push(move centre)
+        if left.is_empty() { break }
+    }
+    Region { levels, lines, beads: [], inner: left }
+}
+
+/// Adds lines along the middle of what `room` has and `covered` lacks. With `thin` these are
+/// parts of the model that no wall fits, printed as outer walls of their own width.
+priv fn fill_gaps(room: geom.Polys, covered: geom.Polys, p: Plan, thin: bool, mut out: Vec<path.Path>) {
+    let least = if thin { p.min_thin } else { p.min_gap }
+    // A quick way out: nothing to fill when the areas are as good as equal.
+    let tiny = least.to_f64() * p.inner.to_f64() / 1_000_000.0
+    if !covered.is_empty() {
+        // `covered` was grown by `HAIR`, which the difference of the areas has to give back.
+        let grown = 0.0
+        for l in covered.loops { grown += l.length() }
+        if room.area_mm2() - covered.area_mm2() + grown * HAIR.to_f64() / 1_000_000.0 < tiny * 0.5 { return }
+    }
+    let gaps = geom.diff(room, covered)
+    for g in geom.islands(gaps) {
+        let size = g.area_mm2()
+        let around = 0.0
+        for l in g.loops { around += l.length() }
+        // Mean width: twice the area over the outline's length.
+        if size < tiny * 0.5 || size * 2_000_000.0 < around * least.to_f64() * 0.6 { continue }
+        let extra = if thin { 0 } else { p.round + 2 * HAIR }
+        let limits = Limits {
+            least,
+            most: p.inner * 9 / 5,
+            extra,
+            shortest: if thin { p.outer } else { p.inner },
+            role: if thin { .OuterWall } else { .GapFill },
+        }
+        middle_lines(g, std.num.max(p.inner * 2, 600), limits, mut out)
+    }
+}
+
+/// Puts one region's loops in printing order: hole by hole and then the outline, the depths of
+/// each in the order that `wall_sequence` asks for, and the region's thin and gap lines last.
+priv fn emit(island: geom.Polys, r: Region, p: Plan, layer: u64, mut support: Support, s: conf.Settings, mut out: Vec<path.Path>) {
+    let order = depth_order(r.levels.len(), s.wall_sequence)
+    let owner: Vec<Vec<u64>> = []
+    for level in r.levels { owner.push([nearest_loop(island, l.pts[0]) for l in level.loops]) }
+    let n = island.loops.len()
+    let fuzz = if s.fuzzy_skin == .None { geom.Strips.new(geom.Polys.none()) } else { geom.Strips.new(island) }
+    for k in 0..n {
+        // Holes first: the outline is the island's first loop.
+        let home = if k + 1 == n { 0 } else { k + 1 }
+        for d in order {
+            let level = r.levels[d]
+            for j in 0..level.loops.len() {
+                if owner[d][j] != home { continue }
+                let width = if !r.widths.is_empty() { r.widths[d] } else if d == 0 { p.outer } else { p.inner }
+                let role: path.Role = if d == 0 { .OuterWall } else { .InnerWall }
+                let pts = level.loops[j].pts.clone()
+                if s.fuzzy_skin == .All || (s.fuzzy_skin == .External && d == 0) {
+                    let sides: Vec<u64> = []
+                    pts = fuzzed(pts, true, fuzz, layer, std.num.min(conf.um(s.fuzzy_skin_thickness), width), conf.um(s.fuzzy_skin_point_distance), mut sides)
+                }
+                mark_overhangs(Stroke { pts, widths: [], width, closed: true }, role, d == 0, mut support, mut out)
+            }
+        }
+    }
+    for l in r.lines { out.push(path.Path { pts: l.pts.clone(), widths: l.widths.clone(), role: l.role, width: l.width, closed: l.closed }) }
+    put_beads(r.beads, fuzz, layer, s, mut support, mut out)
+}
+
+/// Which depth is printed first: 0 is the outer wall.
+priv fn depth_order(n: u64, seq: conf.WallOrder) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match seq {
+        .OuterInner => { for d in 0..n { out.push(d) } },
+        .InnerOuter => { for d in 0..n { out.push(n - 1 - d) } },
+        .InnerOuterInner => {
+            if n > 2 { for d in 0..n - 2 { out.push(n - 1 - d) } }
+            if n > 0 { out.push(0) }
+            if n > 1 { out.push(1) }
+        },
+    }
+    out
+}
+
+/// The loop of the region's outline that `at` is closest to.
+priv fn nearest_loop(island: geom.Polys, at: geom.Pt) -> u64 {
+    if island.loops.len() < 2 { return 0 }
+    let (best, far): (u64, f64) = (0, 1.0e30)
+    for i in 0..island.loops.len() {
+        let pts = island.loops[i].pts.view_of()
+        let a = pts[pts.len() - 1]
+        for b in pts {
+            let d = geom.dist_to(a, b, at)
+            if d < far {
+                far = d
+                best = i
+            }
+            a = b
+        }
+    }
+    best
+}
+
+/// How far a point may move when a path is thinned, in micrometres.
+priv fn tolerance(s: conf.Settings) -> f64 { (s.resolution * 1000.0).max(1.0) }
+
+/// Drops the points that the line can do without: within `tol` of where it runs and 5 µm of how
+/// wide it is there. A width that is the same all along is given once.
+priv fn thin_path(mut q: path.Path, tol: f64) {
+    let n = q.pts.len()
+    if n < 3 { return }
+    let flat = q.widths.is_empty()
+    let part: Vec<Node> = Vec.with_capacity(n + 1)
+    let (low, high): (i64, i64) = (std.i64.MAX, std.i64.MIN)
+    for i in 0..n {
+        let w = if flat { q.width } else { q.widths[i] }
+        low = std.num.min(low, w)
+        high = std.num.max(high, w)
+        part.push(Node { at: q.pts[i], thick: w })
+    }
+    let even = high - low <= 5
+    if q.closed {
+        // Begin at the point farthest from the first, which is a corner for sure, and keep it
+        // and the point farthest from it.
+        let far: u64 = 0
+        for i in 1..n { if geom.dist2(part[i].at, part[0].at) > geom.dist2(part[far].at, part[0].at) { far = i } }
+        let ring: Vec<Node> = Vec.with_capacity(n + 1)
+        for i in 0..=n { ring.push(part[(far + i) % n]) }
+        let other: u64 = 0
+        for i in 1..n { if geom.dist2(ring[i].at, ring[0].at) > geom.dist2(ring[other].at, ring[0].at) { other = i } }
+        part = thinned(ring.view_of()[0..other + 1], tol)
+        let back = thinned(ring.view_of()[other..n + 1], tol)
+        for i in 1..back.len() - 1 { part.push(back[i]) }
+    } else {
+        part = thinned(part.view_of(), tol)
+    }
+    q.pts = [z.at for z in part]
+    if even {
+        q.widths = []
+        if !flat { q.width = (low + high) / 2 }
+    } else {
+        q.widths = [z.thick for z in part]
+    }
+}

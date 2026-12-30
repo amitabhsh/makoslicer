@@ -1,0 +1,55 @@
+namespace infill
+
+priv fn block(size: i64) -> geom.Polys {
+    geom.Polys { loops: [geom.Loop { pts: [geom.pt(0, 0), geom.pt(size, 0), geom.pt(size, size), geom.pt(0, size)] }] }
+}
+
+/// 60 layers of a 40 mm square with a roof over the last one.
+priv fn grown() -> Vec<Vec<geom.Line>> {
+    let areas: Vec<geom.Polys> = []
+    let tops: Vec<geom.Polys> = []
+    for i in 0..60 {
+        areas.push(block(40000))
+        tops.push(if i == 59 { block(40000) } else { geom.Polys.none() })
+    }
+    infill.lightning(areas.view_of(), tops.view_of(), 420, conf.Settings.default())
+}
+
+priv fn length_of(lines: [geom.Line]) -> f64 {
+    let sum = 0.0
+    for l in lines { sum += l.length() }
+    sum
+}
+
+/// How far `p` is from the walls of the 40 mm square or from a line.
+priv fn rest(lines: [geom.Line], p: geom.Pt) -> f64 {
+    let far = std.num.min(std.num.min(p.x, 40000 - p.x), std.num.min(p.y, 40000 - p.y)).to_f64()
+    for l in lines { far = far.min(geom.dist_to(l.pts[0], l.pts[1], p)) }
+    far
+}
+
+test "lightning trees shrink downward and stay inside" {
+    let out = grown()
+    assert out.len() == 60
+    assert !out[59].is_empty()
+    for i in 1..60 { assert length_of(out[i - 1].view_of()) <= length_of(out[i].view_of()) + 1.0 }
+    assert length_of(out[0].view_of()) < 0.5 * length_of(out[59].view_of())
+    let around = geom.offset(block(40000), 2, geom.MITER)
+    for layer in out { for l in layer { for p in l.pts { assert around.contains(p) } } }
+}
+
+test "lightning holds the roof and every branch has something under it" {
+    let out = grown()
+    // Every point of the roof is within one tip distance (420 / 0.15 = 2800) of a support.
+    for x in 1i64..40 { for y in 1i64..40 { assert rest(out[59].view_of(), geom.pt(x * 1000, y * 1000)) <= 2800.0 } }
+    // Each end of a branch is within one layer height of what is below.
+    for i in 1..60 {
+        for l in out[i] { for p in l.pts { assert rest(out[i - 1].view_of(), p) <= 203.0 } }
+    }
+}
+
+test "lightning without anything to hold up is empty" {
+    let none = [geom.Polys.none(), geom.Polys.none()]
+    let out = infill.lightning([block(10000), block(10000)], none, 420, conf.Settings.default())
+    assert out.len() == 2 && out[0].is_empty() && out[1].is_empty()
+}

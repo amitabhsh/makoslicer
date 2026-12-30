@@ -1,0 +1,232 @@
+namespace calib
+
+/// The settings of the default print.
+priv fn calib_default() -> conf.Settings { conf.Settings.default() }
+
+/// The object of a test, which must be the only one.
+priv fn calib_only(t: calib.Test) -> model.Object {
+    assert t.scene.objects.len() == 1
+    t.scene.objects[0].clone()
+}
+
+test "the kinds have distinct names and one help line each" {
+    let ks = calib.kinds()
+    assert ks.len() == 6
+    for i in 0..ks.len() {
+        assert ks[i].2.len() > 40
+        for j in 0..i { assert ks[i].0 != ks[j].0 }
+    }
+}
+
+test "every kind with its default range makes closed objects that stand on the plate" {
+    let plans: Vec<(calib.Kind, f64, f64, f64)> = [
+        (calib.Kind.Temperature, 230.0, 190.0, 5.0),
+        (calib.Kind.FlowRate, 0.90, 1.10, 0.05),
+        (calib.Kind.PressureAdvance, 0.0, 0.08, 0.005),
+        (calib.Kind.MaxFlow, 5.0, 25.0, 1.0),
+        (calib.Kind.Retraction, 0.0, 2.0, 0.25),
+        (calib.Kind.Tolerance, 0.05, 0.40, 0.05),
+    ]
+    for p in plans {
+        let s = calib_default()
+        let t = calib.make(p.0, mut s, p.1, p.2, p.3)?
+        assert t.scene.objects.len() > 0
+        for o in t.scene.objects {
+            assert o.mesh.open_edges() == 0
+            assert o.mesh.volume() > 0.0
+            assert o.mesh.bounds().min.z.abs() < 0.001
+        }
+    }
+}
+
+test "the temperature tower has one block per value, each 10 mm, with its temperature at its bottom" {
+    let s = calib_default()
+    let t = calib.make(calib.Kind.Temperature, mut s, 230.0, 190.0, 5.0)?
+    assert t.steps.len() == 9
+    for i in 0..9 {
+        assert t.steps[i].z == 10000 * i.to_i64()
+    }
+    assert t.steps[0].gcode == "M104 S230\n"
+    assert t.steps[1].gcode == "M104 S225\n"
+    assert t.steps[8].gcode == "M104 S190\n"
+    assert t.steps[8].label == "190 C"
+    assert !s.enable_support
+    assert s.skirt_loops == 0
+    let o = calib_only(t)
+    assert o.mesh.open_edges() == 0
+    // The profile is the column (10 mm wide, 90 mm high) plus 20.5 mm² per block, extruded 10 mm.
+    assert (o.mesh.volume() - (900.0 + 9.0 * 20.5) * 10.0).abs() < 1.0
+    assert (o.mesh.bounds().max.z - 90.0).abs() < 0.001
+}
+
+test "a temperature range that rises gives its values in rising order" {
+    let s = calib_default()
+    let t = calib.make(calib.Kind.Temperature, mut s, 190.0, 230.0, 10.0)?
+    assert t.steps.len() == 5
+    assert t.steps[0].gcode == "M104 S190\n"
+    assert t.steps[4].gcode == "M104 S230\n"
+}
+
+test "a flow ratio plate is 30 by 30 by 1.2 mm, with its ratio on the object and a solid infill on the print" {
+    let s = calib_default()
+    let t = calib.make(calib.Kind.FlowRate, mut s, 0.90, 1.10, 0.05)?
+    assert t.scene.objects.len() == 5
+    assert t.steps.len() == 0
+    assert s.sparse_infill_density == 1.0
+    for o in t.scene.objects {
+        assert o.mesh.open_edges() == 0
+        assert (o.mesh.volume() - 1080.0).abs() < 1.0e-2
+        assert o.settings.len() == 1
+    }
+    assert t.scene.objects[0].settings[0] == ("print_flow_ratio", "0.90")
+    assert t.scene.objects[4].settings[0] == ("print_flow_ratio", "1.10")
+}
+
+test "the pressure advance tower changes its value every 5 mm, in Marlin words" {
+    let s = calib_default()
+    let t = calib.make(calib.Kind.PressureAdvance, mut s, 0.0, 0.08, 0.005)?
+    assert t.steps.len() == 17
+    assert t.steps[0].z == 0
+    assert t.steps[1].z == 5000
+    assert t.steps[0].gcode == "M900 K0.000\n"
+    assert t.steps[1].gcode == "M900 K0.005\n"
+    assert t.steps[16].gcode == "M900 K0.080\n"
+    assert t.steps[16].z == 80000
+    assert (calib_only(t).mesh.bounds().max.z - 85.0).abs() < 0.001
+}
+
+test "the pressure advance command follows the printer flavor" {
+    let klipper = conf.Settings { gcode_flavor: .Klipper, ..calib_default() }
+    let k = calib.make(calib.Kind.PressureAdvance, mut klipper, 0.0, 0.08, 0.005)?
+    assert k.steps[2].gcode == "SET_PRESSURE_ADVANCE ADVANCE=0.010\n"
+    let reprap = conf.Settings { gcode_flavor: .RepRap, ..calib_default() }
+    let r = calib.make(calib.Kind.PressureAdvance, mut reprap, 0.0, 0.08, 0.005)?
+    assert r.steps[3].gcode == "M572 D0 S0.015\n"
+}
+
+test "bambu printers are refused for pressure advance steps" {
+    let bambu = conf.Settings { gcode_flavor: .Bambu, ..calib_default() }
+    let refused = try { calib.make(calib.Kind.PressureAdvance, mut bambu, 0.0, 0.08, 0.005)?; false } catch { calib.Bad { .. } => true }
+    assert refused
+}
+
+test "the maximum flow steps set the feedrate factor from line width, layer height and wall speed" {
+    let s = calib_default()
+    let t = calib.make(calib.Kind.MaxFlow, mut s, 5.0, 25.0, 1.0)?
+    assert t.steps.len() == 21
+    // 0.42 mm × 0.2 mm × 120 mm/s is 10.08 mm³/s at 100 %.
+    assert t.steps[0].gcode == "M220 S50\n"
+    assert t.steps[20].gcode == "M220 S248\n"
+    assert t.steps[20].z == 100000
+    assert s.spiral_mode
+    assert s.wall_loops == 1
+    assert s.sparse_infill_density == 0.0
+    assert s.top_shell_layers == 0
+    let o = calib_only(t)
+    assert o.mesh.open_edges() == 0
+    assert o.settings.len() == 0
+    assert (o.mesh.volume() - 184.0 * 5.0 * 21.0).abs() < 0.01 * 184.0 * 5.0 * 21.0
+}
+
+test "the retraction tower is one object of two posts on a base, with a retraction length every 4 mm" {
+    let s = calib_default()
+    let t = calib.make(calib.Kind.Retraction, mut s, 0.0, 2.0, 0.25)?
+    assert t.steps.len() == 9
+    assert t.steps[0].z == 0
+    assert t.steps[1].z == 4000
+    assert t.steps[0].retraction == 0.0
+    assert t.steps[8].z == 32000
+    assert t.steps[8].retraction == 2.0
+    let o = calib_only(t)
+    assert o.mesh.open_edges() == 0
+    // Base 68 by 8 by 1 mm, and two posts of 36 mm; the overlap is counted in both shells.
+    assert (o.mesh.volume() - (544.0 + 2.0 * 28.093 * 36.0)).abs() < 0.5
+    assert (o.mesh.bounds().max.z - 36.0).abs() < 0.001
+}
+
+test "each tolerance gap has a plate with a hole and a pin that fits the hole" {
+    let s = calib_default()
+    let t = calib.make(calib.Kind.Tolerance, mut s, 0.05, 0.40, 0.05)?
+    assert t.scene.objects.len() == 16
+    for i in 0..8 {
+        let g = 0.05 * (i + 1).to_f64()
+        let plate = t.scene.objects[2 * i].mesh
+        let pin = t.scene.objects[2 * i + 1].mesh
+        assert plate.open_edges() == 0
+        assert pin.open_edges() == 0
+        assert (pin.volume() - 780.36).abs() < 0.5
+        assert (plate.volume() - (solid_poly_area(10.0, 64) - solid_poly_area(5.0 + g / 2.0, 32)) * 4.0).abs() < 0.1
+    }
+}
+
+test "apply puts each step before the first layer whose top is above its height" {
+    let layers: Vec<path.Layer> = []
+    for i in 0..6 {
+        layers.push(path.Layer { slab: path.Slab { bottom: 200 * i.to_i64(), top: 200 * (i.to_i64() + 1) }, paths: [], outline: geom.Polys.none() })
+    }
+    let plan = path.Plan { layers, objects: [] }
+    let steps = [
+        calib.Step { z: 0, gcode: "A\n", label: "a" },
+        calib.Step { z: 400, gcode: "B\n", label: "b" },
+        calib.Step { z: 1000, gcode: "C\n", label: "c" },
+        calib.Step { z: 1200, gcode: "D\n", label: "d" },
+    ]
+    calib.apply(mut plan, steps)
+    assert plan.layers[0].before == "A\n"
+    assert plan.layers[1].before == ""
+    assert plan.layers[2].before == "B\n"
+    assert plan.layers[4].before == ""
+    assert plan.layers[5].before == "C\n"
+}
+
+test "apply sets the retraction of every layer from a step up to the next one" {
+    let layers: Vec<path.Layer> = []
+    for i in 0..6 {
+        layers.push(path.Layer { slab: path.Slab { bottom: 200 * i.to_i64(), top: 200 * (i.to_i64() + 1) }, paths: [], outline: geom.Polys.none() })
+    }
+    let plan = path.Plan { layers, objects: [] }
+    let steps = [
+        calib.Step { z: 0, gcode: "", label: "a", retraction: 0.5 },
+        calib.Step { z: 400, gcode: "", label: "b", retraction: 1.0 },
+        calib.Step { z: 1000, gcode: "", label: "c" },
+    ]
+    calib.apply(mut plan, steps)
+    assert plan.layers[0].retraction == 0.5
+    assert plan.layers[1].retraction == 0.5
+    assert plan.layers[2].retraction == 1.0
+    assert plan.layers[4].retraction == 1.0
+    assert plan.layers[5].retraction == 1.0
+}
+
+test "steps without a retraction leave the layers' retraction alone" {
+    let layers: Vec<path.Layer> = []
+    layers.push(path.Layer { slab: path.Slab { bottom: 0, top: 200 }, paths: [], outline: geom.Polys.none() })
+    let plan = path.Plan { layers, objects: [] }
+    calib.apply(mut plan, [calib.Step { z: 0, gcode: "A\n", label: "a" }])
+    assert plan.layers[0].retraction < 0.0
+}
+
+test "ranges outside the limits, off the steps or of the wrong size are refused" {
+    let s = calib_default()
+    let step_zero = try { calib.make(calib.Kind.Temperature, mut s, 230.0, 190.0, 0.0)?; false } catch { calib.Bad { .. } => true }
+    assert step_zero
+    let too_hot = try { calib.make(calib.Kind.Temperature, mut s, 400.0, 390.0, 5.0)?; false } catch { calib.Bad { .. } => true }
+    assert too_hot
+    let off_step = try { calib.make(calib.Kind.Temperature, mut s, 230.0, 191.0, 5.0)?; false } catch { calib.Bad { .. } => true }
+    assert off_step
+    let one_value = try { calib.make(calib.Kind.Temperature, mut s, 230.0, 230.0, 5.0)?; false } catch { calib.Bad { .. } => true }
+    assert one_value
+    let too_many = try { calib.make(calib.Kind.MaxFlow, mut s, 1.0, 60.0, 1.0)?; false } catch { calib.Bad { .. } => true }
+    assert too_many
+}
+
+test "the flow ratio on each object is a setting the settings accept" {
+    let s = calib_default()
+    let t = calib.make(calib.Kind.FlowRate, mut s, 0.90, 1.10, 0.05)?
+    for o in t.scene.objects {
+        for kv in o.settings {
+            let check = calib_default()
+            check.set(kv.0, kv.1)?
+        }
+    }
+}

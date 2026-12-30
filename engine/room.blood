@@ -1,0 +1,79 @@
+/// Finding a place for the prime tower where nothing else is printed.
+namespace engine
+
+/// Steps between the places that are tried.
+priv const STEP: i64 = 5000
+/// Free space kept around the tower.
+priv const GAP: i64 = 1000
+
+/// The settings with the tower where the user put it, or else at the nearest free place.
+priv fn place_tower(plan: path.Plan, s: conf.Settings) -> conf.Settings fails { engine.Refused } {
+    let own = s.clone()
+    let foot = geom.bounds(tower.footprint(plan, s))
+    if foot.is_empty() { return own }
+    let (w, d) = (conf.um(s.bed_size_x), conf.um(s.bed_size_y))
+    if foot.max.x - foot.min.x > w || foot.max.y - foot.min.y > d { fail engine.Refused { why: "The prime tower is larger than the bed. Lower the prime volume." } }
+    if inside(foot, w, d) && is_free(plan, foot) { return own }
+    let best: Option<geom.Pt> = .None
+    let least: f64 = 1.0e30
+    let y: i64 = 0
+    while y + foot.max.y - foot.min.y <= d {
+        let x: i64 = 0
+        while x + foot.max.x - foot.min.x <= w {
+            let by = geom.pt(x - foot.min.x, y - foot.min.y)
+            let far = geom.dist(geom.pt(0, 0), by)
+            if far < least && is_free(plan, shifted(foot, by)) {
+                least = far
+                best = .Some(by)
+            }
+            x += STEP
+        }
+        y += STEP
+    }
+    let .Some(by) = best else { fail engine.Refused { why: "There is no room on the bed for the prime tower. Leave more space beside the model, or turn the tower off." } }
+    own.wipe_tower_x += by.x.to_f64() / 1000.0
+    own.wipe_tower_y += by.y.to_f64() / 1000.0
+    own
+}
+
+priv fn inside(b: geom.Box, w: i64, d: i64) -> bool { b.min.x >= 0 && b.min.y >= 0 && b.max.x <= w && b.max.y <= d }
+
+priv fn shifted(b: geom.Box, by: geom.Pt) -> geom.Box {
+    geom.Box.none().with(geom.pt(b.min.x + by.x, b.min.y + by.y)).with(geom.pt(b.max.x + by.x, b.max.y + by.y))
+}
+
+/// Whether nothing of the plan is printed in `b`, on any layer.
+priv fn is_free(plan: path.Plan, b: geom.Box) -> bool {
+    let room = geom.Box.none().with(geom.pt(b.min.x - GAP, b.min.y - GAP)).with(geom.pt(b.max.x + GAP, b.max.y + GAP))
+    let area = geom.Polys { loops: [geom.Loop { pts: [room.min, geom.pt(room.max.x, room.min.y), room.max, geom.pt(room.min.x, room.max.y)] }] }
+    for i in 0..plan.layers.len() {
+        let l = plan.layers[i]
+        // Straight parts have the same outline on many layers.
+        if (i == 0 || l.outline != plan.layers[i - 1].outline) && meets(geom.bounds(l.outline), room) && !geom.intersect(l.outline, area).is_empty() { return false }
+        for k in 0..l.paths.len() {
+            if of_model(l, k) { continue }
+            let pts = l.paths[k].pts.view_of()
+            for j in 1..pts.len() { if crosses(pts[j - 1], pts[j], room) { return false } }
+            if l.paths[k].closed && pts.len() > 1 && crosses(pts[pts.len() - 1], pts[0], room) { return false }
+        }
+    }
+    true
+}
+
+priv fn meets(a: geom.Box, b: geom.Box) -> bool {
+    !a.is_empty() && a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
+}
+
+/// Whether the segment from `p` to `q` touches the box.
+priv fn crosses(p: geom.Pt, q: geom.Pt, b: geom.Box) -> bool {
+    if (p.x < b.min.x && q.x < b.min.x) || (p.x > b.max.x && q.x > b.max.x) || (p.y < b.min.y && q.y < b.min.y) || (p.y > b.max.y && q.y > b.max.y) { return false }
+    // The box is clear of the segment's line when all its corners are on one side.
+    let corners: [geom.Pt; 4] = [b.min, geom.pt(b.max.x, b.min.y), b.max, geom.pt(b.min.x, b.max.y)]
+    let (left, right) = (false, false)
+    for c in corners {
+        let side = (q.x - p.x) * (c.y - p.y) - (q.y - p.y) * (c.x - p.x)
+        if side >= 0 { left = true }
+        if side <= 0 { right = true }
+    }
+    left && right
+}

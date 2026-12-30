@@ -1,0 +1,537 @@
+namespace gcode
+
+priv fn line(pts: [(i64, i64)], role: path.Role, closed: bool) -> path.Path {
+    let v: Vec<geom.Pt> = []
+    for p in pts { v.push(geom.pt(p.0, p.1)) }
+    path.Path { pts: v, role, width: 420, closed }
+}
+
+priv fn square(x: i64, y: i64, side: i64) -> path.Path {
+    line([(x, y), (x + side, y), (x + side, y + side), (x, y + side)], .OuterWall, true)
+}
+
+priv fn layer(i: u64, move paths: Vec<path.Path>) -> path.Layer {
+    let z = i.to_i64() * 200
+    path.Layer { slab: path.Slab { bottom: z, top: z + 200 }, paths, outline: geom.Polys.none() }
+}
+
+priv fn plan_of(move layers: Vec<path.Layer>) -> path.Plan { path.Plan { layers, objects: [] } }
+
+priv fn text_of(plan: path.Plan, s: conf.Settings) -> str {
+    let out = ""
+    provide { std.tasks.Tasks.Deterministic } { out = std.text.from_utf8_slice(gcode.write(plan, s).text) ?? "" }
+    out
+}
+
+priv fn stats_of(plan: path.Plan, s: conf.Settings) -> gcode.Stats {
+    provide { std.tasks.Tasks.Deterministic } { return gcode.write(plan, s).stats }
+}
+
+priv fn ordered(mut plan: path.Plan, s: conf.Settings) {
+    provide { std.tasks.Tasks.Deterministic } { gcode.order(mut plan, s) }
+}
+
+/// No slowing down and no start or end text, so that only the print moves are in the file.
+priv fn plain() -> conf.Settings {
+    let s = conf.Settings.default()
+    s.filaments[0].slow_down_layer_time = 0.0
+    s.machine_start_gcode = ""
+    s.machine_end_gcode = ""
+    s
+}
+
+/// The number after `letter` in a line of G-code.
+priv fn word(l: str, letter: str) -> Option<f64> {
+    for w in l.split(" ") {
+        if w.starts_with(letter) { return (try std.num.parse_f64(w[1..])).ok() }
+    }
+    .None
+}
+
+/// One movement read back from the file.
+priv struct Read { x0: f64, y0: f64, z0: f64, x: f64, y: f64, z: f64, e: f64, code: u64, i: f64, j: f64 }
+
+priv fn read_moves(text: str) -> Vec<Read> {
+    let out: Vec<Read> = []
+    let (x, y, z, at): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let absolute = false
+    for l in text.lines() {
+        if l == "M82" { absolute = true }
+        let code: u64 = if l.starts_with("G1 ") { 1 } else if l.starts_with("G2 ") { 2 } else if l.starts_with("G3 ") { 3 } else { continue }
+        let (nx, ny, nz) = (word(l, "X") ?? x, word(l, "Y") ?? y, word(l, "Z") ?? z)
+        let e = 0.0
+        if word(l, "E") is .Some(v) {
+            e = if absolute { v - at } else { v }
+            if absolute { at = v }
+        }
+        out.push(Read { x0: x, y0: y, z0: z, x: nx, y: ny, z: nz, e, code, i: word(l, "I") ?? 0.0, j: word(l, "J") ?? 0.0 })
+        x = nx
+        y = ny
+        z = nz
+    }
+    out
+}
+
+priv fn extrusions(move moves: Vec<Read>) -> Vec<Read> {
+    let out: Vec<Read> = []
+    for m in move moves { if m.e > 0.0 && (m.x != m.x0 || m.y != m.y0) { out.push(move m) } }
+    out
+}
+
+priv fn filament_for(width: i64, mm: f64) -> f64 {
+    path.section(width, 200) * mm * 0.98 / (0.7853981633974483 * 1.75 * 1.75)
+}
+
+test "a 100 mm line has exactly the right filament" {
+    let plan = plan_of([layer(0, [line([(10000, 10000), (110000, 10000)], .OuterWall, false)])])
+    let e = extrusions(read_moves(text_of(plan, plain())))
+    assert e.len() == 1
+    assert (e[0].e - filament_for(420, 100.0)).abs() <= 0.000005
+    let stats = stats_of(plan, plain())
+    assert (stats.filament_mm[0] - filament_for(420, 100.0)).abs() < 0.00001
+    assert (stats.filament_g[0] - stats.filament_mm[0] * 2.405281875 * 1.24 / 1000.0).abs() < 0.000001
+}
+
+test "a closed square comes back to its start less the seam gap" {
+    let plan = plan_of([layer(0, [square(10000, 10000, 20000)])])
+    let e = extrusions(read_moves(text_of(plan, plain())))
+    assert e.len() == 4
+    let (dx, dy) = (e[3].x - e[0].x0, e[3].y - e[0].y0)
+    assert ((dx * dx + dy * dy).sqrt() - 0.04).abs() < 0.0015
+    let sum = 0.0
+    for m in e { sum += m.e }
+    assert (sum - filament_for(420, 79.96)).abs() < 0.00002
+}
+
+priv fn several_layers() -> path.Plan {
+    let layers: Vec<path.Layer> = []
+    for i in 0..5 {
+        layers.push(layer(i, [square(10000, 10000, 20000), line([(60000, 60000), (90000, 61000), (60000, 62000)], .SparseFill, false)]))
+    }
+    plan_of(layers)
+}
+
+test "absolute and relative filament counts agree" {
+    let s = plain()
+    let rel = read_moves(text_of(several_layers(), s))
+    s.use_relative_e_distances = false
+    let abs = read_moves(text_of(several_layers(), s))
+    assert rel.len() == abs.len()
+    let (a, b): (f64, f64) = (0.0, 0.0)
+    for i in 0..rel.len() {
+        a += rel[i].e
+        b += abs[i].e
+        assert (a - b).abs() < 0.000001
+    }
+    assert a > 1.0
+}
+
+test "every retraction is paired with an unretraction of the same length" {
+    let s = plain()
+    s.z_hop_types = .Spiral
+    let held: f64 = 0.0
+    let pulls: u64 = 0
+    for m in read_moves(text_of(several_layers(), s)) {
+        let printing = m.e > 0.0 && (m.x != m.x0 || m.y != m.y0)
+        if printing {
+            assert held.abs() < 0.00002
+            continue
+        }
+        if m.e != 0.0 {
+            if held.abs() < 0.00002 { pulls += 1 }
+            held += m.e
+            assert held > -0.80002 && held < 0.00002
+        }
+    }
+    assert held.abs() < 0.00002
+    // Two travels a layer, less the very first.
+    assert pulls == 9
+}
+
+priv fn straight(len: f64, v: f64, a: f64, ux: f64, uy: f64) -> Mv {
+    Mv { kind: .Extrude, len, v, a, ux, uy, wx: ux, wy: uy }
+}
+
+test "time of simple moves matches hand calculation" {
+    let s = conf.Settings.default()
+    let t: Vec<f64> = []
+    // 100 mm at 100 mm/s and 1000 mm/s2: 0.1 s and 5 mm to speed up, the same to stop.
+    move_times([straight(100.0, 100.0, 1000.0, 1.0, 0.0)], s, mut t)
+    assert (t[0] - 1.1).abs() < 0.000001
+    // 1 mm never gets to speed: two halves of 0.5 mm, each sqrt(2 * 0.5 / 1000) s.
+    move_times([straight(1.0, 100.0, 1000.0, 1.0, 0.0)], s, mut t)
+    assert (t[0] - 2.0 * 0.001f64.sqrt()).abs() < 0.000001
+    // Two moves in one line take as long as one of the whole length.
+    move_times([straight(50.0, 100.0, 1000.0, 1.0, 0.0), straight(50.0, 100.0, 1000.0, 1.0, 0.0)], s, mut t)
+    assert (t[0] + t[1] - 1.1).abs() < 0.000001
+    // Along the axes, a right angle stops one axis and starts the other: each may jump 9 mm/s.
+    move_times([straight(100.0, 100.0, 1000.0, 1.0, 0.0), straight(100.0, 100.0, 1000.0, 0.0, 1.0)], s, mut t)
+    let corner = 9.0
+    let each = 0.1 + (100.0 - corner) / 1000.0 + (100.0 - 5.0 - (10000.0 - corner * corner) / 2000.0) / 100.0
+    assert (t[0] - each).abs() < 0.000001 && (t[1] - each).abs() < 0.000001
+}
+
+test "a quick layer is slowed to the layer time, outer walls last" {
+    let s = plain()
+    s.filaments[0].slow_down_layer_time = 8.0
+    s.filaments[0].slow_down_min_speed = 2.0
+    let fill = line([(12000, 12000), (38000, 12000), (38000, 14000), (12000, 14000)], .SparseFill, false)
+    let plan = plan_of([layer(0, [square(10000, 10000, 30000), fill])])
+    assert (stats_of(plan, s).seconds - 8.0).abs() < 0.1
+    let text = text_of(plan, s)
+    // The fill is slowed; the outer wall, printed first, keeps its 50 mm/s.
+    assert text.contains("F3000")
+}
+
+test "a layer never goes below the slowest speed" {
+    let s = plain()
+    s.filaments[0].slow_down_layer_time = 1000.0
+    s.filaments[0].slow_down_min_speed = 20.0
+    let plan = plan_of([layer(0, [square(10000, 10000, 10000)])])
+    let seconds = stats_of(plan, s).seconds
+    assert seconds > 1.9 && seconds < 2.5
+    assert text_of(plan, s).contains("F1200")
+}
+
+test "the fan stays off on the first layer and blows harder over bridges" {
+    let s = plain()
+    let bridge = line([(0, 0), (20000, 0)], .Bridge, false)
+    let text = text_of(plan_of([layer(0, [square(0, 0, 10000)]), layer(1, [square(0, 0, 10000), bridge])]), s)
+    let second = text.find(";Z:0.4") ?? 0
+    assert !text[..second].contains("M106")
+    assert text[second..].contains("M106 S255")
+}
+
+test "each point's width counts" {
+    let p = line([(0, 0), (50000, 0), (100000, 0)], .GapFill, false)
+    p.widths = [400, 800, 600]
+    let e = extrusions(read_moves(text_of(plan_of([layer(0, [p])]), plain())))
+    assert e.len() == 2
+    assert (e[0].e - filament_for(600, 50.0)).abs() < 0.00001
+    assert (e[1].e - filament_for(700, 50.0)).abs() < 0.00001
+}
+
+/// A square with corners and middles of sides, starting at a different point on each layer and
+/// growing a little.
+priv fn cube_layers() -> path.Plan {
+    let layers: Vec<path.Layer> = []
+    for i in 0..20 {
+        let d = i.to_i64() * 30
+        let ring: [(i64, i64); 8] = [(-d, -d), (10000, -d), (20000 + d, -d), (20000 + d, 10000), (20000 + d, 20000 + d), (10000, 20000 + d), (-d, 20000 + d), (-d, 10000)]
+        let pts: Vec<(i64, i64)> = []
+        for k in 0..8 { pts.push(ring[(k + i * 3) % 8]) }
+        layers.push(layer(i, [line(pts, .OuterWall, true)]))
+    }
+    plan_of(layers)
+}
+
+test "aligned seams stay together up a cube" {
+    let plan = cube_layers()
+    ordered(mut plan, conf.Settings.default())
+    for i in 1..plan.layers.len() {
+        let a = plan.layers[i - 1].paths[0].pts[0]
+        let b = plan.layers[i].paths[0].pts[0]
+        assert geom.dist(a, b) < 1000.0
+    }
+}
+
+test "back seams are at the largest y" {
+    let s = conf.Settings.default()
+    s.seam_position = .Back
+    let plan = cube_layers()
+    ordered(mut plan, s)
+    for i in 0..plan.layers.len() { assert plan.layers[i].paths[0].pts[0].y == 20000 + i.to_i64() * 30 }
+}
+
+test "nearest and random seams keep the loop's length" {
+    let s = conf.Settings.default()
+    for seam in [conf.Seam.Nearest, conf.Seam.Random] {
+        s.seam_position = seam
+        let plan = cube_layers()
+        ordered(mut plan, s)
+        for i in 0..plan.layers.len() {
+            assert (plan.layers[i].paths[0].length() - 4.0 * (20000.0 + 60.0 * i.to_f64())).abs() < 2.0
+        }
+    }
+}
+
+priv fn mixed_tools() -> path.Plan {
+    let layers: Vec<path.Layer> = []
+    for i in 0..4 {
+        let paths: Vec<path.Path> = []
+        for k in 0..6 {
+            let p = square(k.to_i64() * 20000, 0, 10000)
+            p.tool = (k % 2).to_u8()
+            paths.push(p)
+        }
+        layers.push(layer(i, paths))
+    }
+    plan_of(layers)
+}
+
+test "two tools are changed as few times as can be" {
+    let s = plain()
+    s.filaments = [conf.Filament {}, conf.Filament {}]
+    let plan = mixed_tools()
+    ordered(mut plan, s)
+    let changes: u64 = 0
+    let tool: u8 = 0
+    for l in plan.layers {
+        for p in l.paths {
+            if p.tool != tool { changes += 1 }
+            tool = p.tool
+        }
+    }
+    assert changes == 4
+    let text = text_of(plan, s)
+    let written: u64 = 0
+    for l in text.lines() { if l == "T1" || l == "T0" { written += 1 } }
+    // The header picks the first tool once.
+    assert written == 5
+    assert stats_of(plan, s).filament_mm.len() == 2
+}
+
+test "the nearest path is printed next and turned when that is shorter" {
+    let paths: Vec<path.Path> = []
+    let columns: [u64; 4] = [3, 0, 2, 1]
+    for k in columns {
+        let x = k.to_i64() * 10000
+        paths.push(line([(x, 10000), (x, 0)], .SparseFill, false))
+    }
+    let plan = plan_of([layer(0, paths)])
+    ordered(mut plan, conf.Settings.default())
+    let travel = 0.0
+    let at = geom.pt(0, 0)
+    for p in plan.layers[0].paths {
+        travel += geom.dist(at, p.pts[0])
+        at = p.pts[p.pts.len() - 1]
+    }
+    assert travel == 30000.0
+}
+
+test "solid infill keeps its order and direction" {
+    let paths: Vec<path.Path> = [line([(30000, 0), (30000, 9000)], .SolidFill, false), line([(0, 0), (0, 9000)], .SolidFill, false)]
+    let plan = plan_of([layer(0, paths)])
+    ordered(mut plan, conf.Settings.default())
+    assert plan.layers[0].paths[0].pts[0] == geom.pt(30000, 0)
+    assert plan.layers[0].paths[1].pts[0] == geom.pt(0, 0)
+}
+
+priv fn busy_plan() -> path.Plan {
+    let layers: Vec<path.Layer> = []
+    for i in 0..30 {
+        let paths: Vec<path.Path> = []
+        for k in 0..40 {
+            let x = ((k * 37 + i * 11) % 100).to_i64() * 1000
+            let y = ((k * 53) % 100).to_i64() * 1000
+            paths.push(line([(x, y), (x + 3000, y + 500), (x + 6000, y)], if k < 20 { .InnerWall } else { .SparseFill }, false))
+        }
+        paths.push(square(120000, 10000, 8000))
+        layers.push(layer(i, paths))
+    }
+    plan_of(layers)
+}
+
+priv fn ordered_text() -> str needs { std.tasks.Tasks } {
+    let plan = busy_plan()
+    let s = conf.Settings.default()
+    gcode.order(mut plan, s)
+    std.text.from_utf8_slice(gcode.write(plan, s).text) ?? ""
+}
+
+test "the text does not depend on how the work is shared out" {
+    let (a, b) = ("", "")
+    provide { std.tasks.Tasks.Deterministic } { a = ordered_text() }
+    provide { std.tasks.PoolTasks } { b = ordered_text() }
+    assert a.len() > 10000
+    assert a == b
+}
+
+test "arcs pass through the points of a circle" {
+    let s = plain()
+    s.enable_arc_fitting = true
+    let pts: Vec<(i64, i64)> = []
+    for k in 0..90 {
+        let t = k.to_f64() / 90.0 * 6.283185307179586
+        pts.push(((50000.0 + 10000.0 * std.f64.cos(t)).round().to_i64(), (50000.0 + 10000.0 * std.f64.sin(t)).round().to_i64()))
+    }
+    let e = extrusions(read_moves(text_of(plan_of([layer(0, [line(pts, .OuterWall, true)])]), s)))
+    assert e.len() < 8
+    let sum = 0.0
+    for m in e {
+        assert m.code == 3
+        let (cx, cy) = (m.x0 + m.i, m.y0 + m.j)
+        let r = ((m.x0 - cx) * (m.x0 - cx) + (m.y0 - cy) * (m.y0 - cy)).sqrt()
+        assert (r - 10.0).abs() < 0.012
+        assert (cx - 50.0).abs() < 0.012 && (cy - 50.0).abs() < 0.012
+        assert (((m.x - cx) * (m.x - cx) + (m.y - cy) * (m.y - cy)).sqrt() - r).abs() < 0.012
+        sum += m.e
+    }
+    assert (sum - filament_for(420, 62.819 - 0.04)).abs() < 0.001
+}
+
+test "a hexagon is not turned into a circle" {
+    let s = plain()
+    s.enable_arc_fitting = true
+    let pts: [(i64, i64); 6] = [(10000, 0), (5000, 8660), (-5000, 8660), (-10000, 0), (-5000, -8660), (5000, -8660)]
+    let e = extrusions(read_moves(text_of(plan_of([layer(0, [line(pts, .OuterWall, true)])]), s)))
+    assert e.len() == 6
+}
+
+priv fn holed() -> geom.Polys {
+    let outer = geom.Loop { pts: [geom.pt(0, 0), geom.pt(30000, 0), geom.pt(30000, 30000), geom.pt(0, 30000)] }
+    let hole = geom.Loop { pts: [geom.pt(10000, 5000), geom.pt(10000, 25000), geom.pt(20000, 25000), geom.pt(20000, 5000)] }
+    geom.Polys { loops: [outer, hole] }
+}
+
+test "travel goes round a hole instead of across it" {
+    let s = plain()
+    s.reduce_crossing_wall = true
+    let l = layer(0, [line([(3000, 8000), (5000, 8000)], .InnerWall, false), line([(25000, 8000), (27000, 8000)], .InnerWall, false)])
+    l.outline = holed()
+    let inside = geom.Strips.new(holed())
+    let travels: u64 = 0
+    let printed = false
+    for m in read_moves(text_of(plan_of([l]), s)) {
+        if m.e > 0.0 && m.x != m.x0 { printed = true }
+        if !printed || m.e > 0.0 || (m.x == m.x0 && m.y == m.y0) { continue }
+        let a = geom.pt(conf.um(m.x0), conf.um(m.y0))
+        let b = geom.pt(conf.um(m.x), conf.um(m.y))
+        assert !inside.crosses(a, b)
+        travels += 1
+    }
+    assert travels >= 3
+}
+
+test "a vase rises without steps" {
+    let s = plain()
+    s.spiral_mode = true
+    s.bottom_shell_layers = 1
+    let layers: Vec<path.Layer> = []
+    for i in 0..5 { layers.push(layer(i, [square(10000, 10000, 20000)])) }
+    let plan = plan_of(layers)
+    ordered(mut plan, s)
+    let z = 0.2
+    for m in extrusions(read_moves(text_of(plan, s))) {
+        if m.z0 < 0.2 { continue }
+        assert m.z >= z - 0.0005 && m.z - z < 0.06
+        z = m.z
+    }
+    assert (z - 1.0).abs() < 0.001
+}
+
+test "a vase keeps going even when its loops are given from different corners" {
+    let s = plain()
+    s.spiral_mode = true
+    s.bottom_shell_layers = 1
+    s.seam_position = .Back
+    let plan = cube_layers()
+    ordered(mut plan, s)
+    let text = text_of(plan, s)
+    let vase = text.find(";Z:0.6") ?? 0
+    assert vase > 0
+    assert !text[vase..].contains("E-")
+}
+
+test "every z hop style comes back down to the layer" {
+    let s = plain()
+    for style in [conf.ZHop.Normal, conf.ZHop.Slope, conf.ZHop.Spiral] {
+        s.z_hop_types = style
+        let top: f64 = 0.0
+        for m in read_moves(text_of(several_layers(), s)) {
+            if m.e > 0.0 && m.x != m.x0 {
+                assert (m.z / 0.2 - (m.z / 0.2).round()).abs() < 0.001
+            }
+            top = top.max(m.z)
+        }
+        assert (top - 1.4).abs() < 0.001
+    }
+}
+
+test "templates are filled and unknown names reported" {
+    let s = plain()
+    s.machine_start_gcode = "M104 S{nozzle_temperature_initial_layer}\nM140 S[bed_temperature] ; {mystery}"
+    let text = text_of(plan_of([layer(0, [square(0, 0, 10000)])]), s)
+    assert text.contains("M104 S220\nM140 S55 ; {mystery}\n")
+    assert !text.contains("M190")
+}
+
+priv fn filled(text: str, mut unknown: Vec<str>) -> str {
+    let s = plain()
+    s.filaments = [conf.Filament {}, conf.Filament { nozzle_temperature: 250, filament_type: "PETG" }]
+    let about = About { layers: 10, top: 2000, first: geom.Box.none().with(geom.pt(10000, 20000)).with(geom.pt(50000, 90500)), tool: 0, tools: 2, swaps: 0 }
+    let out = std.bytes.Bytes.new()
+    expand(text, settings_vars(s, 0, about), mut out, mut unknown)
+    out.to_str() ?? "?"
+}
+
+test "placeholders can be sums, lists and conditions" {
+    let u: Vec<str> = []
+    assert filled("M190 S[bed_temperature_initial_layer_single]", mut u) == "M190 S55"
+    assert filled("S{nozzle_temperature[1]} S{nozzle_temperature[initial_tool] - 60}", mut u) == "S250 S160"
+    assert filled("X{first_layer_print_min[0] + 5} Y{(first_layer_print_max[1]-first_layer_print_min[1])/2}", mut u) == "X15 Y35.25"
+    assert filled("{7/2} {7.0/2} {7%4} {max(3, 4.5)} {int(9.9)} {-2*-3}", mut u) == "3 3.5 3 4.5 9 6"
+    assert filled("{if filament_type[0]==\"PLA\"}A{elsif layer_height>1}B{else}C{endif}D", mut u) == "AD"
+    assert filled("{if filament_type[1]=~/(ABS|PET.*)/ && !(1 > 2)}{if false}x{else}y{endif}{else}z{endif}", mut u) == "y"
+    assert filled("{if max_z < 10 or nothing}a{else}b{endif}", mut u) == "b"
+    assert u == ["max_z < 10 or nothing"]
+    u.clear()
+    assert filled("{\"T\" + 1 + 2}; {what}\n{if 1 == 2}{gone}{endif}", mut u) == "T12; {what}\n"
+    assert u.is_empty()
+    u.clear()
+    assert filled("S[nozzle_temperature[initial_tool]]", mut u) == "S220"
+    assert filled("SET X=[a, b] [mystery]", mut u) == "SET X=[a, b] [mystery]"
+    assert u == ["mystery"]
+}
+
+test "an unknown placeholder is reported, not only left in the file" {
+    let s = plain()
+    s.machine_start_gcode = "; M140 S1\nM109 S{mystery}"
+    provide { std.tasks.PoolTasks } {
+        let out = gcode.write(plan_of([layer(0, [square(0, 0, 10000)])]), s)
+        assert out.unknown == ["mystery"]
+        // A remark heats nothing.
+        assert (std.text.from_utf8_slice(out.text) ?? "").contains("M190 S55")
+    }
+}
+
+test "objects are marked for exclusion" {
+    let s = plain()
+    s.gcode_flavor = .Klipper
+    let l = layer(0, [square(0, 0, 10000), square(20000, 0, 10000)])
+    l.object = [0, 1]
+    let plan = path.Plan { layers: [l], objects: ["left cube", "right"] }
+    let text = text_of(plan, s)
+    assert text.contains("EXCLUDE_OBJECT_DEFINE NAME=left_cube_0 CENTER=5,5 ")
+    assert text.contains("EXCLUDE_OBJECT_START NAME=right_1\n")
+    assert text.contains("EXCLUDE_OBJECT_END NAME=right_1\n")
+    s.gcode_flavor = .Marlin
+    let marlin = text_of(plan, s)
+    assert marlin.contains("M486 T2") && marlin.contains("M486 S1\n") && marlin.contains("M486 S-1")
+}
+
+test "empty layers, flat layers and empty paths are passed over" {
+    let flat = layer(1, [square(0, 0, 10000)])
+    flat.slab.top = flat.slab.bottom
+    let bare = line([], .OuterWall, true)
+    let dot = line([(5, 5), (5, 5)], .InnerWall, false)
+    let thin = square(0, 0, 10000)
+    thin.width = 0
+    let plan = plan_of([layer(0, []), flat, layer(2, [bare, dot, thin]), layer(3, [square(0, 0, 10000)])])
+    let s = plain()
+    s.filaments = []
+    ordered(mut plan, s)
+    let text = text_of(plan, s)
+    assert extrusions(read_moves(text)).len() == 4
+    assert stats_of(plan_of([]), s).seconds == 0.0
+}
+
+test "numbers are written without spare zeros" {
+    let b = std.bytes.Bytes.new()
+    let values: [i64; 6] = [0, 5, -5, 1000, 1230, -1234567]
+    for v in values {
+        push_fixed(mut b, v, 3)
+        b.push_byte(' ')
+    }
+    assert (b.to_str() ?? "") == "0 0.005 -0.005 1 1.23 -1234.567 "
+}

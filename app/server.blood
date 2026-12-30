@@ -1,0 +1,371 @@
+/// A small HTTP server for the live preview. It answers only this computer. Requests are answered
+/// one at a time, since slicing uses every core anyway, but no connection can hold up another.
+namespace makoslicer
+
+/// The largest model that the preview takes.
+priv const MAX_BODY: u64 = 1_073_741_824
+/// The most that all unfinished requests may hold together.
+priv const MAX_HELD: u64 = 1_200_000_000
+priv const MAX_HEAD: u64 = 65_536
+
+priv struct Request { method: str, target: str, host: str, origin: str, body: std.bytes.Bytes }
+
+/// What the preview works on.
+/// How the models were turned, scaled and copied.
+@derive(Copy)
+priv struct Placement { turn: [f64; 3] = [0.0, 0.0, 0.0], size: f64 = 1.0, copies: u64 = 1 }
+
+priv struct Desk {
+    session: engine.Session
+    /// The models as their files have them, for turning and scaling without adding up errors.
+    origin: model.Scene
+    name: str
+    place: Placement
+    /// The settings that the page starts from, and those of the last print.
+    base: conf.Settings
+    last: conf.Settings
+    start: Vec<(str, str)>
+    gcode: Vec<u8>
+    seq: u64
+}
+
+/// The request can't be answered. `why` is for the person at the screen.
+priv struct Bad { code: u64, why: str }
+
+/// Serves the preview on `port` until the program is stopped.
+pub fn makoslicer.serve(move scene: model.Scene, move s: conf.Settings, port: u16) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => fail makoslicer.Stop { why: "port $port is in use; choose another with --port" } }
+    defer std.sys.Net.close_quiet(move listener)
+    let name = if scene.objects.is_empty() { "" } else { scene.objects[0].name.clone() }
+    let desk = Desk { origin: scene.clone(), session: engine.Session.new(move scene), name, place: Placement {}, start: values_of(s), last: s.clone(), base: move s, gcode: [], seq: 0 }
+    std.sys.Stdio.write_out("MakoSlicer is at http://127.0.0.1:$port  (Ctrl+C stops it)\n")?
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_all(move fds)
+    let calls: Vec<Call> = []
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))?
+        for i in 0..events.len() {
+            let slot = events[i].token.raw
+            if slot == LISTENER { accept_all(listener, mut fds, mut calls, mut poller) } else { turn(slot, mut desk, mut fds, mut calls, mut poller, port) }
+        }
+        // Browsers open connections ahead of time and may never use them.
+        let now = std.sys.Clock.now()
+        for slot in 0..calls.len() { if calls[slot].open && now - calls[slot].since > IDLE_NS { drop_fd(slot, mut fds, mut calls, mut poller) } }
+    }
+}
+
+/// The listener's token. Connections use their place in `calls`.
+priv const LISTENER: u64 = 0xffff_ffff
+/// How long a connection may do nothing.
+priv const IDLE_NS: u64 = 30_000_000_000
+priv const MAX_CALLS: u64 = 64
+
+/// One connection: what has arrived, and what is still to be sent.
+priv struct Call { rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64 = 0, open: bool = true, since: u64 }
+
+priv fn accept_all(listener: std.os.Fd, mut fds: Vec<Option<std.os.Fd>>, mut calls: Vec<Call>, mut poller: std.sys.Poller) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    while true {
+        let fd: std.os.Fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(peer) => move peer,
+            .Err(_) => return,
+        }
+        let call = Call { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), since: std.sys.Clock.now() }
+        let slot = calls.len()
+        for k in 0..calls.len() {
+            if !calls[k].open {
+                slot = k
+                break
+            }
+        }
+        if slot >= MAX_CALLS {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        if slot == calls.len() {
+            calls.push(move call)
+            fds.push_linear(.Some(move fd))
+        } else {
+            calls[slot] = move call
+            let old = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .Some(move fd))
+            if move old is .Some(gone) { std.sys.Net.close_quiet(move gone) }
+        }
+        let watched = if fds[slot] is .Some(held) { (try std.sys.Poll.register_fd(mut poller, held.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))).is_ok() } else { false }
+        if !watched { drop_fd(slot, mut fds, mut calls, mut poller) }
+    }
+}
+
+priv fn drop_fd(slot: u64, mut fds: Vec<Option<std.os.Fd>>, mut calls: Vec<Call>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let held = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move held is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    calls[slot].open = false
+    calls[slot].rx = std.bytes.Bytes.new()
+    calls[slot].tx = std.bytes.Bytes.new()
+}
+
+priv fn close_all(move fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move held =>
+        if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+/// Reads what has arrived at a connection, answers a request that is complete, and sends as much
+/// of the answer as the other side takes. No connection makes the others wait.
+priv fn turn(slot: u64, mut desk: Desk, mut fds: Vec<Option<std.os.Fd>>, mut calls: Vec<Call>, mut poller: std.sys.Poller, port: u16) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    if !calls[slot].open { return }
+    calls[slot].since = std.sys.Clock.now()
+    if calls[slot].tx.is_empty() {
+        let got = if fds[slot] is .Some(fd) { try std.sys.Net.recv_upto(fd, mut calls[slot].rx, 1_048_576) } else { return }
+        if (got.ok() ?? 0) == 0 {
+            drop_fd(slot, mut fds, mut calls, mut poller)
+            return
+        }
+        let held: u64 = 0
+        for c in calls { held += c.rx.len() }
+        try {
+            if held > MAX_HELD { fail Bad { code: 413, why: "Too much is being sent at once." } }
+            if request_in(calls[slot].rx.view_of(), port)? is .Some(r) { answer(mut desk, r, mut calls[slot].tx) }
+        } catch { Bad { code, why } => send(mut calls[slot].tx, code, "application/json", error_json(why)) }
+        if calls[slot].tx.is_empty() { return }
+        calls[slot].rx = std.bytes.Bytes.new()
+    }
+    let blocked = false
+    while calls[slot].sent < calls[slot].tx.len() && !blocked {
+        let went = if fds[slot] is .Some(fd) { try std.sys.Net.send_from(fd, calls[slot].tx, calls[slot].sent) } else { return }
+        match went {
+            .Ok(n) => calls[slot].sent += n,
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                    drop_fd(slot, mut fds, mut calls, mut poller)
+                    return
+                }
+                blocked = true
+            },
+        }
+    }
+    if !blocked {
+        drop_fd(slot, mut fds, mut calls, mut poller)
+        return
+    }
+    if fds[slot] is .Some(fd) { let _ = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Writable)) }
+}
+
+priv fn values_of(s: conf.Settings) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for k in conf.keys() { if s.get(k.key) is .Some(v) { out.push((k.key.clone(), v)) } }
+    out
+}
+
+priv fn answer(mut desk: Desk, r: Request, mut conn: std.bytes.Bytes) needs { std.tasks.Tasks } {
+    let query = r.target.find("?") catch { std.NotFound { .. } => r.target.len() }
+    let route: str = r.target[0..query].clone()
+    if r.method == "GET" {
+        for a in makoslicer.ASSETS {
+            if route == a.0 || (route == "/" && a.0 == "/index.html") {
+                send(mut conn, 200, a.1, a.2)
+                return
+            }
+        }
+    }
+    try {
+        match "${r.method} $route" {
+            "GET /api/state" => send(mut conn, 200, "application/json", state_json(desk)),
+            "GET /api/mesh" => send(mut conn, 200, "application/octet-stream", makoslicer.mesh_message(desk.session.scene).view_of()),
+            "GET /api/gcode" => {
+                if desk.gcode.is_empty() { fail Bad { code: 400, why: "There is no G-code yet." } }
+                send(mut conn, 200, "text/x-gcode", desk.gcode)
+            },
+            "POST /api/model" => {
+                open_model(mut desk, name_in(r.target), r.body.view_of())?
+                send(mut conn, 200, "application/json", state_json(desk))
+            },
+            "POST /api/place" => {
+                place_as(mut desk, r.body.view_of())?
+                send(mut conn, 200, "application/json", state_json(desk))
+            },
+            "GET /api/profile" => send(mut conn, 200, "application/json", conf.save_profile(desk.last)),
+            "POST /api/profile" => {
+                let report = conf.load_profile(mut desk.base, r.body.view_of()) catch { conf.BadProfile { message } => fail Bad { code: 400, why: message } }
+                desk.start = values_of(desk.base)
+                let ignored = list_of(report.ignored)
+                let state = state_json(desk)
+                send(mut conn, 200, "application/json", "{\"applied\":${report.applied.len()},\"ignored\":$ignored,\"state\":$state}")
+            },
+            "POST /api/slice" => {
+                let made = slice_with(mut desk, r.body.view_of())?
+                send(mut conn, 200, "application/octet-stream", made.view_of())
+            },
+            _ => fail Bad { code: 404, why: "There is nothing at $route." },
+        }
+    } catch { Bad { code, why } => send(mut conn, code, "application/json", error_json(why)) }
+}
+
+priv fn error_json(why: str) -> str { "{\"error\":${std.json.encode(why.clone())}}" }
+
+priv fn send(mut out: std.bytes.Bytes, code: u64, kind: str, body: [u8]) {
+    let word = if code == 200 { "OK" } else { "Error" }
+    out.push_str("HTTP/1.1 $code $word\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+}
+
+/// The request in `rx`, or `None` while a part of it is still on its way.
+priv fn request_in(rx: [u8], port: u16) -> Option<Request> fails { Bad } {
+    let at = std.bytes.find(rx, 0, std.num.min(rx.len(), MAX_HEAD), b"\r\n\r\n")
+    if at + 4 > rx.len() || at >= MAX_HEAD {
+        if rx.len() >= MAX_HEAD { fail Bad { code: 431, why: "The request's head is too long." } }
+        return .None
+    }
+    let head = std.text.from_utf8_slice(rx[0..at]) catch { std.Malformed { .. } => fail Bad { code: 400, why: "The request is not text." } }
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() < 2 { fail Bad { code: 400, why: "The request has no address." } }
+    let r = Request { method: words[0].clone(), target: words[1].clone(), host: "", origin: "", body: std.bytes.Bytes.new() }
+    let size: u64 = 0
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") catch { std.NotFound { .. } => continue }
+        let (name, value) = (lower(lines[i][0..colon]), lines[i][colon + 1..lines[i].len()].trim())
+        match name {
+            "host" => r.host = value,
+            "origin" => r.origin = value,
+            "content-length" => size = std.num.parse_u64(value) catch { _ => fail Bad { code: 400, why: "The request's length is not a number." } },
+            _ => {},
+        }
+    }
+    // Pages on the web can reach local ports. Only the preview's own page may talk to this one, and
+    // anyone else is turned away before the rest of the request arrives.
+    let here = r.host == "127.0.0.1:$port" || r.host == "localhost:$port"
+    let own = r.origin.is_empty() || r.origin == "http://127.0.0.1:$port" || r.origin == "http://localhost:$port"
+    if !here || !own { fail Bad { code: 403, why: "Open the preview at http://127.0.0.1:$port." } }
+    if size > MAX_BODY { fail Bad { code: 413, why: "The file is larger than 1 GB." } }
+    if rx.len() - at - 4 < size { return .None }
+    r.body = std.bytes.Bytes.with_capacity(size)
+    r.body.push_bytes(rx[at + 4..at + 4 + size])
+    .Some(r)
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) { out.push_byte(std.text.ascii_lower(b)) }
+    out.to_str() ?? ""
+}
+
+/// The `name` of a model in an address, with its %-codes read.
+priv fn name_in(target: str) -> str {
+    let at = target.find("name=") catch { std.NotFound { .. } => return "model.stl" }
+    let raw: [u8] = target
+    let out = std.bytes.Bytes.new()
+    let i = at + 5
+    while i < raw.len() && raw[i] != '&' {
+        if raw[i] == '%' && i + 2 < raw.len() && hex(raw[i + 1]) < 16 && hex(raw[i + 2]) < 16 {
+            out.push_byte(hex(raw[i + 1]) * 16 + hex(raw[i + 2]))
+            i += 3
+        } else {
+            out.push_byte(if raw[i] == '+' { ' ' } else { raw[i] })
+            i += 1
+        }
+    }
+    out.to_str() ?? "model.stl"
+}
+
+/// The value of a hexadecimal digit, or 16.
+priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 16 }
+}
+
+priv fn open_model(mut desk: Desk, name: str, bytes: [u8]) fails { Bad } {
+    let scene = model.load(name, bytes) catch { model.BadFile { why } => fail Bad { code: 400, why } }
+    let _ = makoslicer.place(mut scene, desk.base)
+    desk.origin = scene.clone()
+    desk.name = name.clone()
+    desk.place = Placement {}
+    desk.session = engine.Session.new(move scene)
+    desk.gcode = []
+}
+
+/// Turns, scales and copies the models as `{"rotate":[x,y,z],"scale":1,"copies":1}` says, always
+/// starting from how the file has them.
+priv fn place_as(mut desk: Desk, body: [u8]) fails { Bad } {
+    let (turn, size, copies): (Vec<f64>, f64, u64) = ([], 1.0, 1)
+    try {
+        let c = std.json.Cursor.new(body)
+        size = c.f64_or("scale", 1.0)?
+        copies = c.u64_or("copies", 1)?
+        let r = c.field("rotate")?
+        for i in 0..3 { turn.push(r.index(i)?.as_f64()?) }
+    } catch { std.json.Bad { .. } => fail Bad { code: 400, why: "The placement can't be read." } }
+    if !(size >= 0.001 && size <= 1000.0) || copies == 0 || copies > 100 { fail Bad { code: 400, why: "Scale must be 0.001 to 1000, and copies 1 to 100." } }
+    for d in turn { if !d.is_finite() { fail Bad { code: 400, why: "An angle is not a number." } } }
+    let t = model.Transform.identity().rotate_x(turn[0]).rotate_y(turn[1]).rotate_z(turn[2]).scale(size, size, size)
+    let objects: Vec<model.Object> = []
+    for o in desk.origin.objects {
+        for _ in 0..copies { objects.push(model.Object { name: o.name.clone(), mesh: o.mesh.transformed(t), tool: o.tool, settings: o.settings.clone() }) }
+    }
+    let scene = model.Scene { objects }
+    if !makoslicer.place(mut scene, desk.base) { fail Bad { code: 400, why: "That does not fit on the bed." } }
+    desk.session = engine.Session.new(move scene)
+    desk.place = Placement { turn: [turn[0], turn[1], turn[2]], size, copies }
+    desk.gcode = []
+}
+
+/// Slices with the settings in `body`, which has only those that differ from the start.
+priv fn slice_with(mut desk: Desk, body: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { Bad } {
+    let s = desk.base.clone()
+    for kv in changed_in(body)? {
+        s.set(kv.0, kv.1) catch {
+            conf.Unknown { .. } => fail Bad { code: 400, why: "There is no setting called ${kv.0}." },
+            conf.BadValue { message } => fail Bad { code: 400, why: message },
+        }
+    }
+    desk.seq += 1
+    let made = desk.session.slice(s, true) catch { engine.Refused { why } => fail Bad { code: 400, why } }
+    let msg = makoslicer.lines_message(made, s, desk.seq)
+    let engine.Sliced { out, .. } = move made
+    let gcode.Out { text, .. } = move out
+    desk.gcode = move text
+    desk.last = move s
+    msg
+}
+
+/// The pairs in `{"settings": {...}}`.
+priv fn changed_in(body: [u8]) -> Vec<(str, str)> fails { Bad } {
+    let out: Vec<(str, str)> = []
+    if body.is_empty() { return out }
+    try {
+        let c = std.json.Cursor.new(body).field("settings")?
+        while c.next_field()? is .Some(e) {
+            let key = std.text.from_utf8_slice(e.key_raw) catch { std.Malformed { .. } => continue }
+            out.push((key, e.value.as_str()?))
+        }
+    } catch { std.json.Bad { .. } => fail Bad { code: 400, why: "The settings can't be read." } }
+    out
+}
+
+priv fn state_json(desk: Desk) -> str {
+    let (tris, open): (u64, u64) = (0, 0)
+    let (lo, hi) = (model.v3(1.0e30, 1.0e30, 1.0e30), model.v3(-1.0e30, -1.0e30, -1.0e30))
+    for o in desk.session.scene.objects {
+        tris += o.mesh.tris.len()
+        open += o.mesh.open_edges()
+        let b = o.mesh.bounds()
+        lo = model.v3(lo.x.min(b.min.x), lo.y.min(b.min.y), lo.z.min(b.min.z))
+        hi = model.v3(hi.x.max(b.max.x), hi.y.max(b.max.y), hi.z.max(b.max.z))
+    }
+    let size = if tris == 0 { "[0,0,0]" } else { "[${makoslicer.fixed((hi.x - lo.x).to_f64(), 2)},${makoslicer.fixed((hi.y - lo.y).to_f64(), 2)},${makoslicer.fixed((hi.z - lo.z).to_f64(), 2)}]" }
+    let s = desk.base.clone()
+    let values: Vec<str> = [ "${std.json.encode(kv.0.clone())}:${std.json.encode(kv.1.clone())}" for kv in desk.start ]
+    let keys: Vec<str> = [key_json(k) for k in conf.keys()]
+    "{\"model\":{\"name\":${std.json.encode(desk.name.clone())},\"size\":$size,\"triangles\":$tris,\"open_edges\":$open},\"place\":{\"rotate\":${numbers(desk.place.turn)},\"scale\":${makoslicer.fixed(desk.place.size, 4)},\"copies\":${desk.place.copies}},\"bed\":[${makoslicer.fixed(s.bed_size_x, 1)},${makoslicer.fixed(s.bed_size_y, 1)},${makoslicer.fixed(s.printable_height, 1)}],\"settings\":{${std.text.join(values, ",")}},\"keys\":[${std.text.join(keys, ",")}]}"
+}
+
+priv fn key_json(k: conf.KeyInfo) -> str {
+    let kind = match k.kind { .Number => "number", .Percent => "percent", .Whole => "whole", .Toggle => "toggle", .Choice => "choice", .Text => "text" }
+    let choices = std.text.join([std.json.encode(c.clone()) for c in k.choices], ",")
+    "{\"key\":${std.json.encode(k.key.clone())},\"type\":\"$kind\",\"unit\":${std.json.encode(k.unit.clone())},\"category\":${std.json.encode(k.category.clone())},\"label\":${std.json.encode(k.label.clone())},\"help\":${std.json.encode(k.help.clone())},\"default\":${std.json.encode(k.default.clone())},\"min\":${makoslicer.fixed(k.min, 4)},\"max\":${makoslicer.fixed(k.max, 4)},\"step\":${makoslicer.fixed(k.step, 4)},\"choices\":[$choices]}"
+}

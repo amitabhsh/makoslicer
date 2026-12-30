@@ -1,0 +1,92 @@
+/// Welding: three corners per triangle become one shared corner for each place.
+namespace model
+
+/// The bits of a coordinate, with -0.0 read as 0.0 so that both zeros weld to one corner.
+priv fn weld_bits(x: f32) -> u32 {
+    if x == 0.0 { return 0 }
+    std.f32.to_bits(x)
+}
+
+/// The corner with -0.0 coordinates replaced by 0.0.
+priv fn weld_clean(c: model.V3) -> model.V3 {
+    model.V3 { x: weld_zero(c.x), y: weld_zero(c.y), z: weld_zero(c.z) }
+}
+
+priv fn weld_zero(x: f32) -> f32 {
+    if x == 0.0 { return 0.0 }
+    x
+}
+
+/// A full mixing step: every bit of the result depends on every bit of the input. Coordinates of whole
+/// millimetres have their low bits all zero, so the mixing must reach the low bits of the slot.
+priv fn weld_mix(h: u32) -> u32 {
+    let x = h ^ (h >> 16)
+    x = x.wrapping_mul(0x85EB_CA6B)
+    x = x ^ (x >> 13)
+    x = x.wrapping_mul(0xC2B2_AE35)
+    x ^ (x >> 16)
+}
+
+/// A hash of the exact bits of a corner.
+priv fn weld_hash(c: model.V3) -> u64 {
+    let h = weld_mix(weld_bits(c.x) ^ 0x9E37_79B9)
+    h = weld_mix(h ^ weld_bits(c.y))
+    h = weld_mix(h ^ weld_bits(c.z))
+    h.to_u64()
+}
+
+/// Whether two cleaned corners sit at exactly the same bits.
+priv fn weld_same(a: model.V3, b: model.V3) -> bool {
+    weld_bits(a.x) == weld_bits(b.x) && weld_bits(a.y) == weld_bits(b.y) && weld_bits(a.z) == weld_bits(b.z)
+}
+
+/// The number of the corner at `c`, adding it to `verts` when no corner is there yet. `table` holds
+/// the corner number plus one, with zero for an empty slot; its length is a power of two.
+priv fn weld_corner(mut verts: Vec<model.V3>, mut table: Vec<u32>, c: model.V3) -> u32 {
+    let mask: u64 = table.len() - 1
+    let slot = weld_hash(c) & mask
+    while table[slot] != 0 {
+        let k = (table[slot] - 1).to_u64()
+        if weld_same(verts[k], c) { return table[slot] - 1 }
+        slot = (slot + 1) & mask
+    }
+    verts.push(c)
+    table[slot] = verts.len().to_u32()
+    verts.len().to_u32() - 1
+}
+
+/// A table of `size` slots, a power of two, that holds the corners `verts` already has.
+priv fn weld_rebuild(verts: [model.V3], size: u64) -> Vec<u32> {
+    let table: Vec<u32> = Vec.filled(size, 0)
+    let mask: u64 = size - 1
+    for k in 0..verts.len() {
+        let slot = weld_hash(verts[k]) & mask
+        while table[slot] != 0 { slot = (slot + 1) & mask }
+        table[slot] = (k + 1).to_u32()
+    }
+    table
+}
+
+/// Makes one shared corner from each group of corners at the same place, and one triangle from each
+/// three corners in turn. Triangles with two equal corners are dropped. The table of corners doubles
+/// in size whenever it is half full, so it stays small enough to be quick.
+pub fn model.weld(corners: [model.V3]) -> model.Mesh {
+    let table: Vec<u32> = Vec.filled(1024, 0)
+    let verts: Vec<model.V3> = Vec.with_capacity(corners.len() / 4 + 1)
+    let ids: Vec<u32> = Vec.with_capacity(corners.len())
+    for c in corners {
+        let clean = weld_clean(c)
+        if (verts.len() + 1) * 2 > table.len() {
+            table = weld_rebuild(verts, table.len() * 2)
+        }
+        ids.push(weld_corner(mut verts, mut table, clean))
+    }
+    let tris: Vec<model.Tri> = Vec.with_capacity(corners.len() / 3)
+    for k in 0..corners.len() / 3 {
+        let a = ids[3 * k]
+        let b = ids[3 * k + 1]
+        let c = ids[3 * k + 2]
+        if a != b && b != c && a != c { tris.push(model.Tri { a, b, c }) }
+    }
+    model.Mesh { verts, tris }
+}

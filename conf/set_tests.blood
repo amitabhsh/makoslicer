@@ -1,0 +1,197 @@
+namespace conf
+
+/// The value of a key as text, or "<none>" when the key or the extruder is not there.
+priv fn shown(s: conf.Settings, key: str) -> str {
+    conf.Settings.get(s, key) ?? "<none>"
+}
+
+/// What setting a key gives: "" when accepted, "unknown", or the sentence of the BadValue.
+priv fn failure_of(s: conf.Settings, key: str, value: str) -> str {
+    let t = s.clone()
+    try {
+        t.set(key, value)?
+        ""
+    } catch {
+        conf.Unknown { .. } => "unknown",
+        conf.BadValue { message } => message,
+    }
+}
+
+test "every key accepts its default and reads it back" {
+    for k in conf.keys() {
+        let s = conf.Settings.default()
+        s.set(k.key, k.default)?
+        assert shown(s, k.key) == k.default
+    }
+}
+
+test "every choice reads back as it was set" {
+    let checked: u64 = 0
+    for k in conf.keys() {
+        if k.kind != conf.Kind.Choice { continue }
+        for c in k.choices {
+            let s = conf.Settings.default()
+            s.set(k.key, c)?
+            assert shown(s, k.key) == c
+            checked += 1
+        }
+    }
+    assert checked > 90
+}
+
+test "a percentage density is read as a fraction and shown as a percentage" {
+    let s = conf.Settings.default()
+    s.set("sparse_infill_density", "15%")?
+    assert shown(s, "sparse_infill_density") == "15%"
+    assert s.sparse_infill_density == 0.15
+    s.set("sparse_infill_density", "0.4")?
+    assert shown(s, "sparse_infill_density") == "40%"
+    assert s.sparse_infill_density == 0.4
+}
+
+test "toggles take 1, 0, true and false" {
+    let s = conf.Settings.default()
+    s.set("wipe", "false")?
+    assert shown(s, "wipe") == "0"
+    s.set("wipe", "true")?
+    assert shown(s, "wipe") == "1"
+    s.set("wipe", "0")?
+    assert !s.wipe
+    s.set("wipe", "1")?
+    assert s.wipe
+}
+
+test "pattern spellings from profile files are accepted" {
+    let s = conf.Settings.default()
+    s.set("sparse_infill_pattern", "monotonicline")?
+    assert shown(s, "sparse_infill_pattern") == "monotonicline"
+    s.set("sparse_infill_pattern", "tri-hexagon")?
+    assert shown(s, "sparse_infill_pattern") == "tri-hexagon"
+    s.set("top_surface_pattern", "rectilinear")?
+    assert shown(s, "top_surface_pattern") == "zig-zag"
+    s.set("top_surface_pattern", "zig-zag")?
+    assert s.top_surface_pattern == .Rectilinear
+    s.set("internal_solid_infill_pattern", "line")?
+    assert s.internal_solid_infill_pattern == .Lines
+    s.set("sparse_infill_pattern", "archimedeanchords")?
+    assert s.sparse_infill_pattern == .ArchimedeanChords
+}
+
+test "wall, seam, support, brim, fuzzy, ironing and z hop spellings are accepted" {
+    let s = conf.Settings.default()
+    s.set("wall_generator", "classic")?
+    assert s.wall_generator == .Classic
+    s.set("wall_sequence", "outer wall/inner wall")?
+    assert s.wall_sequence == .OuterInner
+    s.set("wall_sequence", "inner-outer-inner wall")?
+    assert s.wall_sequence == .InnerOuterInner
+    s.set("seam_position", "random")?
+    assert s.seam_position == .Random
+    s.set("support_type", "normal(auto)")?
+    assert s.support_type == .NormalAuto
+    s.set("brim_type", "outer_and_inner")?
+    assert s.brim_type == .OuterAndInner
+    s.set("brim_type", "brim_ears")?
+    assert s.brim_type == .Ears
+    s.set("fuzzy_skin", "allwalls")?
+    assert s.fuzzy_skin == .All
+    s.set("ironing_type", "no ironing")?
+    assert s.ironing_type == .None
+    s.set("ironing_type", "solid")?
+    assert s.ironing_type == .AllSolid
+    s.set("z_hop_types", "spiral")?
+    assert s.z_hop_types == .Spiral
+}
+
+test "firmware spellings from profile files are accepted" {
+    let s = conf.Settings.default()
+    s.set("gcode_flavor", "marlin2")?
+    assert shown(s, "gcode_flavor") == "marlin"
+    s.set("gcode_flavor", "klipper")?
+    assert s.gcode_flavor == .Klipper
+    s.set("gcode_flavor", "reprapfirmware")?
+    assert s.gcode_flavor == .RepRap
+}
+
+test "a percentage of the nozzle sets a line width, and zero is automatic" {
+    let s = conf.Settings.default()
+    s.set("line_width", "105%")?
+    assert shown(s, "line_width") == "0.42"
+    assert s.line_width == 0.42
+    s.set("line_width", "0")?
+    assert s.width_or_auto(s.line_width) == 0.42
+    s.set("outer_wall_line_width", "150%")?
+    assert shown(s, "outer_wall_line_width") == "0.6"
+}
+
+test "a percentage of a related speed sets the speed" {
+    let s = conf.Settings.default()
+    s.set("gap_infill_speed", "50%")?
+    assert shown(s, "gap_infill_speed") == "100"
+    s.set("small_perimeter_speed", "50%")?
+    assert shown(s, "small_perimeter_speed") == "60"
+    s.set("overhang_1_4_speed", "25%")?
+    assert shown(s, "overhang_1_4_speed") == "30"
+}
+
+test "a percentage on a key with no reference is refused" {
+    let s = conf.Settings.default()
+    assert failure_of(s, "layer_height", "50%").contains("takes no percentage")
+}
+
+test "an indexed key sets one extruder and adds default extruders before it" {
+    let s = conf.Settings.default()
+    s.set("nozzle_temperature[2]", "240")?
+    assert s.filaments.len() == 3
+    assert shown(s, "nozzle_temperature[2]") == "240"
+    assert shown(s, "nozzle_temperature[1]") == "220"
+    assert shown(s, "nozzle_temperature") == "220"
+    assert s.get("filament_type[5]").is_none()
+}
+
+test "a filament key without an index sets every extruder" {
+    let s = conf.Settings.default()
+    s.set("nozzle_temperature[2]", "240")?
+    s.set("filament_type", "PETG")?
+    assert shown(s, "filament_type[0]") == "PETG"
+    assert shown(s, "filament_type[1]") == "PETG"
+    assert shown(s, "filament_type[2]") == "PETG"
+}
+
+test "unknown keys fail as unknown, and a settings key takes no index" {
+    let s = conf.Settings.default()
+    assert failure_of(s, "no_such_key", "1") == "unknown"
+    assert failure_of(s, "printer_model[1]", "x") == "unknown"
+    assert s.get("no_such_key").is_none()
+}
+
+test "values outside the limits fail with a sentence that names the key and the limits" {
+    let s = conf.Settings.default()
+    let m = failure_of(s, "layer_height", "9")
+    assert m.contains("layer_height")
+    assert m.contains("1.5 mm")
+    let p = failure_of(s, "sparse_infill_density", "150%")
+    assert p.contains("sparse_infill_density")
+    assert p.contains("100%")
+    let t = failure_of(s, "nozzle_temperature", "500")
+    assert t.contains("400")
+}
+
+test "a value of the wrong kind fails with a sentence that says what it needs" {
+    let s = conf.Settings.default()
+    assert failure_of(s, "wipe", "maybe").contains("1, 0, true or false")
+    assert failure_of(s, "wall_loops", "2.5").contains("not a whole number")
+    assert failure_of(s, "layer_height", "abc").contains("not a number")
+    assert failure_of(s, "sparse_infill_pattern", "zigzag2").contains("not one of the choices")
+    assert failure_of(s, "nozzle_temperature[16]", "200").contains("past the last extruder")
+}
+
+test "a percentage that is not a number fails" {
+    let s = conf.Settings.default()
+    assert failure_of(s, "sparse_infill_density", "abc%").contains("not a number")
+}
+
+test "keys with a reference refuse a value that is out of range after resolving" {
+    let s = conf.Settings.default()
+    assert failure_of(s, "line_width", "-5%").contains("outside the limits")
+}

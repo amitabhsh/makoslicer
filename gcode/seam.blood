@@ -1,0 +1,228 @@
+/// Where closed loops start.
+namespace gcode
+
+/// How sharp the turn at point `i` is, in radians, and whether it goes into the material. Loops
+/// keep the material on their left, so a right turn is a concave corner.
+priv fn turn_at(pts: [geom.Pt], i: u64) -> (f64, bool) {
+    let n = pts.len()
+    let (a, b, c) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n])
+    let (ux, uy) = ((b.x - a.x).to_f64(), (b.y - a.y).to_f64())
+    let (vx, vy) = ((c.x - b.x).to_f64(), (c.y - b.y).to_f64())
+    let cross = ux * vy - uy * vx
+    let dot = ux * vx + uy * vy
+    (std.f64.atan2(cross.abs(), dot), cross < 0.0)
+}
+
+/// How good a place point `i` is to hide a seam: 0 on a straight run, more at corners, most at
+/// concave ones.
+priv fn corner_score(pts: [geom.Pt], i: u64) -> f64 {
+    let (angle, concave) = turn_at(pts, i)
+    if angle < 0.35 { return 0.0 }
+    let sharp = angle.min(1.5707963267948966) / 1.5707963267948966
+    if concave { 2.0 * sharp } else { sharp }
+}
+
+/// The nearest point of the loop to `p`: the segment it is on and the point.
+priv fn loop_nearest(pts: [geom.Pt], p: geom.Pt) -> (u64, geom.Pt) {
+    let n = pts.len()
+    let (best, seg, at): (f64, u64, geom.Pt) = (std.f64.MAX, 0, pts[0])
+    for i in 0..n {
+        let q = geom.nearest_on(pts[i], pts[(i + 1) % n], p)
+        let d = geom.dist2(p, q).to_f64()
+        if d < best {
+            best = d
+            seg = i
+            at = q
+        }
+    }
+    (seg, at)
+}
+
+/// Turns the loop so that it starts at point `k`.
+priv fn start_at(mut p: path.Path, k: u64) {
+    let n = p.pts.len()
+    if k == 0 || k >= n { return }
+    let pts: Vec<geom.Pt> = Vec.with_capacity(n)
+    for i in 0..n { pts.push(p.pts[(k + i) % n]) }
+    p.pts = pts
+    if p.widths.len() == n {
+        let widths: Vec<i64> = Vec.with_capacity(n)
+        for i in 0..n { widths.push(p.widths[(k + i) % n]) }
+        p.widths = widths
+    }
+}
+
+/// Makes `q`, a point on segment `seg`, the start of the loop, adding it unless an end of the
+/// segment is within 0.05 mm.
+priv fn start_on(mut p: path.Path, seg: u64, q: geom.Pt) {
+    let n = p.pts.len()
+    let next = (seg + 1) % n
+    if geom.dist2(p.pts[seg], q) <= 2500 {
+        start_at(mut p, seg)
+        return
+    }
+    if geom.dist2(p.pts[next], q) <= 2500 {
+        start_at(mut p, next)
+        return
+    }
+    let along = geom.dist(p.pts[seg], q) / geom.dist(p.pts[seg], p.pts[next])
+    let pts: Vec<geom.Pt> = Vec.with_capacity(n + 1)
+    let widths: Vec<i64> = []
+    for i in 0..n {
+        pts.push(p.pts[i])
+        if p.widths.len() == n { widths.push(p.widths[i]) }
+        if i == seg {
+            pts.push(q)
+            if p.widths.len() == n {
+                widths.push(p.widths[seg] + ((p.widths[next] - p.widths[seg]).to_f64() * along).round().to_i64())
+            }
+        }
+    }
+    p.pts = pts
+    p.widths = widths
+    start_at(mut p, seg + 1)
+}
+
+/// Starts near the nozzle, going up to 2 mm further for a corner that hides the seam.
+priv fn seam_nearest(mut p: path.Path, from: geom.Pt) {
+    let (seg, q) = loop_nearest(p.pts, from)
+    let best = geom.dist(from, q)
+    let corner: Option<u64> = .None
+    for i in 0..p.pts.len() {
+        let score = corner_score(p.pts, i)
+        if score > 0.0 {
+            let cost = geom.dist(from, p.pts[i]) - 1000.0 * score
+            if cost < best {
+                best = cost
+                corner = .Some(i)
+            }
+        }
+    }
+    if corner is .Some(k) { start_at(mut p, k) } else { start_on(mut p, seg, q) }
+}
+
+/// Starts at the point farthest back (largest y, then smallest x).
+priv fn seam_back(mut p: path.Path) {
+    let k: u64 = 0
+    for i in 1..p.pts.len() {
+        let (a, b) = (p.pts[i], p.pts[k])
+        if a.y > b.y || (a.y == b.y && a.x < b.x) { k = i }
+    }
+    start_at(mut p, k)
+}
+
+/// A scrambled version of `x` (the splitmix64 steps).
+@overflow(wrap)
+priv fn scramble(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// Starts at a place along the loop that depends only on the loop and the layer.
+priv fn seam_random(mut p: path.Path, layer: u64) {
+    let n = p.pts.len()
+    let low: u64 = 0
+    for i in 1..n {
+        let (a, b) = (p.pts[i], p.pts[low])
+        if a.y < b.y || (a.y == b.y && a.x < b.x) { low = i }
+    }
+    start_at(mut p, low)
+    let total = 0.0
+    for i in 0..n { total += geom.dist(p.pts[i], p.pts[(i + 1) % n]) }
+    let h = scramble(scramble(layer) ^ (p.pts[0].x.to_u64() << 32) ^ p.pts[0].y.to_u64())
+    let left = total * ((h % 1_000_000).to_f64() / 1_000_000.0)
+    for i in 0..n {
+        let (a, b) = (p.pts[i], p.pts[(i + 1) % n])
+        let d = geom.dist(a, b)
+        if left <= d && d > 0.0 {
+            let t = left / d
+            let q = geom.pt(a.x + ((b.x - a.x).to_f64() * t).round().to_i64(), a.y + ((b.y - a.y).to_f64() * t).round().to_i64())
+            start_on(mut p, i, q)
+            return
+        }
+        left -= d
+    }
+}
+
+/// The seam of a loop one layer down, with the box of that loop.
+@derive(Copy)
+priv struct Seamed { at: geom.Pt, lo: geom.Pt, hi: geom.Pt }
+
+priv fn box_of(pts: [geom.Pt]) -> (geom.Pt, geom.Pt) {
+    let b = geom.Box.none()
+    for q in pts { b = b.with(q) }
+    (b.min, b.max)
+}
+
+/// The seam below that belongs to a loop with box `lo`..`hi`: the one whose loop overlaps it and
+/// that is closest to the middle of this box.
+priv fn seam_below(below: [Seamed], lo: geom.Pt, hi: geom.Pt) -> Option<geom.Pt> {
+    let found: Option<geom.Pt> = .None
+    let best: i64 = std.i64.MAX
+    for s in below {
+        if s.lo.x > hi.x || lo.x > s.hi.x || s.lo.y > hi.y || lo.y > s.hi.y { continue }
+        // The box of the same feature one layer down has nearly the same corners.
+        let d = geom.dist2(s.lo, lo) + geom.dist2(s.hi, hi)
+        if d < best {
+            best = d
+            found = .Some(s.at)
+        }
+    }
+    found
+}
+
+/// Starts next to the seam below: at a corner within 1 mm of it if there is one, else at the
+/// nearest point. Without a seam below, at the best corner, furthest back.
+priv fn seam_aligned(mut p: path.Path, below: Option<geom.Pt>) {
+    let n = p.pts.len()
+    if below is .Some(q) {
+        let (seg, at) = loop_nearest(p.pts, q)
+        if geom.dist(at, q) <= 3000.0 {
+            let best = 0.0
+            let corner: Option<u64> = .None
+            for i in 0..n {
+                let d = geom.dist(p.pts[i], q)
+                if d > 1000.0 { continue }
+                let score = corner_score(p.pts, i)
+                if score == 0.0 { continue }
+                let value = score - d / 2000.0
+                if corner.is_none() || value > best {
+                    best = value
+                    corner = .Some(i)
+                }
+            }
+            if corner is .Some(k) { start_at(mut p, k) } else { start_on(mut p, seg, at) }
+            return
+        }
+    }
+    let best = -1.0
+    let k: u64 = 0
+    for i in 0..n {
+        let score = corner_score(p.pts, i)
+        let (a, b) = (p.pts[i], p.pts[k])
+        if score > best + 0.001 || (score > best - 0.001 && (a.y > b.y || (a.y == b.y && a.x < b.x))) {
+            best = score
+            k = i
+        }
+    }
+    start_at(mut p, k)
+}
+
+priv fn is_seamed(p: path.Path) -> bool { p.closed && p.pts.len() > 2 && p.role == .OuterWall }
+
+/// Places the aligned seams of all layers, bottom up.
+priv fn align_seams(mut layers: [path.Layer]) {
+    let below: Vec<Seamed> = []
+    for l in mut layers {
+        let here: Vec<Seamed> = []
+        for p in mut l.paths {
+            if !is_seamed(p) { continue }
+            let (lo, hi) = box_of(p.pts)
+            seam_aligned(mut p, seam_below(below, lo, hi))
+            here.push(Seamed { at: p.pts[0], lo, hi })
+        }
+        below = here
+    }
+}

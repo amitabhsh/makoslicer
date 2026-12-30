@@ -1,0 +1,41 @@
+/// What is printed: triangle meshes and how they stand on the plate. Millimetres.
+namespace model
+
+@derive(Copy, std.Show)
+pub struct model.V3 { pub x: f32, pub y: f32, pub z: f32 }
+
+pub fn model.v3(x: f32, y: f32, z: f32) -> model.V3 { model.V3 { x, y, z } }
+
+/// Corner numbers, counterclockwise seen from outside.
+@derive(Copy, std.Eq, std.Show)
+pub struct model.Tri { pub a: u32, pub b: u32, pub c: u32 }
+
+/// Corners that lie at the same place are the same corner.
+pub struct model.Mesh { pub verts: Vec<model.V3>, pub tris: Vec<model.Tri> }
+
+/// One thing on the plate. `tool` is the extruder, from 0. `settings` has keys and values that
+/// differ from the print's own settings for this object only.
+pub struct model.Object {
+    pub name: str
+    pub mesh: model.Mesh
+    pub tool: u8 = 0
+    pub settings: Vec<(str, str)> = []
+}
+
+pub struct model.Scene { pub objects: Vec<model.Object> }
+
+/// The file can't be used. `why` is a sentence for the person who opened it.
+@derive(std.Show)
+pub struct model.BadFile { pub why: str }
+
+@derive(Copy, std.Show)
+pub struct model.Bounds { pub min: model.V3, pub max: model.V3 }
+
+pub fn model.Mesh.bounds(m: model.Mesh) -> model.Bounds {
+    let (lo, hi) = (model.v3(1.0e30, 1.0e30, 1.0e30), model.v3(-1.0e30, -1.0e30, -1.0e30))
+    for v in m.verts {
+        lo = model.v3(lo.x.min(v.x), lo.y.min(v.y), lo.z.min(v.z))
+        hi = model.v3(hi.x.max(v.x), hi.y.max(v.y), hi.z.max(v.z))
+    }
+    model.Bounds { min: lo, max: hi }
+}

@@ -1,0 +1,127 @@
+namespace model
+
+test "an empty file is refused in plain words" {
+    let r = try model.load("empty.stl", std.bytes.of_str(""))
+    assert r.is_err()
+    if r.err() is .Some(e) { assert e.why == "The file is empty." }
+}
+
+test "a STEP file is refused as not supported yet" {
+    let r = try model.load("part.step", std.bytes.of_str("ISO-10303-21;\nHEADER;\nENDSEC;\n"))
+    assert r.is_err()
+    if r.err() is .Some(e) { assert e.why.contains("STEP files are not supported yet") }
+}
+
+test "a file of a kind MakoSlicer does not read is refused by name" {
+    let r = try model.load("notes.txt", std.bytes.of_str("just some words in a text file"))
+    assert r.is_err()
+    if r.err() is .Some(e) { assert e.why.contains("notes.txt") }
+}
+
+test "the file name without its folders and extension names the object" {
+    let s = model.load("parts/bracket.stl", model.write_stl(fixture_cube()))?
+    assert s.objects[0].name == "bracket"
+    assert s.objects[0].mesh.tris.len() == 12
+}
+
+test "a binary STL loads whatever its name, by its contents" {
+    let s = model.load("no_extension", model.write_stl(fixture_cube()))?
+    assert s.objects[0].mesh.tris.len() == 12
+}
+
+test "an ASCII STL loads by its contents" {
+    let s = model.load("cube.stl", fixture_ascii(fixture_cube()))?
+    assert s.objects[0].mesh.tris.len() == 12
+}
+
+test "every cut of a binary STL fails in a plain sentence and none of them traps" {
+    let bytes = model.write_stl(fixture_cube())
+    let failed: u64 = 0
+    for n in 0..bytes.len() {
+        let r = try model.load("cube.stl", bytes[0..n])
+        if r.is_err() { failed += 1 }
+    }
+    assert failed == bytes.len()
+    let whole = model.load("cube.stl", bytes)?
+    assert whole.objects[0].mesh.tris.len() == 12
+}
+
+test "every cut of an ASCII STL before its endsolid line fails and none of them traps" {
+    let text = fixture_ascii(fixture_cube())
+    let failed: u64 = 0
+    for n in 0..text.len() - 14 {
+        let r = try model.load("cube.stl", text[0..n])
+        if r.is_err() { failed += 1 }
+    }
+    assert failed == text.len() - 14
+}
+
+test "every cut of a 3MF fails and none of them traps" {
+    let zipped = zip_pack([ZipOut { name: "3D/3dmodel.model", body: std.bytes.of_str(fixture_part_xml().replace("</resources>", "</resources><build><item objectid=\"7\"/></build>")) }])
+    let failed: u64 = 0
+    for n in 0..zipped.len() {
+        let r = try model.load("cube.3mf", zipped[0..n])
+        if r.is_err() { failed += 1 }
+    }
+    assert failed == zipped.len()
+    let whole = model.load("cube.3mf", zipped)?
+    assert whole.objects[0].mesh.tris.len() == 12
+}
+
+test "every cut of an OBJ file is read or refused, and none of them traps" {
+    let text = fixture_obj(fixture_cube())
+    let read: u64 = 0
+    for n in 0..text.len() {
+        let r = try model.load("cube.obj", text[0..n])
+        if r.is_ok() { read += 1 }
+    }
+    assert read < text.len()
+    let whole = model.load("cube.obj", text)?
+    assert whole.objects[0].mesh.tris.len() == 12
+}
+
+test "a binary STL with a count far larger than its size is refused without reserving memory" {
+    let bytes = model.write_stl(fixture_cube())
+    bytes[80] = 255
+    bytes[81] = 255
+    bytes[82] = 255
+    bytes[83] = 127
+    let r = try model.load("big.stl", bytes)
+    assert r.is_err()
+}
+
+/// Loads the file once for each of two changed bytes at each position, restoring the byte after each
+/// try. Returns how many loads were made and how many were refused. A trap would end the test.
+priv fn load_flipped_all(name: str, mut bytes: Vec<u8>) -> (u64, u64) {
+    let calls: u64 = 0
+    let refused: u64 = 0
+    let masks: [u8; 2] = [255, 1]
+    for i in 0..bytes.len() {
+        let original = bytes[i]
+        for m in masks {
+            bytes[i] = original ^ m
+            let r = try model.load(name, bytes)
+            calls += 1
+            if r.is_err() { refused += 1 }
+        }
+        bytes[i] = original
+    }
+    (calls, refused)
+}
+
+test "a changed byte in a binary STL, an ASCII STL, an OBJ or a 3MF is read or refused and never traps" {
+    let zipped = zip_pack([ZipOut { name: "3D/3dmodel.model", body: std.bytes.of_str(fixture_part_xml().replace("</resources>", "</resources><build><item objectid=\"7\"/></build>")) }])
+    let stl = model.write_stl(fixture_cube())
+    let text = fixture_ascii(fixture_cube())
+    let obj = fixture_obj(fixture_cube())
+    let (c1, r1) = load_flipped_all("a.stl", mut stl)
+    let (c2, r2) = load_flipped_all("a.stl", mut text)
+    let (c3, r3) = load_flipped_all("a.obj", mut obj)
+    let (c4, r4) = load_flipped_all("a.3mf", mut zipped)
+    assert c1 == 2 * 684
+    assert c2 == 2 * text.len()
+    assert c3 == 2 * obj.len()
+    assert c4 == 2 * zipped.len()
+    assert r1 > 0
+    assert r4 > 0
+}

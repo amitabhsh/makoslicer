@@ -1,0 +1,74 @@
+/// How fast each role is printed and how hard it accelerates.
+namespace gcode
+
+priv fn is_wall(r: path.Role) -> bool { r == .OuterWall || r == .InnerWall || r == .OverhangWall }
+
+priv fn base_speed(s: conf.Settings, r: path.Role, first: bool) -> f64 {
+    if first {
+        return match r {
+            .SparseFill | .SolidFill | .BottomSurface | .TopSurface => s.initial_layer_infill_speed,
+            _ => s.initial_layer_speed
+        }
+    }
+    match r {
+        .OuterWall | .OverhangWall => s.outer_wall_speed,
+        .InnerWall | .PrimeTower => s.inner_wall_speed,
+        .GapFill => s.gap_infill_speed,
+        .SparseFill => s.sparse_infill_speed,
+        .SolidFill | .BottomSurface => s.internal_solid_infill_speed,
+        .TopSurface => s.top_surface_speed,
+        .Bridge => s.bridge_speed,
+        .InternalBridge => s.internal_bridge_speed,
+        .Ironing => s.ironing_speed,
+        .Support | .Raft => s.support_speed,
+        .SupportInterface => s.support_interface_speed,
+        .Skirt | .Brim => s.initial_layer_speed
+    }
+}
+
+/// The speed of a wall that hangs over by `part` (0 to 1), between the four settings. One that
+/// hangs completely free is a bridge.
+priv fn overhang_speed(s: conf.Settings, base: f64, part: f64) -> f64 {
+    if part >= 0.99 { return s.bridge_speed.min(base) }
+    let marks: [f64; 5] = [base, s.overhang_1_4_speed, s.overhang_2_4_speed, s.overhang_3_4_speed, s.overhang_4_4_speed]
+    let at = part.max(0.0).min(1.0) * 4.0
+    let k = std.num.min(at.to_u64(), 3)
+    let t = at - k.to_f64()
+    (marks[k] + (marks[k + 1] - marks[k]) * t).min(base)
+}
+
+/// mm/s for a path, before the limit on how much plastic can melt. `length` is in micrometres.
+priv fn path_speed(s: conf.Settings, p: path.Path, length: f64, first: bool) -> f64 {
+    let v = base_speed(s, p.role, first)
+    if p.speed > 0.0 {
+        v = p.speed
+    } else {
+        let part = if p.role == .OverhangWall && p.overhang <= 0.0 { 1.0 } else { p.overhang }
+        if s.enable_overhang_speed && is_wall(p.role) && part > 0.0 { v = v.min(overhang_speed(s, v, part)) }
+        // The threshold is a radius in millimetres; zero turns this off.
+        if s.small_perimeter_threshold > 0.0 && p.closed && is_wall(p.role) && length <= 6283.185307179586 * s.small_perimeter_threshold {
+            v = v.min(s.small_perimeter_speed)
+        }
+    }
+    v.min(s.machine_max_speed_x.min(s.machine_max_speed_y)).max(1.0)
+}
+
+priv fn path_accel(s: conf.Settings, r: path.Role, first: bool) -> f64 {
+    let a = if first {
+        s.initial_layer_acceleration
+    } else {
+        match r {
+            .OuterWall | .OverhangWall => s.outer_wall_acceleration,
+            .InnerWall => s.inner_wall_acceleration,
+            .TopSurface => s.top_surface_acceleration,
+            _ => s.default_acceleration
+        }
+    }
+    limited_accel(s, if a > 0.0 { a } else { s.default_acceleration })
+}
+
+priv fn limited_accel(s: conf.Settings, a: f64) -> f64 {
+    let top = s.machine_max_acceleration_x.min(s.machine_max_acceleration_y)
+    let v = if a > 0.0 { a.min(top) } else { top }
+    v.max(1.0)
+}

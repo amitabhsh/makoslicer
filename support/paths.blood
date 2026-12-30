@@ -1,0 +1,136 @@
+/// Support areas as lines to print.
+namespace support
+
+priv fn loop_path(l: geom.Loop, role: path.Role, width: i64) -> path.Path { path.Path { pts: l.pts.clone(), role, width, closed: true } }
+
+priv fn line_path(move l: geom.Line, role: path.Role, width: i64) -> path.Path { path.Path { pts: l.pts.clone(), role, width } }
+
+/// `count` walls just inside the edge of `area`; returns the area left inside them.
+priv fn walls_in(area: geom.Polys, count: u64, width: i64, role: path.Role, mut out: Vec<path.Path>) -> geom.Polys {
+    for k in 0..count {
+        let at = geom.offset(area, -(width / 2 + k.to_i64() * width), geom.MITER)
+        for l in at.loops { out.push(loop_path(l, role, width)) }
+    }
+    geom.offset(area, -(count.to_i64() * width), geom.MITER)
+}
+
+/// Lines in `area`, whose edge is `width / 2` outside the outermost centre. An island too small
+/// for a fill line gets an outline instead, and one narrower than a line is left out.
+priv fn lines_in(area: geom.Polys, pitch: i64, width: i64, upright: bool, role: path.Role, mut out: Vec<path.Path>) {
+    for island in geom.islands(area) {
+        let inner = geom.offset(island, -(width / 2), geom.MITER)
+        let lines = filled(inner, pitch, upright)
+        if lines.is_empty() {
+            for l in inner.loops { out.push(loop_path(l, role, width)) }
+        }
+        for l in lines { out.push(line_path(move l.clone(), role, width)) }
+    }
+}
+
+/// A convex outline moved inwards by `d`, each side staying a side. Nothing when it is not convex
+/// or too small for that.
+priv fn shrunk(l: geom.Loop, d: i64) -> Option<geom.Loop> {
+    let n = l.pts.len()
+    if n < 3 { return .None }
+    let pts: Vec<geom.Pt> = Vec.with_capacity(n)
+    for i in 0..n {
+        let (a, p, b) = (l.pts[(i + n - 1) % n], l.pts[i], l.pts[(i + 1) % n])
+        if geom.cross(a, p, b) <= 0 { return .None }
+        let (u, v) = (geom.dist(a, p), geom.dist(p, b))
+        // The inward normals of the two sides at `p`.
+        let (x0, y0) = ((a.y - p.y).to_f64() / u, (p.x - a.x).to_f64() / u)
+        let (x1, y1) = ((p.y - b.y).to_f64() / v, (b.x - p.x).to_f64() / v)
+        let k = d.to_f64() / (1.0 + x0 * x1 + y0 * y1).max(0.1)
+        pts.push(geom.pt(p.x + ((x0 + x1) * k).round().to_i64(), p.y + ((y0 + y1) * k).round().to_i64()))
+    }
+    for i in 0..n {
+        let (a, b, c, e) = (l.pts[i], l.pts[(i + 1) % n], pts[i], pts[(i + 1) % n])
+        if (b.x - a.x) * (e.x - c.x) + (b.y - a.y) * (e.y - c.y) <= 0 { return .None }
+    }
+    .Some(geom.Loop { pts })
+}
+
+/// The walls of the branches that are plain convex rounds, which needs no offsetting. Returns the
+/// area left inside them, and the outlines that are not that simple.
+priv fn round_walls(area: geom.Polys, count: u64, width: i64, mut out: Vec<path.Path>) -> (geom.Polys, geom.Polys) {
+    let inner: Vec<geom.Loop> = []
+    let rest: Vec<geom.Loop> = []
+    let holes = for l in area.loops { if l.area2() <= 0 { break true } } else { false }
+    for l in area.loops {
+        if holes {
+            rest.push(l.clone())
+            continue
+        }
+        if shrunk(l, width / 2 + (count.to_i64() - 1) * width) is .Some(_) {
+            for k in 0..count {
+                if shrunk(l, width / 2 + k.to_i64() * width) is .Some(w) { out.push(loop_path(w, .Support, width)) }
+            }
+            if shrunk(l, count.to_i64() * width) is .Some(w) { inner.push(move w) }
+        } else {
+            rest.push(l.clone())
+        }
+    }
+    (geom.Polys { loops: inner }, geom.Polys { loops: rest })
+}
+
+/// Tree branches: walls, and sparse lines only inside thick trunks. A layer is offset as a whole,
+/// which is far quicker than branch by branch.
+priv fn branches(area: geom.Polys, pitch: i64, width: i64, walls: u64, mut out: Vec<path.Path>) {
+    let count = std.num.max(walls, 1)
+    let (inner, rest) = round_walls(area, count, width, mut out)
+    let from = out.len()
+    if !rest.is_empty() {
+        let within = walls_in(rest, count, width, .Support, mut out)
+        for l in within.loops { inner.loops.push(l.clone()) }
+    }
+    let walled = out.len()
+    // Thickness is told by area over outline: shrinking thin rings far is slow.
+    let thick: Vec<geom.Loop> = []
+    for island in geom.islands(inner) {
+        let around = 0.0
+        for l in island.loops { around += l.length() }
+        if island.area_mm2() * 2_000_000.0 > around * pitch.to_f64() / 2.0 { gather(mut thick, island) }
+    }
+    if !thick.is_empty() {
+        for l in filled(geom.Polys { loops: thick }, pitch, false) { out.push(line_path(move l.clone(), .Support, width)) }
+    }
+    // A tip narrower than the line still gets an outline.
+    for l in rest.loops {
+        if l.area2() <= 0 { continue }
+        let outline = geom.Polys { loops: [l.clone()] }
+        let box = geom.bounds(outline)
+        if box.max.x - box.min.x > 3 * width && box.max.y - box.min.y > 3 * width { continue }
+        let found = for i in from..walled {
+            if box.meets(geom.Box.none().with(out[i].pts[0])) && outline.contains(out[i].pts[0]) { break true }
+        } else {
+            false
+        }
+        if !found { out.push(loop_path(l, .Support, width)) }
+    }
+}
+
+/// The lines that print the support of one layer.
+pub fn support.paths(a: support.Areas, layer: u64, slab: path.Slab, s: conf.Settings) -> Vec<path.Path> {
+    let out: Vec<path.Path> = []
+    if a.body.is_empty() && a.interface.is_empty() || slab.height() <= 0 { return out }
+    let first = layer == 0
+    let width = std.num.max(conf.um(if first { s.initial_layer_line_width } else { s.support_line_width }), 100)
+    // The spacing settings are the gaps between lines.
+    let sparse = width + std.num.max(conf.um(s.support_base_pattern_spacing), 0)
+    let dense = width + std.num.max(conf.um(s.support_interface_spacing), 0)
+    if first {
+        // Denser and walled, to stick to the plate.
+        let pitch = std.num.min(sparse, width * 2)
+        let inner = walls_in(a.body, 1, width, .Support, mut out)
+        lines_in(inner, pitch, width, false, .Support, mut out)
+        let under = walls_in(a.interface, 1, width, .SupportInterface, mut out)
+        lines_in(under, std.num.min(dense, pitch), width, true, .SupportInterface, mut out)
+        return out
+    }
+    match s.support_type {
+        .NormalAuto => lines_in(a.body, sparse, width, false, .Support, mut out),
+        .TreeAuto => branches(a.body, sparse, width, s.tree_support_wall_count, mut out),
+    }
+    lines_in(a.interface, dense, width, true, .SupportInterface, mut out)
+    out
+}

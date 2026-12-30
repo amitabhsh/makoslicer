@@ -1,0 +1,15 @@
+/// Failures and shared limits of the conf package.
+namespace conf
+
+/// The settings key is not one that exists.
+pub struct conf.Unknown { pub key: str }
+
+/// A value is not a number, is outside its limits or is not one of the choices. The message is a
+/// sentence that names the key, the value and the limits.
+pub struct conf.BadValue { pub message: str }
+
+/// A profile is not a JSON object of strings and arrays of strings.
+pub struct conf.BadProfile { pub message: str }
+
+/// Most extruders that a settings set can hold.
+pub const conf.MAX_EXTRUDERS: u64 = 16

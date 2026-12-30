@@ -1,0 +1,49 @@
+namespace walls
+
+/// A wavy ring with `n` points and a round hole, like a detailed layer of a model.
+priv fn wavy(n: u64, radius: f64, phase: f64) -> geom.Polys {
+    let outer: Vec<geom.Pt> = []
+    let hole: Vec<geom.Pt> = []
+    for i in 0..n * 3 / 4 {
+        let t = i.to_f64() / (n * 3 / 4).to_f64() * 6.283185307179586
+        let r = radius + 900.0 * std.f64.sin(t * 40.0 + phase)
+        outer.push(geom.pt((r * std.f64.cos(t)).round().to_i64(), (r * std.f64.sin(t)).round().to_i64()))
+    }
+    for i in 0..n / 4 {
+        let t = -(i.to_f64() / (n / 4).to_f64()) * 6.283185307179586
+        hole.push(geom.pt((radius * 0.5 * std.f64.cos(t)).round().to_i64(), (radius * 0.5 * std.f64.sin(t)).round().to_i64()))
+    }
+    geom.Polys { loops: [geom.Loop { pts: outer }, geom.Loop { pts: hole }] }
+}
+
+priv fn run(mut b: std.perf.Bencher, below: geom.Polys) -> u64 { run_with(mut b, below, conf.Settings.default()) }
+
+priv fn run_with(mut b: std.perf.Bencher, below: geom.Polys, s: conf.Settings) -> u64 {
+    let p = wavy(2000, 40000.0, 0.0)
+    let n: u64 = 0
+    while b.step() { n += walls.build(p, below, 1, 200, s).paths.len() }
+    n
+}
+
+pub fn bench_walls_2000(mut b: std.perf.Bencher) -> u64 { run(mut b, wavy(2000, 40000.0, 0.0)) }
+
+pub fn bench_walls_2000_classic(mut b: std.perf.Bencher) -> u64 {
+    let s = conf.Settings.default()
+    s.wall_generator = .Classic
+    run_with(mut b, wavy(2000, 40000.0, 0.0), s)
+}
+
+pub fn bench_walls_2000_overhang(mut b: std.perf.Bencher) -> u64 { run(mut b, wavy(2000, 40000.0, 0.02)) }
+
+pub fn bench_walls_thin_wedges(mut b: std.perf.Bencher) -> u64 {
+    let loops: Vec<geom.Loop> = []
+    for i in 0..20i64 {
+        let y = i * 4000
+        loops.push(geom.Loop { pts: [geom.pt(0, y), geom.pt(30000, y + 1400), geom.pt(30000, y + 1600), geom.pt(0, y + 3000)] })
+    }
+    let p = geom.Polys { loops }
+    let s = conf.Settings.default()
+    let n: u64 = 0
+    while b.step() { n += walls.build(p, p, 1, 200, s).paths.len() }
+    n
+}

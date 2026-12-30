@@ -1,0 +1,53 @@
+namespace gcode
+
+/// Run on one core. 200 layers of 10 loops with 100 sides each: 200,000 extrusions.
+priv fn big_plan() -> path.Plan {
+    let layers: Vec<path.Layer> = []
+    for i in 0..200 {
+        let paths: Vec<path.Path> = []
+        for k in 0..10 {
+            let pts: Vec<geom.Pt> = []
+            for n in 0..100 {
+                let t = n.to_f64() / 100.0 * 6.283185307179586
+                let r = 5000.0 + 3000.0 * k.to_f64() + 40.0 * std.f64.sin(t * 17.0)
+                pts.push(geom.pt(100000 + (r * std.f64.cos(t)).round().to_i64(), 100000 + (r * std.f64.sin(t)).round().to_i64()))
+            }
+            paths.push(path.Path { pts, role: if k == 0 { .OuterWall } else { .InnerWall }, width: 420, closed: true })
+        }
+        let z = i.to_i64() * 200
+        layers.push(path.Layer { slab: path.Slab { bottom: z, top: z + 200 }, paths, outline: geom.Polys.none() })
+    }
+    path.Plan { layers, objects: [] }
+}
+
+pub fn bench_gcode_write_200k(mut b: std.perf.Bencher) -> u64 {
+    let p = big_plan()
+    let s = conf.Settings.default()
+    let n: u64 = 0
+    provide { std.tasks.Tasks.Deterministic } { while b.step() { n += gcode.write(p, s).text.len() } }
+    n
+}
+
+/// One layer of 10,000 short lines.
+priv fn dense_plan() -> path.Plan {
+    let paths: Vec<path.Path> = []
+    for k in 0..10000 {
+        let x = ((k * 7919) % 10000).to_i64() * 20
+        let y = ((k * 104729) % 9973).to_i64() * 20
+        paths.push(path.Path { pts: [geom.pt(x, y), geom.pt(x + 900, y + 300)], role: .SparseFill, width: 420 })
+    }
+    path.Plan { layers: [path.Layer { slab: path.Slab { bottom: 0, top: 200 }, paths, outline: geom.Polys.none() }], objects: [] }
+}
+
+pub fn bench_gcode_order_10k_paths(mut b: std.perf.Bencher) -> u64 {
+    let s = conf.Settings.default()
+    let n: u64 = 0
+    provide { std.tasks.Tasks.Deterministic } {
+        while b.step() {
+            let p = dense_plan()
+            gcode.order(mut p, s)
+            n += p.layers[0].paths.len()
+        }
+    }
+    n
+}

@@ -1,0 +1,115 @@
+namespace geom
+
+/// Twice the signed area: positive when the outline runs counterclockwise.
+pub fn geom.Loop.area2(l: geom.Loop) -> i64 {
+    let n = l.pts.len()
+    if n < 3 { return 0 }
+    let o = l.pts[0]
+    let sum: i64 = 0
+    for i in 1..n - 1 { sum += geom.cross(o, l.pts[i], l.pts[i + 1]) }
+    sum
+}
+
+/// Signed area in square millimetres.
+pub fn geom.Loop.area_mm2(l: geom.Loop) -> f64 { l.area2().to_f64() / 2_000_000.0 }
+
+/// Area in square millimetres, holes taken off.
+pub fn geom.Polys.area_mm2(p: geom.Polys) -> f64 {
+    let sum = 0.0
+    for l in p.loops { sum += l.area_mm2() }
+    sum
+}
+
+/// The length of an outline in micrometres.
+pub fn geom.Loop.length(l: geom.Loop) -> f64 {
+    let sum = 0.0
+    let n = l.pts.len()
+    for i in 0..n { sum += geom.dist(l.pts[i], l.pts[(i + 1) % n]) }
+    sum
+}
+
+/// The length of a path in micrometres.
+pub fn geom.Line.length(l: geom.Line) -> f64 {
+    let sum = 0.0
+    for i in 1..l.pts.len() { sum += geom.dist(l.pts[i - 1], l.pts[i]) }
+    sum
+}
+
+pub fn geom.Box.none() -> geom.Box { geom.Box { min: geom.pt(std.i64.MAX, std.i64.MAX), max: geom.pt(std.i64.MIN, std.i64.MIN) } }
+pub fn geom.Box.is_empty(b: geom.Box) -> bool { b.min.x > b.max.x }
+pub fn geom.Box.with(b: geom.Box, p: geom.Pt) -> geom.Box {
+    geom.Box { min: geom.pt(std.num.min(b.min.x, p.x), std.num.min(b.min.y, p.y)), max: geom.pt(std.num.max(b.max.x, p.x), std.num.max(b.max.y, p.y)) }
+}
+pub fn geom.Box.meets(a: geom.Box, b: geom.Box) -> bool { a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y }
+
+pub fn geom.bounds(p: geom.Polys) -> geom.Box {
+    let b = geom.Box.none()
+    for l in p.loops { for q in l.pts { b = b.with(q) } }
+    b
+}
+
+/// Whether `at` is inside `p`. Points on an outline may go either way.
+pub fn geom.Polys.contains(p: geom.Polys, at: geom.Pt) -> bool {
+    let odd = false
+    for l in p.loops {
+        let n = l.pts.len()
+        if n < 3 { continue }
+        let a = l.pts[n - 1]
+        for b in l.pts {
+            if (a.y > at.y) != (b.y > at.y) {
+                let c = geom.cross(a, b, at)
+                if (b.y > a.y) == (c > 0) { odd = !odd }
+            }
+            a = b
+        }
+    }
+    odd
+}
+
+/// Moves everything by `d`.
+pub fn geom.Polys.moved(p: geom.Polys, d: geom.Pt) -> geom.Polys {
+    geom.Polys { loops: [geom.Loop { pts: [geom.pt(q.x + d.x, q.y + d.y) for q in l.pts] } for l in p.loops] }
+}
+
+/// The separate areas of `p`: each has one outer outline, first, and the holes in it.
+pub fn geom.islands(p: geom.Polys) -> Vec<geom.Polys> {
+    let out: Vec<geom.Polys> = []
+    let boxes: Vec<geom.Box> = []
+    for l in p.loops {
+        if l.area2() > 0 {
+            boxes.push(geom.bounds(geom.Polys { loops: [l.clone()] }))
+            out.push(geom.Polys { loops: [l.clone()] })
+        }
+    }
+    for l in p.loops {
+        if l.area2() >= 0 { continue }
+        // The smallest outer outline around the hole. A hole's point may touch the outline, so ask
+        // for a point just beside the hole's first piece, inside the material.
+        let best: Option<u64> = .None
+        let best_area: i64 = std.i64.MAX
+        for i in 0..out.len() {
+            if !(boxes[i].min.x <= l.pts[0].x && l.pts[0].x <= boxes[i].max.x && boxes[i].min.y <= l.pts[0].y && l.pts[0].y <= boxes[i].max.y) { continue }
+            let area = out[i].loops[0].area2()
+            if area < best_area && holds(out[i].loops[0], l) {
+                best = .Some(i)
+                best_area = area
+            }
+        }
+        if best is .Some(i) { out[i].loops.push(l.clone()) }
+    }
+    out
+}
+
+/// Whether most points of `inner` are inside `outer`.
+priv fn holds(outer: geom.Loop, inner: geom.Loop) -> bool {
+    let o = geom.Polys { loops: [outer.clone()] }
+    let n = inner.pts.len()
+    let step = std.num.max(n / 5, 1)
+    let (yes, no): (u64, u64) = (0, 0)
+    let i: u64 = 0
+    while i < n {
+        if o.contains(inner.pts[i]) { yes += 1 } else { no += 1 }
+        i += step
+    }
+    yes > no
+}

@@ -1,0 +1,75 @@
+/// From raw outlines to the area of a layer: thinned out, made valid, small gaps closed and the
+/// size corrections applied.
+namespace cut
+
+/// The settings that shape a layer, in micrometres.
+@derive(Copy)
+priv struct Finish { tolerance: f64, closing: i64, contour: i64, hole: i64, foot: i64 }
+
+priv fn finishing(s: conf.Settings) -> Finish {
+    Finish {
+        tolerance: (s.resolution * 1000.0).max(0.0),
+        closing: std.num.max(conf.um(s.slice_closing_radius), 0),
+        contour: conf.um(s.xy_contour_compensation),
+        hole: conf.um(s.xy_hole_compensation),
+        foot: std.num.max(conf.um(s.elefant_foot_compensation), 0),
+    }
+}
+
+priv fn finish(move raw: Vec<geom.Loop>, wish: Finish, first: bool) -> geom.Polys {
+    let loops: Vec<geom.Loop> = Vec.with_capacity(raw.len())
+    let doubled: i64 = 0
+    for l in raw {
+        let thinned = geom.Loop { pts: if wish.tolerance > 0.0 { thin_ring(l.pts, wish.tolerance) } else { l.pts.clone() } }
+        if thinned.pts.len() < 3 { continue }
+        let a = thinned.area2()
+        if a == 0 { continue }
+        doubled += a
+        loops.push(move thinned)
+    }
+    // A mesh that is inside out still describes a solid.
+    if doubled < 0 { for i in 0..loops.len() { turn_round(mut loops[i]) } }
+    let state = inspect(loops, wish.closing * 2)
+    let area = if state.sound { geom.Polys { loops } } else { geom.combine(loops, [], .Union) }
+    if wish.closing > 0 && state.narrow { area = geom.closed(area, wish.closing, geom.MITER) }
+    if wish.contour != 0 || wish.hole != 0 { area = compensate(area, wish.contour, wish.hole) }
+    if first && wish.foot > 0 { area = shrink_foot(area, wish.foot) }
+    area
+}
+
+priv fn turn_round(mut l: geom.Loop) {
+    let n = l.pts.len()
+    for i in 0..n / 2 {
+        let p = l.pts[i]
+        l.pts[i] = l.pts[n - 1 - i]
+        l.pts[n - 1 - i] = p
+    }
+}
+
+/// Grows outer outlines by `contour` and holes by `hole`, both of which may be negative.
+priv fn compensate(area: geom.Polys, contour: i64, hole: i64) -> geom.Polys {
+    let parts: Vec<geom.Polys> = []
+    for island in geom.islands(area) {
+        let outer = geom.offset(geom.Polys { loops: [island.loops[0].clone()] }, contour, geom.MITER)
+        let holes: Vec<geom.Polys> = []
+        for i in 1..island.loops.len() {
+            let h = island.loops[i].clone()
+            turn_round(mut h)
+            holes.push(geom.offset(geom.Polys { loops: [move h] }, hole, geom.MITER))
+        }
+        parts.push(if holes.is_empty() { outer } else { geom.diff(outer, geom.union_all(holes)) })
+    }
+    geom.union_all(parts)
+}
+
+/// The first layer drawn in by `by`, against the bulge that squashing it makes. Parts narrower
+/// than three times `by` keep their size, so that they do not vanish.
+priv fn shrink_foot(area: geom.Polys, by: i64) -> geom.Polys {
+    let shrunk = geom.offset(area, -by, geom.MITER)
+    let wide = geom.opened(area, by * 3 / 2, geom.MITER)
+    let side = by.to_f64() / 1000.0
+    let thin = geom.diff(area, wide).without_small(side * side)
+    if thin.is_empty() { return shrunk }
+    // Reach back over the strip that the shrinking opened between thin and wide parts.
+    geom.union(shrunk, geom.intersect(geom.offset(thin, by + 10, geom.MITER), area))
+}

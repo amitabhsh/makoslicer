@@ -1,0 +1,211 @@
+/// Splits wall loops into runs by how much of the line has nothing under it.
+namespace walls
+
+/// The layer below, shrunk and grown to where a line of each width hangs over by a tenth, a
+/// quarter, a half, three quarters and altogether. `on` is off when nothing can hang over. Only the first band
+/// of each width is made until a loop leaves it.
+priv struct Support { on: bool, below: geom.Polys, widths: (i64, i64), outer: Vec<geom.Strips>, inner: Vec<geom.Strips> }
+
+priv fn support_of(area: geom.Polys, below: geom.Polys, layer: u64, s: conf.Settings) -> Support {
+    let on = s.detect_overhang_wall && layer > 0 && !below.is_empty() && area != below
+    let outer = std.num.max(conf.um(s.outer_wall_line_width), 50)
+    let inner = std.num.max(conf.um(s.inner_wall_line_width), 50)
+    if !on { return Support { on, below: geom.Polys.none(), widths: (outer, inner), outer: [], inner: [] } }
+    Support { on, below: below.clone(), widths: (outer, inner), outer: [band(below, outer, 0)], inner: [band(below, inner, 0)] }
+}
+
+priv fn band(below: geom.Polys, width: i64, k: u64) -> geom.Strips {
+    let d = if k == 0 { -(width * 2 / 5) } else if k == 1 { -(width / 4) } else if k == 2 { 0 } else if k == 3 { width / 4 } else { width / 2 - 5 }
+    geom.Strips.new(geom.offset(below, d, geom.MITER))
+}
+
+/// The share of the line at `p` that hangs over: 0, 0.25, 0.5 or 0.75 as the upper end of its
+/// quarter, 0.9 for more than that, and 1 only where nothing at all is under the line.
+priv fn hang(bands: [geom.Strips], p: geom.Pt) -> f64 {
+    for k in 0..bands.len() {
+        if bands[k].contains(p) { return if k == 4 { 0.9 } else { k.to_f64() * 0.25 } }
+    }
+    1.0
+}
+
+priv fn along(a: geom.Pt, b: geom.Pt, t: f64) -> geom.Pt {
+    geom.pt(a.x + ((b.x - a.x).to_f64() * t).round().to_i64(), a.y + ((b.y - a.y).to_f64() * t).round().to_i64())
+}
+
+/// A line before it is split: its points, their widths where they differ, and whether it closes.
+priv struct Stroke { pts: Vec<geom.Pt>, widths: Vec<i64>, width: i64, closed: bool }
+
+priv fn piece_of(s: Stroke, from: u64, to: u64, role: path.Role, over: f64) -> path.Path {
+    let n = s.pts.len()
+    let pts: Vec<geom.Pt> = [s.pts[i % n] for i in from..=to]
+    let shown: path.Role = if over > 0.5 { .OverhangWall } else { role }
+    if s.widths.is_empty() { return path.Path { pts, role: shown, width: s.width, overhang: over } }
+    path.Path { pts, widths: [s.widths[i % n] for i in from..=to], width: s.width, role: shown, overhang: over }
+}
+
+priv fn whole_of(move s: Stroke, role: path.Role, over: f64) -> path.Path {
+    let shown: path.Role = if over > 0.5 { .OverhangWall } else { role }
+    path.Path { pts: s.pts.clone(), widths: s.widths.clone(), width: s.width, closed: s.closed, role: shown, overhang: over }
+}
+
+/// Adds the line to `out`: whole when it hangs over by the same amount everywhere, otherwise as
+/// open runs, none shorter than the line is wide. `outer` says whose bands to judge it by.
+priv fn mark_overhangs(move stroke: Stroke, role: path.Role, outer: bool, mut s: Support, mut out: Vec<path.Path>) {
+    if !s.on {
+        out.push(whole_of(move stroke, role, 0.0))
+        return
+    }
+    // Most lines have nothing hanging: every side stays inside the first band.
+    let first = if outer { s.outer.view_of() } else { s.inner.view_of() }
+    let n = stroke.pts.len()
+    let sides = if stroke.closed { n } else { n - 1 }
+    let safe = for i in 0..sides {
+        if !first[0].contains(stroke.pts[i]) || first[0].crosses(stroke.pts[i], stroke.pts[(i + 1) % n]) { break false }
+    } else {
+        first[0].contains(stroke.pts[n - 1])
+    }
+    if safe {
+        out.push(whole_of(move stroke, role, 0.0))
+        return
+    }
+    ensure_bands(mut s, outer)
+    let strips = if outer { s.outer.view_of() } else { s.inner.view_of() }
+    let (cut, over) = judged(stroke, strips)
+    let over = without_short(cut, over, stroke.width.to_f64())
+    let uniform = for o in over { if o != over[0] { break false } } else { true }
+    if uniform {
+        out.push(whole_of(move stroke, role, over[0]))
+        return
+    }
+    // A closed line starts where the amount changes, so that no run is cut in two.
+    let m = over.len()
+    let begin: u64 = 0
+    if cut.closed {
+        for k in 0..m {
+            if over[k] != over[(k + m - 1) % m] {
+                begin = k
+                break
+            }
+        }
+    }
+    let from = begin
+    for k in begin + 1..=begin + m {
+        if k < begin + m && over[k % m] == over[from % m] { continue }
+        out.push(piece_of(cut, from, k, role, over[from % m]))
+        from = k
+    }
+}
+
+/// The line with sides that cross a band cut into pieces a quarter of its width long, and how
+/// much each side of the result hangs over, judged at its middle.
+priv fn judged(s: Stroke, bands: [geom.Strips]) -> (Stroke, Vec<f64>) {
+    let n = s.pts.len()
+    let pts: Vec<geom.Pt> = [s.pts[0]]
+    let widths: Vec<i64> = []
+    if !s.widths.is_empty() { widths.push(s.widths[0]) }
+    let over: Vec<f64> = []
+    for k in 1..(if s.closed { n + 1 } else { n }) {
+        let (p, q) = (s.pts[k - 1], s.pts[k % n])
+        let crossed = for z in bands { if z.crosses(p, q) { break true } } else { false }
+        let parts = if crossed { (geom.dist(p, q) * 4.0 / s.width.to_f64()).ceil().max(1.0).to_i64() } else { 1 }
+        for j in 1..=parts {
+            let end = along(p, q, j.to_f64() / parts.to_f64())
+            over.push(hang(bands, along(pts[pts.len() - 1], end, 0.5)))
+            pts.push(end)
+            if !s.widths.is_empty() {
+                let (from, to) = (s.widths[k - 1], s.widths[k % n])
+                widths.push(from + (to - from) * j / parts)
+            }
+        }
+    }
+    // A closed line has come round to its first point again.
+    if s.closed {
+        pts.truncate(pts.len() - 1)
+        widths.truncate(over.len())
+    }
+    (Stroke { pts, widths, width: s.width, closed: s.closed }, over)
+}
+
+/// A stretch of sides with one amount of overhang.
+@derive(Copy)
+priv struct Stretch { sides: u64, length: f64, over: f64 }
+
+/// The amounts with every stretch shorter than `least` given that of its longer neighbour,
+/// shortest first.
+priv fn without_short(s: Stroke, move over: Vec<f64>, least: f64) -> Vec<f64> {
+    let n = s.pts.len()
+    let all: Vec<Stretch> = []
+    for k in 0..over.len() {
+        let long = geom.dist(s.pts[k], s.pts[(k + 1) % n])
+        if !all.is_empty() && all[all.len() - 1].over == over[k] {
+            all[all.len() - 1].sides += 1
+            all[all.len() - 1].length += long
+        } else {
+            all.push(Stretch { sides: 1, length: long, over: over[k] })
+        }
+    }
+    // The side the first stretch starts at: on a closed line the last one may run into it.
+    let start: u64 = 0
+    loop {
+        join_stretches(mut all)
+        let m = all.len()
+        if s.closed && m > 1 && all[0].over == all[m - 1].over {
+            all[0].sides += all[m - 1].sides
+            all[0].length += all[m - 1].length
+            start = (start + over.len() - all[m - 1].sides) % over.len()
+            all.truncate(m - 1)
+        }
+        if !absorb_shortest(mut all, s.closed, least) { break }
+    }
+    let out: Vec<f64> = over.clone()
+    let at = start
+    for t in all {
+        for _ in 0..t.sides {
+            out[at] = t.over
+            at = (at + 1) % over.len()
+        }
+    }
+    out
+}
+
+/// Makes one stretch of neighbours with the same amount.
+priv fn join_stretches(mut all: Vec<Stretch>) {
+    let kept: u64 = 0
+    for i in 1..all.len() {
+        if all[i].over == all[kept].over {
+            all[kept].sides += all[i].sides
+            all[kept].length += all[i].length
+        } else {
+            kept += 1
+            all[kept] = all[i]
+        }
+    }
+    all.truncate(kept + 1)
+}
+
+/// Gives the shortest stretch under `least` the amount of its longer neighbour; false when there
+/// is none.
+priv fn absorb_shortest(mut all: Vec<Stretch>, closed: bool, least: f64) -> bool {
+    let m = all.len()
+    let (worst, short): (u64, f64) = (m, least)
+    for i in 0..m {
+        if all[i].length < short {
+            worst = i
+            short = all[i].length
+        }
+    }
+    if worst == m || m < 2 { return false }
+    let before = if worst > 0 { worst - 1 } else if closed { m - 1 } else { 1 }
+    let after = if worst + 1 < m { worst + 1 } else if closed { 0 } else { worst - 1 }
+    all[worst].over = if all[before].length >= all[after].length { all[before].over } else { all[after].over }
+    true
+}
+
+/// Makes the bands of one width that are not there yet.
+priv fn ensure_bands(mut s: Support, outer: bool) {
+    let width = if outer { s.widths.0 } else { s.widths.1 }
+    for k in (if outer { s.outer.len() } else { s.inner.len() })..5 {
+        let next = band(s.below, width, k)
+        if outer { s.outer.push(move next) } else { s.inner.push(move next) }
+    }
+}

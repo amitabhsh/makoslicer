@@ -1,0 +1,281 @@
+namespace cut
+
+priv fn plain() -> conf.Settings {
+    let s = conf.Settings.default()
+    s.elefant_foot_compensation = 0.0
+    s
+}
+
+/// Adds a box to `m`, faces turned outwards.
+priv fn add_box(mut m: model.Mesh, lo: model.V3, hi: model.V3) {
+    let n = m.verts.len().to_u32()
+    for z in [lo.z, hi.z] {
+        m.verts.push(model.v3(lo.x, lo.y, z))
+        m.verts.push(model.v3(hi.x, lo.y, z))
+        m.verts.push(model.v3(hi.x, hi.y, z))
+        m.verts.push(model.v3(lo.x, hi.y, z))
+    }
+    quad(mut m.tris, n, n + 3, n + 2, n + 1)
+    quad(mut m.tris, n + 4, n + 5, n + 6, n + 7)
+    quad(mut m.tris, n, n + 1, n + 5, n + 4)
+    quad(mut m.tris, n + 1, n + 2, n + 6, n + 5)
+    quad(mut m.tris, n + 2, n + 3, n + 7, n + 6)
+    quad(mut m.tris, n + 3, n, n + 4, n + 7)
+}
+
+priv fn cube(side: f32) -> model.Mesh {
+    let m = model.Mesh { verts: [], tris: [] }
+    add_box(mut m, model.v3(0.0, 0.0, 0.0), model.v3(side, side, side))
+    m
+}
+
+/// A ring lying on the plate: `big` to the middle of the tube, `small` the tube's radius.
+priv fn ring(big: f64, small: f64, around: u64, tube: u64) -> model.Mesh {
+    let m = model.Mesh { verts: [], tris: [] }
+    for i in 0..around {
+        let u = i.to_f64() / around.to_f64() * 6.283185307179586
+        for j in 0..tube {
+            let v = j.to_f64() / tube.to_f64() * 6.283185307179586
+            let r = big + small * std.f64.cos(v)
+            m.verts.push(model.v3((r * std.f64.cos(u)).to_f32(), (r * std.f64.sin(u)).to_f32(), (small + small * std.f64.sin(v)).to_f32()))
+        }
+    }
+    let (n, t) = (around.to_u32(), tube.to_u32())
+    for i in 0..n {
+        for j in 0..t {
+            let (a, b) = (i * t, ((i + 1) % n) * t)
+            quad(mut m.tris, a + j, b + j, b + (j + 1) % t, a + (j + 1) % t)
+        }
+    }
+    m
+}
+
+priv fn layers(m: model.Mesh, s: conf.Settings) -> Vec<geom.Polys> needs { std.tasks.Tasks } { cut.slice(m, cut.slabs(m, s), s) }
+
+priv fn near(got: f64, want: f64, slack: f64) -> bool { (got - want).abs() <= slack }
+
+test "a cube has its full square on every layer" {
+    provide { std.tasks.PoolTasks } {
+        let out = layers(cube(20.0), plain())
+        assert out.len() == 100
+        for p in out {
+            assert p.loops.len() == 1
+            assert near(p.area_mm2(), 400.0, 0.001)
+        }
+    }
+}
+
+test "the last layer is there when half of it is filled" {
+    let s = plain()
+    assert cut.slabs(cube(1.1), s).len() == 6
+    assert cut.slabs(cube(1.09), s).len() == 5
+    assert cut.slabs(cube(0.05), s).len() == 0
+}
+
+test "a mesh below the plate is cut as if it stood on it" {
+    let m = model.Mesh { verts: [], tris: [] }
+    add_box(mut m, model.v3(0.0, 0.0, -7.0), model.v3(2.0, 2.0, -5.0))
+    provide { std.tasks.PoolTasks } {
+        let out = layers(m, plain())
+        assert out.len() == 10
+        assert near(out[9].area_mm2(), 4.0, 0.001)
+    }
+}
+
+test "sphere sections have the area of circles" {
+    let s = plain()
+    let m = ball(10.0, 400, 200, 0.0)
+    let slabs = cut.slabs(m, s)
+    provide { std.tasks.PoolTasks } {
+        let out = cut.slice(m, slabs, s)
+        assert out.len() == 100
+        for k in 0..out.len() {
+            let d = slabs[k].middle().to_f64() / 1000.0 - 10.0
+            let want = 3.141592653589793 * (100.0 - d * d)
+            assert out[k].loops.len() == 1
+            assert near(out[k].area_mm2(), want, want * 0.01 + 0.2)
+        }
+    }
+}
+
+test "a ring has a hole that runs clockwise" {
+    provide { std.tasks.PoolTasks } {
+        let out = layers(ring(10.0, 3.0, 200, 100), plain())
+        let p = out[out.len() / 2]
+        assert p.loops.len() == 2
+        assert p.loops[0].area2() * p.loops[1].area2() < 0
+        // Half the tube's height is at 3 mm; the middle of the layer above is 0.1 mm higher.
+        let w = 2.0 * std.f64.sqrt(9.0 - 0.1 * 0.1)
+        assert near(p.area_mm2(), 6.283185307179586 * 10.0 * w, 1.0)
+    }
+}
+
+test "overlapping cubes merge into one outline" {
+    let m = cube(10.0)
+    add_box(mut m, model.v3(5.0, 5.0, 0.0), model.v3(15.0, 15.0, 10.0))
+    provide { std.tasks.PoolTasks } {
+        for p in layers(m, plain()) {
+            assert p.loops.len() == 1
+            assert near(p.area_mm2(), 175.0, 0.001)
+        }
+    }
+}
+
+test "a box inside a box leaves one outline, and a hollow one keeps its hole" {
+    let m = cube(10.0)
+    add_box(mut m, model.v3(2.0, 2.0, 0.0), model.v3(8.0, 8.0, 10.0))
+    let hollow = cube(10.0)
+    add_box(mut hollow, model.v3(2.0, 2.0, 0.0), model.v3(8.0, 8.0, 10.0))
+    for i in 12..hollow.tris.len() {
+        let t = hollow.tris[i]
+        hollow.tris[i] = model.Tri { a: t.a, b: t.c, c: t.b }
+    }
+    provide { std.tasks.PoolTasks } {
+        assert near(layers(m, plain())[3].area_mm2(), 100.0, 0.001)
+        let h = layers(hollow, plain())[3]
+        assert h.loops.len() == 2
+        assert near(h.area_mm2(), 64.0, 0.001)
+    }
+}
+
+test "a missing triangle still closes" {
+    for gone in [4u64, 6, 9] {
+        let m = cube(1.5)
+        for i in gone..m.tris.len() - 1 { m.tris[i] = m.tris[i + 1] }
+        m.tris.truncate(m.tris.len() - 1)
+        provide { std.tasks.PoolTasks } {
+            for p in layers(m, plain()) {
+                assert p.loops.len() == 1
+                assert near(p.area_mm2(), 2.25, 0.001)
+            }
+        }
+    }
+}
+
+test "triangles that share no corner numbers are joined by place" {
+    let m = cube(5.0)
+    let soup = model.Mesh { verts: [], tris: [] }
+    for t in m.tris {
+        let n = soup.verts.len().to_u32()
+        for i in [t.a, t.b, t.c] { soup.verts.push(m.verts[i.to_u64()]) }
+        soup.tris.push(model.Tri { a: n, b: n + 1, c: n + 2 })
+    }
+    provide { std.tasks.PoolTasks } {
+        for p in layers(soup, plain()) {
+            assert p.loops.len() == 1
+            assert near(p.area_mm2(), 25.0, 0.001)
+        }
+    }
+}
+
+test "corners on the cutting plane count as above it" {
+    // Two boxes on top of each other meet at 0.3 mm, the middle of the second layer.
+    let m = model.Mesh { verts: [], tris: [] }
+    add_box(mut m, model.v3(0.0, 0.0, 0.0), model.v3(4.0, 4.0, 0.3))
+    add_box(mut m, model.v3(1.0, 1.0, 0.3), model.v3(3.0, 3.0, 1.0))
+    provide { std.tasks.PoolTasks } {
+        let out = layers(m, plain())
+        assert out.len() == 5
+        assert near(out[1].area_mm2(), 16.0, 0.001)
+        assert near(out[2].area_mm2(), 4.0, 0.001)
+    }
+}
+
+test "a narrow slit closes and a wide one stays" {
+    let s = plain()
+    let thin = cube(5.0)
+    add_box(mut thin, model.v3(5.05, 0.0, 0.0), model.v3(10.0, 5.0, 5.0))
+    let wide = cube(5.0)
+    add_box(mut wide, model.v3(5.3, 0.0, 0.0), model.v3(10.0, 5.0, 5.0))
+    provide { std.tasks.PoolTasks } {
+        assert layers(thin, s)[2].loops.len() == 1
+        assert layers(wide, s)[2].loops.len() == 2
+    }
+}
+
+test "compensation changes outer outlines and holes" {
+    let m = cube(10.0)
+    add_box(mut m, model.v3(3.0, 3.0, 0.0), model.v3(7.0, 7.0, 10.0))
+    for i in 12..m.tris.len() {
+        let t = m.tris[i]
+        m.tris[i] = model.Tri { a: t.a, b: t.c, c: t.b }
+    }
+    let s = plain()
+    s.xy_contour_compensation = -0.1
+    s.xy_hole_compensation = 0.2
+    provide { std.tasks.PoolTasks } { assert near(layers(m, s)[1].area_mm2(), 9.8 * 9.8 - 4.4 * 4.4, 0.001) }
+}
+
+test "the first layer is drawn in and a thin fin stays" {
+    let s = plain()
+    s.elefant_foot_compensation = 0.2
+    let m = cube(10.0)
+    add_box(mut m, model.v3(9.9, 4.0, 0.0), model.v3(15.0, 4.4, 10.0))
+    provide { std.tasks.PoolTasks } {
+        let out = layers(m, s)
+        assert near(out[1].area_mm2(), 102.0, 0.001)
+        assert out[0].loops.len() == 1
+        // The square loses 0.2 mm on each side, the 0.4 mm fin keeps its width.
+        assert near(out[0].area_mm2(), 9.6 * 9.6 + 0.4 * 5.2, 0.1)
+    }
+}
+
+test "adaptive layers stay within limits and reach the top" {
+    let s = plain()
+    s.adaptive_layer_height = true
+    let slabs = cut.slabs(ball(10.0, 100, 100, 0.0), s)
+    assert slabs[0].height() == 200
+    let at: i64 = 0
+    let thinnest: i64 = 1000
+    let thickest: i64 = 0
+    for i in 0..slabs.len() {
+        let x = slabs[i]
+        assert x.bottom == at
+        at = x.top
+        assert x.height() >= 80 && x.height() <= 280
+        if i > 1 && i + 2 < slabs.len() { assert (x.height() - slabs[i - 1].height()).abs() <= 50 }
+        thinnest = std.num.min(thinnest, x.height())
+        thickest = std.num.max(thickest, x.height())
+    }
+    assert at == 20000
+    assert thinnest < 100 && thickest > 260
+    let upright = cut.slabs(cube(20.0), s)
+    assert upright[50].height() == 280
+}
+
+test "one thread and many give the same outlines" {
+    let s = conf.Settings.default()
+    let m = ball(8.0, 90, 60, 0.05)
+    let slabs = cut.slabs(m, s)
+    let alone: Vec<geom.Polys> = []
+    provide { std.tasks.Tasks.Deterministic } { alone = cut.slice(m, slabs, s) }
+    provide { std.tasks.PoolTasks } { assert cut.slice(m, slabs, s) == alone }
+}
+
+/// The largest distance from a point of `raw` to the outline `thin`.
+priv fn stray(raw: [geom.Pt], thin: [geom.Pt]) -> f64 {
+    let worst: f64 = 0.0
+    for p in raw {
+        let best: f64 = 1.0e30
+        for i in 0..thin.len() { best = best.min(geom.dist_to(thin[i], thin[(i + 1) % thin.len()], p)) }
+        worst = worst.max(best)
+    }
+    worst
+}
+
+test "thinning stays within the tolerance" {
+    let raw: Vec<geom.Pt> = []
+    for i in 0..3000 {
+        let t = i.to_f64() / 3000.0 * 6.283185307179586
+        let r = 20000.0 + 300.0 * std.f64.sin(t * 37.0) + 4.0 * std.f64.sin(t * 911.0)
+        raw.push(geom.pt((r * std.f64.cos(t)).round().to_i64(), (r * std.f64.sin(t)).round().to_i64()))
+    }
+    let thin = thin_ring(raw, 12.0)
+    assert thin.len() < 1500
+    assert stray(raw, thin) <= 12.5
+    // A corner stays where it is, though a point just past it is within the tolerance.
+    let notched = [geom.pt(0, 0), geom.pt(5000, 0), geom.pt(5000, 10), geom.pt(5000, 400), geom.pt(0, 400)]
+    assert thin_ring(notched, 12.0) == [geom.pt(0, 0), geom.pt(5000, 0), geom.pt(5000, 400), geom.pt(0, 400)]
+    let square = [geom.pt(0, 0), geom.pt(500, 0), geom.pt(1000, 0), geom.pt(1000, 1000), geom.pt(0, 1000)]
+    assert thin_ring(square, 12.0).len() == 4
+}

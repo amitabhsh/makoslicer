@@ -1,0 +1,91 @@
+/// Cell structures that change with height: straight lines that move, and bent ones.
+namespace infill
+
+/// Folds `z` into the distance from the nearest multiple of `2 * half`: between 0 and `half`.
+priv fn fold(z: f64, half: f64) -> f64 {
+    let turn = z / (2.0 * half)
+    (turn - turn.round()).abs() * 2.0 * half
+}
+
+/// Keeps two lines at `+p` and `-p` from lying on each other or on their neighbours: they meet at
+/// multiples of `half`, and there they are left a line's width apart.
+priv fn apart(p: f64, half: f64, spacing: f64) -> f64 {
+    let least = (spacing / 2.0).min(half / 2.0)
+    p.max(least).min(half - least)
+}
+
+/// Planes leaning 45 degrees both ways in two directions, the second half a period later.
+priv fn quarter_cubic_fill(area: geom.Polys, z: i64, angle: f64, spacing: f64, pitch: f64) -> Vec<geom.Line> {
+    let gap = 4.0 * pitch
+    let p = apart(fold(z.to_f64() / std.f64.sqrt(2.0), gap / 2.0), gap / 2.0, spacing)
+    let across = angle + std.f64.PI / 2.0
+    straight_fill(area, [(angle, gap, p), (angle, gap, -p), (across, gap, gap / 2.0 + p), (across, gap, gap / 2.0 - p)])
+}
+
+/// A diamond lattice seen from the side: struts at 45 degrees, stretched along the lines.
+priv fn lateral_lattice_fill(area: geom.Polys, z: i64, angle: f64, spacing: f64, pitch: f64) -> Vec<geom.Line> {
+    let gap = 2.0 * pitch
+    let p = apart(fold(z.to_f64(), gap / 2.0), gap / 2.0, spacing)
+    straight_fill(area, [(angle, gap, p), (angle, gap, -p)])
+}
+
+/// Hexagons seen from the side: upright walls half a column high, then slopes at 45 degrees that
+/// split each wall and join it with the halves of its neighbours, half a column over.
+priv fn lateral_honeycomb_fill(area: geom.Polys, z: i64, angle: f64, spacing: f64, pitch: f64) -> Vec<geom.Line> {
+    // One line per column for half of the height and two for the other half.
+    let column = 1.5 * pitch
+    let at = z.to_f64() / column
+    let row = at.floor()
+    let within = (at - row) * column
+    let shift = if row.to_i64() % 2 == 0 { column / 4.0 } else { 3.0 * column / 4.0 }
+    if within < column / 2.0 { return straight_fill(area, [(angle, column, shift)]) }
+    let e = apart(within - column / 2.0, column / 2.0, spacing)
+    straight_fill(area, [(angle, column, shift + e), (angle, column, shift - e)])
+}
+
+/// The cell size of the truncated octahedra and how far, at least, the two waves of a row stay
+/// from their middle. The size is chosen so that the mean over all heights has the density.
+priv fn octahedron_size(spacing: f64, pitch: f64) -> (f64, f64) {
+    // A line is `length` times as long as its way, and a row of height `a + spacing` has two.
+    let length = 1.31
+    let (a, least): (f64, f64) = (0.0, 0.0)
+    for _ in 0..12 {
+        a = 2.0 * length * pitch - spacing
+        let most = a / 4.0
+        least = (spacing / 2.0).min(most)
+        // The offset runs evenly from 0 to `most`, but is at least `least`.
+        let mean = (most * most + least * least) / (2.0 * most)
+        length = std.f64.sqrt(2.0) + (2.0 - 2.0 * std.f64.sqrt(2.0)) * mean / a
+    }
+    (a, least)
+}
+
+/// The cells of a body-centred lattice, truncated octahedra. A cut through them shows squares and
+/// octagons, drawn here as mirrored pairs of waves. The other walls come from the next layer,
+/// whose waves run the other way.
+priv fn truncated_octahedron_fill(area: geom.Polys, z: i64, angle: f64, spacing: f64, pitch: f64) -> Vec<geom.Line> {
+    let (a, least) = octahedron_size(spacing, pitch)
+    let u = fold(z.to_f64(), a / 2.0) / a
+    // Above a quarter of the cell the octagons are those of the other half of the lattice.
+    let shift = if u > 0.25 { a / 2.0 } else { 0.0 }
+    let flat = std.num.clamp((a * (0.25 - u)).abs(), least, a / 4.0)
+    let row = a + spacing
+    let f = frame(angle)
+    let (u0, u1, v0, v1) = turned_box(area, f)
+    let clip = clipper(area)
+    let out: Vec<geom.Line> = []
+    let pts: Vec<geom.Pt> = []
+    for k in ((v0 - shift) / row).floor().to_i64() - 1..=((v1 - shift) / row).ceil().to_i64() {
+        let base = k.to_f64() * row + shift
+        for side in [1.0f64, -1.0] {
+            for j in ((u0 - shift) / a).floor().to_i64() - 1..=((u1 - shift) / a).ceil().to_i64() {
+                let x = j.to_f64() * a + shift
+                pts.push(unturn(f, x - flat, base + side * a / 2.0))
+                pts.push(unturn(f, x + flat, base + side * a / 2.0))
+                pts.push(unturn(f, x + a / 2.0, base + side * flat))
+            }
+            clip_path(clip, mut pts, mut out)
+        }
+    }
+    out
+}

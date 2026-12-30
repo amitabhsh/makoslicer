@@ -1,0 +1,103 @@
+namespace conf
+
+test "save and load give back the same settings" {
+    let s = conf.Settings.default()
+    s.set("layer_height", "0.16")?
+    s.set("sparse_infill_density", "35%")?
+    s.set("gcode_flavor", "klipper")?
+    s.set("wall_sequence", "outer wall/inner wall")?
+    s.set("line_width", "110%")?
+    s.set("machine_start_gcode", "G28 ; home\nG1 Z5 F3000\n")?
+    s.set("nozzle_temperature[1]", "215")?
+    let text = conf.save_profile(s)
+    let back = conf.Settings.default()
+    let report = conf.load_profile(mut back, std.bytes.of_str(text))?
+    assert "$back" == "$s"
+    assert conf.save_profile(back) == text
+    assert report.ignored.len() == 0
+}
+
+test "a profile with unknown keys and bad values lists them as ignored" {
+    let json = "{\"name\": \"My profile\", \"inherits\": \"Base\", \"layer_height\": \"0.16\", \"layer_height_extra\": \"1\", \"wall_loops\": \"2.5\", \"sparse_infill_density\": [\"15%\", \"20%\"], \"from\": \"User\"}"
+    let s = conf.Settings.default()
+    let report = conf.load_profile(mut s, std.bytes.of_str(json))?
+    assert report.name == "My profile"
+    assert report.inherits == "Base"
+    assert report.applied.contains("layer_height")
+    assert report.applied.contains("sparse_infill_density")
+    assert report.ignored.contains("layer_height_extra")
+    assert report.ignored.contains("wall_loops")
+    assert report.ignored.contains("from")
+    assert !report.ignored.contains("layer_height")
+    assert s.layer_height == 0.16
+    assert s.wall_loops == 2
+}
+
+test "a printer profile in profile-file style maps its keys" {
+    let json = "{\"printable_area\": [\"0x0\", \"250x0\", \"250x210\", \"0x210\"], \"printable_height\": [\"220\"], \"nozzle_diameter\": [\"0.6\"], \"machine_max_speed_x\": [\"500\", \"500\"], \"gcode_flavor\": \"marlin2\", \"filament_type\": [\"PLA\", \"PETG\"], \"nozzle_temperature\": [\"210\", \"240\"], \"hot_plate_temp\": \"60\", \"line_width\": \"105%\", \"wipe\": \"0\", \"enable_support\": \"1\", \"machine_start_gcode\": \"G28 ; home\\nG1 Z5\"}"
+    let s = conf.Settings.default()
+    let report = conf.load_profile(mut s, std.bytes.of_str(json))?
+    assert s.bed_size_x == 250.0
+    assert s.bed_size_y == 210.0
+    assert s.printable_height == 220.0
+    assert s.nozzle_diameter == 0.6
+    assert s.line_width == 0.63
+    assert s.gcode_flavor == .Marlin
+    assert s.machine_max_speed_x == 500.0
+    assert !s.wipe
+    assert s.enable_support
+    assert s.machine_start_gcode.contains("\nG1 Z5")
+    assert s.filaments.len() == 2
+    assert s.filaments[1].filament_type == "PETG"
+    assert s.filaments[0].nozzle_temperature == 210
+    assert s.filaments[1].nozzle_temperature == 240
+    assert s.filaments[1].hot_plate_temp == 60
+    assert report.applied.contains("printable_area")
+    assert report.ignored.len() == 0
+}
+
+test "a one-element filament array sets every extruder, and bare numbers and booleans are read" {
+    let json = "{\"nozzle_temperature\": [\"210\"], \"filament_type\": [\"PLA\", \"PETG\"], \"layer_height\": 0.16, \"wipe\": false}"
+    let s = conf.Settings.default()
+    let report = conf.load_profile(mut s, std.bytes.of_str(json))?
+    assert s.filaments.len() == 2
+    assert s.filaments[1].nozzle_temperature == 210
+    assert s.filaments[0].nozzle_temperature == 210
+    assert s.layer_height == 0.16
+    assert !s.wipe
+    assert report.ignored.len() == 0
+}
+
+test "a profile that is not a JSON object fails as a bad profile" {
+    let s = conf.Settings.default()
+    let r = try {
+        conf.load_profile(mut s, std.bytes.of_str("[1, 2]"))?
+        "loaded"
+    } catch {
+        conf.BadProfile { .. } => "refused",
+    }
+    assert r == "refused"
+    let t = try {
+        conf.load_profile(mut s, std.bytes.of_str("{ not json"))?
+        "loaded"
+    } catch {
+        conf.BadProfile { .. } => "refused",
+    }
+    assert t == "refused"
+}
+
+test "a profile with no keys leaves the settings as they were" {
+    let s = conf.Settings.default()
+    let report = conf.load_profile(mut s, std.bytes.of_str("{}"))?
+    assert report.applied.len() == 0
+    let d = conf.Settings.default()
+    assert "$s" == "$d"
+}
+
+test "a percentage is of the profile's own value, whatever the order" {
+    for text in ["{\"small_perimeter_speed\":\"50%\",\"outer_wall_speed\":\"60\"}", "{\"outer_wall_speed\":\"60\",\"small_perimeter_speed\":\"50%\"}"] {
+        let s = conf.Settings.default()
+        let _ = conf.load_profile(mut s, std.bytes.of_str(text)) catch { conf.BadProfile { .. } => { assert false; return } }
+        assert s.small_perimeter_speed == 30.0
+    }
+}

@@ -1,0 +1,157 @@
+/// ZIP archives: reading the entries of a file (stored or deflated), and writing stored entries.
+namespace model
+
+/// One file inside a ZIP archive: its name, how it is packed, and where its packed bytes start.
+pub struct model.ZipEntry { pub name: str, pub method: u64, pub packed: u64, pub size: u64, pub at: u64 }
+
+/// A file to put in a ZIP archive written by `zip_pack`.
+pub struct model.ZipOut { pub name: str, pub body: Vec<u8> }
+
+/// Whether the four bytes at `at` are the signature `a b c d`. Bounds are checked.
+priv fn zip_has(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if at + 4 > bytes.len() { return false }
+    bytes[at] == a && bytes[at + 1] == b && bytes[at + 2] == c && bytes[at + 3] == d
+}
+
+/// The 16-bit little-endian number at `at`, which must lie inside the bytes.
+priv fn zip_u16(bytes: [u8], at: u64) -> u64 fails { model.BadFile } {
+    if at + 2 > bytes.len() { fail model.BadFile { why: "The 3MF file is cut off inside its file list." } }
+    std.bytes.load_u16_le(bytes, at).to_u64()
+}
+
+/// The 32-bit little-endian number at `at`, which must lie inside the bytes.
+priv fn zip_u32(bytes: [u8], at: u64) -> u64 fails { model.BadFile } {
+    if at + 4 > bytes.len() { fail model.BadFile { why: "The 3MF file is cut off inside its file list." } }
+    std.bytes.load_u32_le(bytes, at).to_u64()
+}
+
+/// Where the end-of-directory record starts: the last one that begins within the final 64 KiB.
+priv fn zip_end(bytes: [u8]) -> u64 fails { model.BadFile } {
+    let n = bytes.len()
+    if n < 22 { fail model.BadFile { why: "The 3MF file is too short to be a ZIP archive." } }
+    let lowest: u64 = if n > 22 + 65535 { n - 22 - 65535 } else { 0 }
+    let k = n - 22
+    loop {
+        if zip_has(bytes, k, 'P', 'K', 5, 6) { break }
+        if k <= lowest { fail model.BadFile { why: "The 3MF file is cut off: its list of files at the end is missing." } }
+        k -= 1
+    }
+    k
+}
+
+/// The entries listed by the central directory, each with the place of its packed bytes.
+pub fn model.zip_entries(bytes: [u8]) -> Vec<model.ZipEntry> fails { model.BadFile } {
+    let end = zip_end(bytes)?
+    let count = zip_u16(bytes, end + 10)?
+    let dir = zip_u32(bytes, end + 16)?
+    if dir > bytes.len() {
+        fail model.BadFile { why: "The 3MF file is cut off: its file list starts after the end of the file." }
+    }
+    let out: Vec<model.ZipEntry> = Vec.with_capacity(count)
+    let at = dir
+    let seen: u64 = 0
+    while seen < count {
+        seen += 1
+        if !zip_has(bytes, at, 'P', 'K', 1, 2) {
+            fail model.BadFile { why: "The 3MF file has a damaged file list." }
+        }
+        let method = zip_u16(bytes, at + 10)?
+        let packed = zip_u32(bytes, at + 20)?
+        let size = zip_u32(bytes, at + 24)?
+        let nlen = zip_u16(bytes, at + 28)?
+        let elen = zip_u16(bytes, at + 30)?
+        let clen = zip_u16(bytes, at + 32)?
+        let local = zip_u32(bytes, at + 42)?
+        if at + 46 + nlen > bytes.len() {
+            fail model.BadFile { why: "The 3MF file is cut off inside a file name." }
+        }
+        let name = (std.bytes.to_str(bytes[at + 46..at + 46 + nlen]) ?? "")
+        out.push(model.ZipEntry { name, method, packed, size, at: zip_data_at(bytes, local)? })
+        at = at + 46 + nlen + elen + clen
+    }
+    out
+}
+
+/// Where the packed bytes of the entry whose local header is at `local` start.
+priv fn zip_data_at(bytes: [u8], local: u64) -> u64 fails { model.BadFile } {
+    if !zip_has(bytes, local, 'P', 'K', 3, 4) {
+        fail model.BadFile { why: "The 3MF file has a damaged file header." }
+    }
+    let nlen = zip_u16(bytes, local + 26)?
+    let elen = zip_u16(bytes, local + 28)?
+    local + 30 + nlen + elen
+}
+
+/// The bytes of one entry, inflated when it is deflated. Fails when the entry is cut off, packed in an
+/// unknown way, or does not inflate to its stated size.
+pub fn model.zip_read(bytes: [u8], e: model.ZipEntry) -> Vec<u8> fails { model.BadFile } {
+    if e.at + e.packed > bytes.len() {
+        fail model.BadFile { why: "The 3MF file is cut off inside the part ${e.name}." }
+    }
+    let data = bytes[e.at..e.at + e.packed]
+    if e.method == 0 {
+        let copy = std.bytes.Bytes.with_capacity(e.packed)
+        copy.push_bytes(data)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+    if e.method == 8 {
+        return std.compress.deflate.inflate_raw(data, e.size) catch {
+            _ => fail model.BadFile { why: "The part ${e.name} in the 3MF file does not unpack." }
+        }
+    }
+    fail model.BadFile { why: "The part ${e.name} uses a packing method that MakoSlicer does not read." }
+}
+
+/// The ZIP archive of the files, each stored without packing, with the end-of-directory record.
+priv fn zip_pack(files: [model.ZipOut]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let central = std.bytes.Bytes.new()
+    for f in files {
+        let at = out.len()
+        let size = f.body.len()
+        let crc = std.hash.crc32(f.body)
+        let nlen = f.name.len()
+        out.push_u32_le(0x04034b50)
+        out.push_u16_le(20)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0x21)
+        out.push_u32_le(crc)
+        out.push_u32_le(size.to_u32())
+        out.push_u32_le(size.to_u32())
+        out.push_u16_le(nlen.to_u16())
+        out.push_u16_le(0)
+        out.push_str(f.name)
+        out.push_bytes(f.body)
+        central.push_u32_le(0x02014b50)
+        central.push_u16_le(20)
+        central.push_u16_le(20)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0x21)
+        central.push_u32_le(crc)
+        central.push_u32_le(size.to_u32())
+        central.push_u32_le(size.to_u32())
+        central.push_u16_le(nlen.to_u16())
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u32_le(0)
+        central.push_u32_le(at.to_u32())
+        central.push_str(f.name)
+    }
+    let dir = out.len()
+    out.push_bytes(central.view_of())
+    out.push_u32_le(0x06054b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(files.len().to_u16())
+    out.push_u16_le(files.len().to_u16())
+    out.push_u32_le(central.len().to_u32())
+    out.push_u32_le(dir.to_u32())
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}

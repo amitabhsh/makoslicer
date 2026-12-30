@@ -1,0 +1,35 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.26
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          sudo apt-get update && sudo apt-get install -y python3-numpy
+      - run: blood check
+      - run: blood test --timeout 1600
+      - run: blood build makoslicer.main --release -o makoslicer
+      - name: Test the program
+        run: |
+          /usr/bin/python3 tools/make_models.py /tmp/models
+          /usr/bin/python3 tools/test_tools.py
+          /usr/bin/python3 tools/test_mcp.py ./makoslicer /tmp/models/calib.stl
+          /usr/bin/python3 tools/test_server.py ./makoslicer /tmp/models/shark.stl
+          ./makoslicer slice /tmp/models/gear.stl -o /tmp/gear.gcode
+          /usr/bin/python3 tools/check_gcode.py /tmp/gear.gcode --stl /tmp/models/gear.stl --every-layer
+      - name: Generated files are up to date
+        run: |
+          /usr/bin/python3 app/embed.py --check
+          /usr/bin/python3 tools/settings_doc.py ./makoslicer --check

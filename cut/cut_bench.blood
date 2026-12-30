@@ -1,0 +1,51 @@
+/// Timings on waved and smooth spheres of one million triangles and 500 layers. They run the
+/// layers one after another, so that no scheduler capability is needed outside tests.
+namespace cut
+
+priv fn bench_ball(mut b: std.perf.Bencher, bump: f64) -> u64 {
+    let m = ball(50.0, 1000, 501, bump)
+    let s = conf.Settings.default()
+    let slabs = cut.slabs(m, s)
+    let n: u64 = 0
+    provide { std.tasks.Tasks.Deterministic } { while b.step() { n += cut.slice(m, slabs, s).len() } }
+    n
+}
+
+/// Slicing a smooth sphere.
+pub fn cut.bench_slice_sphere_1m(mut b: std.perf.Bencher) -> u64 { bench_ball(mut b, 0.0) }
+
+/// Slicing a sphere with a waved surface.
+pub fn cut.bench_slice_bumpy_1m(mut b: std.perf.Bencher) -> u64 { bench_ball(mut b, 0.03) }
+
+/// A sphere standing on the plate, `around` by `down` faces, its radius waved by `bump`.
+priv fn ball(radius: f64, around: u64, down: u64, bump: f64) -> model.Mesh {
+    let m = model.Mesh { verts: [], tris: [] }
+    m.verts.push(model.v3(0.0, 0.0, 0.0))
+    for j in 1..down {
+        let v = j.to_f64() / down.to_f64() * 3.141592653589793
+        for i in 0..around {
+            let u = i.to_f64() / around.to_f64() * 6.283185307179586
+            let r = radius * (1.0 + bump * std.f64.sin(u * 17.0) * std.f64.sin(v * 23.0))
+            m.verts.push(model.v3((r * std.f64.sin(v) * std.f64.cos(u)).to_f32(), (r * std.f64.sin(v) * std.f64.sin(u)).to_f32(), (radius - r * std.f64.cos(v)).to_f32()))
+        }
+    }
+    m.verts.push(model.v3(0.0, 0.0, (2.0 * radius).to_f32()))
+    let top = m.verts.len().to_u32() - 1
+    let n = around.to_u32()
+    for i in 0..n {
+        let k = (i + 1) % n
+        m.tris.push(model.Tri { a: 0, b: 1 + k, c: 1 + i })
+        let last = 1 + (down.to_u32() - 2) * n
+        m.tris.push(model.Tri { a: last + i, b: last + k, c: top })
+        for j in 0..down.to_u32() - 2 {
+            let row = 1 + j * n
+            quad(mut m.tris, row + i, row + k, row + n + k, row + n + i)
+        }
+    }
+    m
+}
+
+priv fn quad(mut tris: Vec<model.Tri>, a: u32, b: u32, c: u32, d: u32) {
+    tris.push(model.Tri { a, b, c })
+    tris.push(model.Tri { a, b: c, c: d })
+}

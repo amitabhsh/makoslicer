@@ -1,0 +1,207 @@
+/// Looking over a finished G-code file, whichever slicer wrote it, for what would spoil a print.
+namespace makoslicer
+
+/// What is in a file. Lengths are millimetres and temperatures degrees; `lo` and `hi` bound the
+/// lines that are printed.
+pub struct makoslicer.Review {
+    pub lines: u64 = 0
+    pub layers: u64 = 0
+    pub filament_mm: f64 = 0.0
+    pub lo: (f64, f64, f64)
+    pub hi: (f64, f64, f64)
+    pub nozzle: Vec<f64> = []
+    pub bed: Vec<f64> = []
+    pub tools: Vec<u64> = []
+    /// What would go wrong.
+    pub problems: Vec<str> = []
+    /// What is worth knowing.
+    pub notes: Vec<str> = []
+}
+
+/// Where the printer is while the file is read.
+priv struct Reading {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    e: f64 = 0.0
+    moves_add: bool = false
+    e_adds: bool = false
+    /// The nozzle was told to heat up, and the file waited for it.
+    set: bool = false
+    waited: bool = false
+    /// A command that isn't plain G-code, such as Klipper's PRINT_START, which may heat the printer.
+    macro: bool = false
+    printing: bool = false
+    cold: bool = false
+    top: f64 = -1.0e30
+    odd: Vec<str> = []
+    unfilled: u64 = 0
+    below: u64 = 0
+}
+
+/// Reads the whole file. `size` is the printer's room; zeros leave it unchecked.
+pub fn makoslicer.review(text: [u8], size: (f64, f64, f64)) -> makoslicer.Review {
+    let r = makoslicer.Review { lo: (1.0e30, 1.0e30, 1.0e30), hi: (-1.0e30, -1.0e30, -1.0e30) }
+    let at = Reading {}
+    let from: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() && text[i] != '\n' { continue }
+        if i > from { read_line(text[from..i], mut at, mut r) }
+        if i < text.len() || i > from { r.lines += 1 }
+        from = i + 1
+    }
+    if !at.printing { r.problems.push("Nothing is printed: no move pushes filament.") }
+    if at.cold {
+        if at.macro {
+            r.notes.push("No command here waits for the nozzle to heat up. A macro in the start G-code has to do it.")
+        } else {
+            r.problems.push("It prints without waiting for the nozzle to heat up.")
+        }
+    }
+    if at.unfilled > 0 { r.problems.push("${at.unfilled} commands still have a placeholder that was not filled in, such as ${at.odd[0]}.") }
+    if at.below > 0 { r.problems.push("${at.below} printed lines are below the bed.") }
+    if size.0 > 0.0 && at.printing {
+        let out = r.lo.0 < -0.01 || r.lo.1 < -0.01 || r.hi.0 > size.0 + 0.01 || r.hi.1 > size.1 + 0.01
+        if out { r.problems.push("It prints from X ${two(r.lo.0)} to ${two(r.hi.0)} and Y ${two(r.lo.1)} to ${two(r.hi.1)}, which is off a bed of ${two(size.0)} x ${two(size.1)} mm.") }
+        if r.hi.2 > size.2 + 0.01 { r.problems.push("It prints up to ${two(r.hi.2)} mm, but the printer reaches only ${two(size.2)} mm.") }
+    }
+    for t in r.nozzle { if t > 320.0 { r.problems.push("It heats the nozzle to ${two(t)} degrees, too hot for most printers."); break } }
+    for t in r.bed { if t > 130.0 { r.problems.push("It heats the bed to ${two(t)} degrees, too hot for most printers."); break } }
+    r
+}
+
+priv fn read_line(line: [u8], mut at: Reading, mut r: makoslicer.Review) {
+    let n: u64 = 0
+    while n < line.len() && line[n] != ';' && line[n] != '\r' { n += 1 }
+    let i: u64 = 0
+    while i < n && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    if i == n { return }
+    let c = line[i]
+    let (code, plain) = whole_at(line, i + 1, n)
+    if !plain {
+        // A word: a macro of the printer's firmware. The usual ones that only bound an object say nothing about heat.
+        let word = std.text.from_utf8_slice(line[i..n]) catch { std.Malformed { .. } => return }
+        if !word.starts_with("EXCLUDE_OBJECT") && !word.starts_with("SET_VELOCITY_LIMIT") && !word.starts_with("SET_PRESSURE_ADVANCE") {
+            at.macro = true
+            note_braces(line, i, n, mut at)
+        }
+        return
+    }
+    if c == 'T' {
+        if !r.tools.contains(code) { r.tools.push(code) }
+        return
+    }
+    if c == 'M' {
+        if code == 117 || code == 118 { return }
+        note_braces(line, i, n, mut at)
+        m_code(code, line, n, mut at, mut r)
+        return
+    }
+    if c != 'G' { return }
+    note_braces(line, i, n, mut at)
+    match code {
+        0 | 1 | 2 | 3 => move_to(line, n, mut at, mut r),
+        28 => {
+            if arg(line, n, 'X') is .None && arg(line, n, 'Y') is .None && arg(line, n, 'Z') is .None {
+                at.x = 0.0
+                at.y = 0.0
+                at.z = 0.0
+            }
+        }
+        90 => {
+            at.moves_add = false
+            at.e_adds = false
+        }
+        91 => {
+            at.moves_add = true
+            at.e_adds = true
+        }
+        92 => if arg(line, n, 'E') is .Some(e) { at.e = e },
+        _ => (),
+    }
+}
+
+priv fn m_code(code: u64, line: [u8], n: u64, mut at: Reading, mut r: makoslicer.Review) {
+    match code {
+        82 => at.e_adds = false,
+        83 => at.e_adds = true,
+        104 | 109 => {
+            let degrees = arg(line, n, 'S') ?? (arg(line, n, 'R') ?? 0.0)
+            if degrees > 0.0 {
+                at.set = true
+                if code == 109 { at.waited = true }
+                if !r.nozzle.contains(degrees) { r.nozzle.push(degrees) }
+            }
+        }
+        140 | 190 => {
+            let degrees = arg(line, n, 'S') ?? (arg(line, n, 'R') ?? 0.0)
+            if degrees > 0.0 && !r.bed.contains(degrees) { r.bed.push(degrees) }
+        }
+        _ => (),
+    }
+}
+
+priv fn move_to(line: [u8], n: u64, mut at: Reading, mut r: makoslicer.Review) {
+    let (x, y, z) = (at.x, at.y, at.z)
+    if arg(line, n, 'X') is .Some(v) { at.x = if at.moves_add { x + v } else { v } }
+    if arg(line, n, 'Y') is .Some(v) { at.y = if at.moves_add { y + v } else { v } }
+    if arg(line, n, 'Z') is .Some(v) { at.z = if at.moves_add { z + v } else { v } }
+    let push = 0.0
+    if arg(line, n, 'E') is .Some(v) {
+        push = if at.e_adds { v } else { v - at.e }
+        at.e = if at.e_adds { at.e + v } else { v }
+    }
+    r.filament_mm += push
+    if push <= 0.0 || (x == at.x && y == at.y) { return }
+    if !at.printing && !at.waited { at.cold = true }
+    at.printing = true
+    if at.z < -0.001 { at.below += 1 }
+    for p in [(x, y), (at.x, at.y)] {
+        r.lo = (r.lo.0.min(p.0), r.lo.1.min(p.1), r.lo.2.min(at.z))
+        r.hi = (r.hi.0.max(p.0), r.hi.1.max(p.1), r.hi.2.max(at.z))
+    }
+    if at.z > at.top + 0.005 {
+        at.top = at.z
+        r.layers += 1
+    }
+}
+
+/// The digits from `i` as a number. False when there are none, or when a letter comes right after.
+priv fn whole_at(line: [u8], i: u64, n: u64) -> (u64, bool) {
+    let (j, v): (u64, u64) = (i, 0)
+    while j < n && line[j] >= '0' && line[j] <= '9' && j < i + 6 {
+        v = v * 10 + (line[j] - '0').to_u64()
+        j += 1
+    }
+    (v, j > i && (j == n || line[j] == ' ' || line[j] == '.' || line[j] == '\t' || (line[j] >= 'A' && line[j] <= 'Z')))
+}
+
+/// The number after the letter `name`, or none.
+priv fn arg(line: [u8], n: u64, name: u8) -> Option<f64> {
+    // The first letter is the command's own.
+    let i: u64 = 1
+    while i < n {
+        if line[i] == '"' { return .None }
+        if line[i] == name && !(line[i - 1] >= 'A' && line[i - 1] <= 'Z') {
+            let j = i + 1
+            while j < n && ((line[j] >= '0' && line[j] <= '9') || line[j] == '.' || line[j] == '-' || line[j] == '+') { j += 1 }
+            let word = std.text.from_utf8_slice(line[i + 1..j]) catch { std.Malformed { .. } => return .None }
+            let v = std.num.parse_f64(word) catch { _ => return .None }
+            return if v.is_finite() { .Some(v) } else { .None }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Counts a line that still has `{name}` or `[name]`.
+priv fn note_braces(line: [u8], i: u64, n: u64, mut at: Reading) {
+    for k in i..n {
+        if line[k] != '{' && line[k] != '[' { continue }
+        if k + 1 < n && ((line[k + 1] >= 'a' && line[k + 1] <= 'z') || line[k + 1] == '(') {
+            at.unfilled += 1
+            if at.odd.is_empty() { at.odd.push(std.text.from_utf8_slice(line[i..n]) catch { std.Malformed { .. } => "a line that is not text" }) }
+        }
+        return
+    }
+}

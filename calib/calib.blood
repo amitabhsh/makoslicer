@@ -1,0 +1,159 @@
+/// Calibration prints: a model that changes one setting by height, or one setting per object, so that a
+/// single print shows which value is best. `make` builds the scene and the steps, `apply` puts the
+/// steps into a plan before the layers they belong to.
+namespace calib
+
+/// The failure of a calibration request. `why` is a sentence for the person who asked.
+@derive(std.Show)
+pub struct calib.Bad { pub why: str }
+
+/// Which calibration print.
+@derive(Copy, std.Eq, std.Show)
+pub enum calib.Kind { Temperature, FlowRate, PressureAdvance, MaxFlow, Retraction, Tolerance }
+
+/// From height `z` (µm) on, `gcode` is written before the layer, and `retraction` (mm) is the retraction
+/// length of every layer up to the next step. A negative `retraction` leaves the length as it was.
+@derive(std.Show)
+pub struct calib.Step { pub z: i64, pub gcode: str, pub label: str, pub retraction: f64 = -1.0 }
+
+/// The objects to print, and the steps that change the print as it rises.
+pub struct calib.Test { pub scene: model.Scene, pub steps: Vec<calib.Step> }
+
+/// The calibration prints, with the name for the command line, the kind, and one sentence of help
+/// that says what to look at and gives the default range.
+pub fn calib.kinds() -> Vec<(str, calib.Kind, str)> {
+    [
+        ("temperature", calib.Kind.Temperature, "Temperature tower: one 10 mm block per nozzle temperature, from 230 to 190 C in steps of 5; look for the block where the overhang, the bridge and the posts are clean (default 230 to 190 step 5)."),
+        ("flow", calib.Kind.FlowRate, "Flow ratio plates: a row of 30 mm squares printed with flow ratios from 0.90 to 1.10 in steps of 0.05; look for the plate whose top surface is smooth and free of gaps and blobs (default 0.90 to 1.10 step 0.05)."),
+        ("pressure-advance", calib.Kind.PressureAdvance, "Pressure advance tower: a square tower whose advance value rises 0.005 every 5 mm from 0 to 0.08; look for the height where the corners are sharpest and the walls show no bulges (default 0 to 0.08 step 0.005)."),
+        ("max-flow", calib.Kind.MaxFlow, "Maximum flow ring: a wavy single-wall ring in spiral mode whose volumetric flow rises from 5 to 25 mm3/s, 5 mm per step; look for the height where the wall stops being smooth (default 5 to 25 step 1)."),
+        ("retraction", calib.Kind.Retraction, "Retraction tower: two 6 mm posts 60 mm apart on a base, whose retraction length changes every 4 mm from 0 to 2 mm in steps of 0.25; look for the height where the strings between the posts stop without stringing (default 0 to 2 step 0.25)."),
+        ("tolerance", calib.Kind.Tolerance, "Tolerance plates: 20 mm round plates with a hole and a 10 mm pin for each gap from 0.05 to 0.40 mm; look for the pin that slides in without play (default 0.05 to 0.40 step 0.05)."),
+    ]
+}
+
+/// First value, last value and step when none are given.
+pub fn calib.usual(kind: calib.Kind) -> (f64, f64, f64) {
+    match kind {
+        .Temperature => (230.0, 190.0, 5.0),
+        .FlowRate => (0.9, 1.1, 0.05),
+        .PressureAdvance => (0.0, 0.08, 0.005),
+        .MaxFlow => (5.0, 25.0, 1.0),
+        .Retraction => (0.0, 2.0, 0.25),
+        .Tolerance => (0.05, 0.4, 0.05),
+    }
+}
+
+/// The lowest and highest value of each kind, and its unit.
+priv fn calib.limits(kind: calib.Kind) -> (f64, f64, str) {
+    match kind {
+        .Temperature => (150.0, 300.0, "C"),
+        .FlowRate => (0.5, 1.5, "ratio"),
+        .PressureAdvance => (0.0, 1.0, "K"),
+        .MaxFlow => (1.0, 60.0, "mm3/s"),
+        .Retraction => (0.0, 10.0, "mm"),
+        .Tolerance => (0.0, 1.0, "mm"),
+    }
+}
+
+/// The values from `from` to `to`, `step` apart, checked against the kind's limits: at least two
+/// values, at most 40, and the range must end on a step.
+priv fn calib.values(kind: calib.Kind, from: f64, to: f64, step: f64) -> Vec<f64> fails { calib.Bad } {
+    let (lo, hi, unit) = calib.limits(kind)
+    if !(step > 0.0) { fail calib.Bad { why: "The step must be more than zero." } }
+    if from < lo || from > hi || to < lo || to > hi {
+        fail calib.Bad { why: "The range must stay between ${calib.fixed(lo, 2)} and ${calib.fixed(hi, 2)} ${unit}." }
+    }
+    let count = (to - from).abs() / step
+    let whole = count.round()
+    if (count - whole).abs() > 1.0e-6 {
+        fail calib.Bad { why: "The range must end on a step: the distance from ${calib.fixed(from, 3)} to ${calib.fixed(to, 3)} is not a whole number of steps of ${calib.fixed(step, 3)}." }
+    }
+    let n = whole.to_i64() + 1
+    if n < 2 { fail calib.Bad { why: "The range must hold at least two values." } }
+    if n > 40 { fail calib.Bad { why: "The range may hold at most 40 values; this one holds ${n}." } }
+    let sign = if to < from { -1.0 } else { 1.0 }
+    let out: Vec<f64> = Vec.with_capacity(n.to_u64())
+    for i in 0..n { out.push(from + sign * step * i.to_f64()) }
+    out
+}
+
+/// The settings that suit a test, set on the whole print: no supports, brim, skirt or raft, and for the
+/// maximum flow ring a single spiral wall with no infill and no top shell. Flow ratio plates are
+/// solid, so that their top surfaces show the ratio.
+priv fn calib.tune(mut s: conf.Settings, kind: calib.Kind) {
+    s.enable_support = false
+    s.brim_type = conf.Brim.None
+    s.skirt_loops = 0
+    s.raft_layers = 0
+    if kind == calib.Kind.FlowRate { s.sparse_infill_density = 1.0 }
+    if kind == calib.Kind.MaxFlow {
+        s.spiral_mode = true
+        s.wall_loops = 1
+        s.sparse_infill_density = 0.0
+        s.top_shell_layers = 0
+        s.top_shell_thickness = 0.0
+    }
+}
+
+/// The test print of `kind`, from `from` to `to` in steps of `step`, with the units of the kind's
+/// help line. The objects must fit a 180 by 180 mm bed and stay within the printable height of `s`.
+/// `make` sets the whole-print settings of the test on `s`, which the caller sees: spiral mode, supports
+/// and the like. Only the flow ratio is set per object.
+pub fn calib.make(kind: calib.Kind, mut s: conf.Settings, from: f64, to: f64, step: f64) -> calib.Test fails { calib.Bad } {
+    let vals = calib.values(kind, from, to, step)?
+    calib.tune(mut s, kind)
+    let built = match kind {
+        .Temperature => build_temperature(vals)?,
+        .FlowRate => build_flow(vals)?,
+        .PressureAdvance => build_pressure(vals, s)?,
+        .MaxFlow => build_max_flow(vals, s)?,
+        .Retraction => build_retraction(vals)?,
+        .Tolerance => build_tolerance(vals)?,
+    }
+    calib.check_fit(move built, s)?
+}
+
+/// Puts each step's G-code in the first layer whose top is above the step's height, and sets the
+/// retraction of each layer from a step's height up to the next step. A layer takes the last step
+/// below its top, so a step above the top layer is not used.
+pub fn calib.apply(mut plan: path.Plan, steps: [calib.Step]) {
+    for st in steps {
+        for k in 0..plan.layers.len() {
+            if plan.layers[k].slab.top > st.z {
+                plan.layers[k].before.push(st.gcode)
+                break
+            }
+        }
+    }
+    for k in 0..plan.layers.len() {
+        let top = plan.layers[k].slab.top
+        let found = false
+        let at: i64 = 0
+        let length: f64 = -1.0
+        for st in steps {
+            if st.retraction >= 0.0 && st.z < top && (!found || st.z > at) {
+                found = true
+                at = st.z
+                length = st.retraction
+            }
+        }
+        if found { plan.layers[k].retraction = length }
+    }
+}
+
+/// The test with its objects arranged on the bed, or a failure when they do not fit it or stand higher
+/// than the printer can print.
+priv fn calib.check_fit(move t: calib.Test, s: conf.Settings) -> calib.Test fails { calib.Bad } {
+    let scene = t.scene
+    if !model.arrange(mut scene, 180.0, 180.0, 4.0) {
+        fail calib.Bad { why: "The objects of this test do not fit on a 180 by 180 mm bed." }
+    }
+    for o in scene.objects {
+        if o.mesh.bounds().max.z.to_f64() > s.printable_height {
+            fail calib.Bad { why: "The test is taller than the printable height of ${calib.fixed(s.printable_height, 1)} mm." }
+        }
+    }
+    let steps = t.steps
+    calib.Test { scene, steps }
+}

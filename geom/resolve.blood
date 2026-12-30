@@ -1,0 +1,442 @@
+/// Booleans on outlines. Edges are split where they cross (snapped to whole micrometres),
+/// coincident pieces are merged, a sweep finds how often each set winds around either side of
+/// every piece, and the pieces that separate inside from outside are chained into outlines.
+namespace geom
+
+/// Which points are inside, from the winding numbers of the subject and the clip outlines.
+@derive(Copy, std.Eq)
+pub enum geom.Op {
+    /// Inside either set.
+    Union
+    /// Inside both sets.
+    Intersect
+    /// Inside the subject and outside the clip.
+    Diff
+    /// Inside exactly one of the sets.
+    Xor
+    /// Inside when the subject winds an odd number of times. The clip is ignored.
+    EvenOdd
+    /// Inside when the subject winds any number of times but zero. The clip is ignored.
+    NonZero
+    /// Inside the subject where fewer than `n` of the areas in the clip lie.
+    Fewer { n: i64 }
+}
+
+@inline
+priv fn is_in(op: geom.Op, a: i64, b: i64) -> bool {
+    match op {
+        .Union => a > 0 || b > 0,
+        .Intersect => a > 0 && b > 0,
+        .Diff => a > 0 && b <= 0,
+        .Xor => (a > 0) != (b > 0),
+        .EvenOdd => a % 2 != 0,
+        .NonZero => a != 0,
+        .Fewer(n) => a > 0 && b < n,
+    }
+}
+
+/// A piece without direction, `lo` before `hi` by `y`, then `x`. `da` and `db` say how many more
+/// outlines of the subject and of the clip run from `lo` to `hi` than back.
+@derive(Copy)
+priv struct Piece { lo: geom.Pt, hi: geom.Pt, da: i64, db: i64, fresh: bool }
+
+@inline
+priv fn before(a: geom.Pt, b: geom.Pt) -> bool { a.y < b.y || (a.y == b.y && a.x < b.x) }
+
+/// A number that sorts points the way `before` does. Coordinates fit in 32 bits.
+@inline
+@overflow(wrap)
+priv fn rank(p: geom.Pt) -> u64 { (((p.y + 2_147_483_648) << 32) | (p.x + 2_147_483_648)).to_u64() }
+
+priv fn push_piece(mut out: Vec<Piece>, a: geom.Pt, b: geom.Pt, da: i64, db: i64) {
+    if a == b { return }
+    if before(a, b) { out.push(Piece { lo: a, hi: b, da, db, fresh: true }) } else { out.push(Piece { lo: b, hi: a, da: -da, db: -db, fresh: true }) }
+}
+
+priv fn push_loops(mut out: Vec<Piece>, loops: [geom.Loop], clip: bool) {
+    let (da, db): (i64, i64) = if clip { (0, 1) } else { (1, 0) }
+    for l in loops {
+        let n = l.pts.len()
+        if n < 3 { continue }
+        let prev = l.pts[n - 1]
+        for p in l.pts {
+            push_piece(mut out, prev, p, da, db)
+            prev = p
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Cut { piece: u64, at: geom.Pt }
+
+@inline
+priv fn within(p: geom.Pt, e: Piece) -> bool { before(e.lo, p) && before(p, e.hi) }
+
+/// Records where `p` and `q` have to be split because of each other.
+priv fn meet(p: Piece, i: u64, q: Piece, j: u64, mut cuts: Vec<Cut>) {
+    let d1 = geom.cross(p.lo, p.hi, q.lo)
+    let d2 = geom.cross(p.lo, p.hi, q.hi)
+    if (d1 > 0 && d2 > 0) || (d1 < 0 && d2 < 0) { return }
+    let d3 = geom.cross(q.lo, q.hi, p.lo)
+    let d4 = geom.cross(q.lo, q.hi, p.hi)
+    if (d3 > 0 && d4 > 0) || (d3 < 0 && d4 < 0) { return }
+    if d1 != 0 && d2 != 0 && d3 != 0 && d4 != 0 {
+        let t = d3.to_f64() / (d3 - d4).to_f64()
+        let x = p.lo.x + ((p.hi.x - p.lo.x).to_f64() * t).round().to_i64()
+        let y = p.lo.y + ((p.hi.y - p.lo.y).to_f64() * t).round().to_i64()
+        let at = geom.pt(x, y)
+        if at != p.lo && at != p.hi { cuts.push(Cut { piece: i, at }) }
+        if at != q.lo && at != q.hi { cuts.push(Cut { piece: j, at }) }
+        return
+    }
+    if d1 == 0 && within(q.lo, p) { cuts.push(Cut { piece: i, at: q.lo }) }
+    if d2 == 0 && within(q.hi, p) { cuts.push(Cut { piece: i, at: q.hi }) }
+    if d3 == 0 && within(p.lo, q) { cuts.push(Cut { piece: j, at: p.lo }) }
+    if d4 == 0 && within(p.hi, q) { cuts.push(Cut { piece: j, at: p.hi }) }
+}
+
+@derive(Copy)
+priv struct Live { x0: i64, x1: i64, y1: i64, i: u64 }
+
+@inline
+priv fn by_lo(a: Piece, b: Piece) -> Ordering {
+    let (p, q) = (rank(a.lo), rank(b.lo))
+    if p != q { p.cmp(q) } else { rank(a.hi).cmp(rank(b.hi)) }
+}
+
+/// Splits pieces until they meet only at their ends. Snapping can make new crossings, so this
+/// repeats, looking only at pairs with a piece that is new since the last round.
+priv fn untangle(move pieces: Vec<Piece>) -> Vec<Piece> {
+    let ps = move pieces
+    let live: Vec<Live> = []
+    let cuts: Vec<Cut> = []
+    for _ in 0..32 {
+        merge(mut ps)
+        live.clear()
+        cuts.clear()
+        for i in 0..ps.len() {
+            let p = ps[i]
+            let (x0, x1) = if p.lo.x < p.hi.x { (p.lo.x, p.hi.x) } else { (p.hi.x, p.lo.x) }
+            let keep: u64 = 0
+            for k in 0..live.len() {
+                let l = live[k]
+                if l.y1 < p.lo.y { continue }
+                live[keep] = l
+                keep += 1
+                if l.x0 <= x1 && x0 <= l.x1 {
+                    let q = ps[l.i]
+                    if p.fresh || q.fresh { meet(p, i, q, l.i, mut cuts) }
+                }
+            }
+            live.truncate(keep)
+            live.push(Live { x0, x1, y1: p.hi.y, i })
+        }
+        if cuts.is_empty() { break }
+        cuts.sort_by { a, b => if a.piece != b.piece { a.piece.cmp(b.piece) } else if a.at.y != b.at.y { a.at.y.cmp(b.at.y) } else { a.at.x.cmp(b.at.x) } }
+        for i in 0..ps.len() { ps[i].fresh = false }
+        let k: u64 = 0
+        while k < cuts.len() {
+            let i = cuts[k].piece
+            let p = ps[i]
+            let from = p.lo
+            let first = true
+            while k < cuts.len() && cuts[k].piece == i {
+                let at = cuts[k].at
+                k += 1
+                if at == from { continue }
+                if first {
+                    replace_piece(mut ps, i, from, at, p.da, p.db)
+                    first = false
+                } else {
+                    push_piece(mut ps, from, at, p.da, p.db)
+                }
+                from = at
+            }
+            push_piece(mut ps, from, p.hi, p.da, p.db)
+        }
+    }
+    ps
+}
+
+priv fn replace_piece(mut ps: Vec<Piece>, i: u64, a: geom.Pt, b: geom.Pt, da: i64, db: i64) {
+    ps[i] = if before(a, b) { Piece { lo: a, hi: b, da, db, fresh: true } } else { Piece { lo: b, hi: a, da: -da, db: -db, fresh: true } }
+}
+
+/// How many pieces a packed key has room for, and the bits that takes.
+priv const PACKED: u64 = 16_384
+priv const PACKED_BITS: u64 = 14
+
+/// Sorts by `by_lo`. A point within `MAX_COORD` takes 50 bits, which leaves room for a piece's
+/// number beside it, and whole numbers sort much faster than pieces.
+priv fn sort_pieces(mut ps: Vec<Piece>) {
+    let n = ps.len()
+    if n > PACKED || !all_near(ps) {
+        ps.sort_by { a, b => by_lo(a, b) }
+        return
+    }
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    let sorted = true
+    let last: u64 = 0
+    for i in 0..n {
+        let p = ps[i].lo
+        let key = ((((p.y + 16_777_216) << 25) | (p.x + 16_777_216)).to_u64() << PACKED_BITS) | i
+        if key < last { sorted = false }
+        last = key
+        keys.push(key)
+    }
+    if !sorted {
+        keys.sort_u64()
+        let old = ps.clone()
+        for i in 0..n { ps[i] = old[keys[i] & (PACKED - 1)] }
+    }
+    // Pieces that start at the same point are few: put them in order one by one.
+    for i in 1..n {
+        let p = ps[i]
+        let k = i
+        while k > 0 && ps[k - 1].lo == p.lo && before(p.hi, ps[k - 1].hi) {
+            ps[k] = ps[k - 1]
+            k -= 1
+        }
+        if k != i { ps[k] = p }
+    }
+}
+
+priv fn all_near(ps: [Piece]) -> bool {
+    for p in ps { if p.lo.x.abs() >= 16_777_216 || p.lo.y.abs() >= 16_777_216 { return false } }
+    true
+}
+
+/// Sorts the pieces and joins those between the same two points. Those that cancel out go.
+priv fn merge(mut ps: Vec<Piece>) {
+    sort_pieces(mut ps)
+    let keep: u64 = 0
+    let i: u64 = 0
+    while i < ps.len() {
+        let p = ps[i]
+        i += 1
+        while i < ps.len() && ps[i].lo == p.lo && ps[i].hi == p.hi {
+            p.da += ps[i].da
+            p.db += ps[i].db
+            p.fresh = p.fresh || ps[i].fresh
+            i += 1
+        }
+        if p.da != 0 || p.db != 0 {
+            ps[keep] = p
+            keep += 1
+        }
+    }
+    ps.truncate(keep)
+}
+
+/// A piece that the sweep line crosses, with the winding numbers at its right.
+@derive(Copy)
+priv struct Active { lo: geom.Pt, hi: geom.Pt, ra: i64, rb: i64 }
+
+/// A piece of the answer, with the inside at the left of the way from `a` to `b`.
+@derive(Copy)
+priv struct Side { a: geom.Pt, b: geom.Pt }
+
+/// The pieces that have the inside at one side only. `ps` is sorted by `by_lo` and untangled.
+priv fn sides(ps: [Piece], op: geom.Op) -> Vec<Side> {
+    let out: Vec<Side> = Vec.with_capacity(ps.len())
+    let ends: Vec<u64> = Vec.with_capacity(ps.len())
+    for p in ps { ends.push(rank(p.hi)) }
+    std.slice.sort_u64_stable(mut ends)
+    let act: Vec<Active> = []
+    let next: Vec<Active> = []
+    let (i, e): (u64, u64) = (0, 0)
+    let fan: Vec<Piece> = []
+    while i < ps.len() || e < ends.len() {
+        // The next point where pieces end or start.
+        let starts = if i < ps.len() { rank(ps[i].lo) } else { std.u64.MAX }
+        let at = if e < ends.len() { std.num.min(ends[e], starts) } else { starts }
+        let p = geom.pt((at & 0xffff_ffff).to_i64() - 2_147_483_648, (at >> 32).to_i64() - 2_147_483_648)
+        // The first active piece that is not strictly left of `p`.
+        let (lo, hi): (u64, u64) = (0, act.len())
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if geom.cross(act[mid].lo, act[mid].hi, p) < 0 { lo = mid + 1 } else { hi = mid }
+        }
+        let gone: u64 = 0
+        while e < ends.len() && ends[e] == at {
+            gone += 1
+            e += 1
+        }
+        fan.clear()
+        while i < ps.len() && rank(ps[i].lo) == at {
+            fan.push(ps[i])
+            i += 1
+        }
+        if fan.len() > 1 { fan.sort_by { a, b => geom.cross(p, a.hi, b.hi).cmp(0) } }
+        let (wa, wb): (i64, i64) = if lo > 0 { (act[lo - 1].ra, act[lo - 1].rb) } else { (0, 0) }
+        next.clear()
+        for f in fan {
+            let (ra, rb) = (wa - f.da, wb - f.db)
+            let (left, right) = (is_in(op, wa, wb), is_in(op, ra, rb))
+            if left && !right { out.push(Side { a: f.lo, b: f.hi }) } else if right && !left { out.push(Side { a: f.hi, b: f.lo }) }
+            next.push(Active { lo: f.lo, hi: f.hi, ra, rb })
+            wa = ra
+            wb = rb
+        }
+        splice(mut act, lo, gone, next)
+    }
+    out
+}
+
+/// Puts `put` in the place of the `gone` items from `at` on.
+priv fn splice(mut v: Vec<Active>, at: u64, gone: u64, put: [Active]) {
+    let old = v.len()
+    let out = std.num.min(gone, old - at)
+    if put.len() > out {
+        let more = put.len() - out
+        for _ in 0..more { v.push(Active { lo: geom.pt(0, 0), hi: geom.pt(0, 0), ra: 0, rb: 0 }) }
+        let k = old
+        while k > at + out {
+            k -= 1
+            v[k + more] = v[k]
+        }
+    } else if put.len() < out {
+        let less = out - put.len()
+        for k in at + out..old { v[k - less] = v[k] }
+        v.truncate(old - less)
+    }
+    for k in 0..put.len() { v[at + k] = put[k] }
+}
+
+/// Where the way `d` lies when turning clockwise from `back`: smaller is met sooner. Half turns
+/// first, then the cross product decides.
+priv fn sooner(at: geom.Pt, back: geom.Pt, p: geom.Pt, q: geom.Pt) -> bool {
+    let (cp, cq) = (geom.cross(at, back, p), geom.cross(at, back, q))
+    let half_p: u8 = if cp < 0 { 0 } else if cp > 0 { 2 } else if same_way(at, back, p) { 3 } else { 1 }
+    let half_q: u8 = if cq < 0 { 0 } else if cq > 0 { 2 } else if same_way(at, back, q) { 3 } else { 1 }
+    if half_p != half_q { return half_p < half_q }
+    geom.cross(at, p, q) < 0
+}
+
+priv fn same_way(at: geom.Pt, a: geom.Pt, b: geom.Pt) -> bool { (a.x - at.x) * (b.x - at.x) + (a.y - at.y) * (b.y - at.y) > 0 }
+
+/// Chains sides into closed outlines. Where several leave a point, the one that keeps the same
+/// piece of inside at the left is taken, so that areas which touch at a point stay apart.
+priv fn chain(move sides: Vec<Side>) -> geom.Polys {
+    let ss = move sides
+    let n = ss.len()
+    // `heads` finds the first side that leaves a point, and `next` the others.
+    let size: u64 = 16
+    while size < n * 2 { size *= 2 }
+    let heads: Vec<u32> = Vec.filled(size, NO_SIDE)
+    let next: Vec<u32> = Vec.filled(n, NO_SIDE)
+    let slots: Vec<u32> = Vec.with_capacity(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let slot = slot_of(ss, heads, ss[i].a)
+        next[i] = heads[slot]
+        heads[slot] = i.to_u32()
+    }
+    for x in ss { slots.push(slot_of(ss, heads, x.b).to_u32()) }
+    let used: Vec<bool> = Vec.filled(n, false)
+    let loops: Vec<geom.Loop> = []
+    for s in 0..n {
+        if used[s] { continue }
+        let pts: Vec<geom.Pt> = []
+        let at = s
+        let closed = false
+        loop {
+            used[at] = true
+            pts.push(ss[at].a)
+            let end = ss[at].b
+            if end == ss[s].a {
+                closed = true
+                break
+            }
+            let best = NO_SIDE
+            let k = heads[slots[at].to_u64()]
+            while k != NO_SIDE {
+                let j = k.to_u64()
+                if !used[j] && (best == NO_SIDE || sooner(end, ss[at].a, ss[j].b, ss[best.to_u64()].b)) { best = k }
+                k = next[j]
+            }
+            if best == NO_SIDE { break }
+            at = best.to_u64()
+        }
+        if closed {
+            let l = without_straights(pts)
+            if l.len() >= 3 { loops.push(geom.Loop { pts: l }) }
+        }
+    }
+    geom.Polys { loops }
+}
+
+priv const NO_SIDE: u32 = 4_294_967_295
+
+/// The place in `heads` of the sides that leave `p`, or a free one.
+@overflow(wrap)
+priv fn slot_of(ss: [Side], heads: [u32], p: geom.Pt) -> u64 {
+    let mask = heads.len() - 1
+    let h = rank(p) * 11400714819323198485
+    let slot = (h >> 32) & mask
+    while heads[slot] != NO_SIDE && ss[heads[slot].to_u64()].a != p { slot = (slot + 1) & mask }
+    slot
+}
+
+/// Drops the points that lie on the way between their neighbours.
+priv fn without_straights(pts: [geom.Pt]) -> Vec<geom.Pt> {
+    let out: Vec<geom.Pt> = Vec.with_capacity(pts.len())
+    let n = pts.len()
+    for i in 0..n {
+        let prev = if out.is_empty() { pts[n - 1] } else { out[out.len() - 1] }
+        if geom.cross(prev, pts[i], pts[(i + 1) % n]) != 0 { out.push(pts[i]) }
+    }
+    while out.len() >= 3 && geom.cross(out[out.len() - 1], out[0], out[1]) == 0 {
+        for k in 1..out.len() { out[k - 1] = out[k] }
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// The area that `op` makes of `subject` and `clip`. The outlines may cross, overlap and touch in
+/// any way.
+pub fn geom.combine(subject: [geom.Loop], clip: [geom.Loop], op: geom.Op) -> geom.Polys {
+    let pieces: Vec<Piece> = []
+    push_loops(mut pieces, subject, false)
+    push_loops(mut pieces, clip, true)
+    if pieces.is_empty() { return geom.Polys.none() }
+    let ps = untangle(move pieces)
+    chain(sides(ps, op))
+}
+
+pub fn geom.union(a: geom.Polys, b: geom.Polys) -> geom.Polys {
+    if b.is_empty() { return a.clone() }
+    if a.is_empty() { return b.clone() }
+    geom.combine(a.loops, b.loops, .Union)
+}
+
+pub fn geom.intersect(a: geom.Polys, b: geom.Polys) -> geom.Polys {
+    if a.is_empty() || b.is_empty() || !geom.bounds(a).meets(geom.bounds(b)) { return geom.Polys.none() }
+    geom.combine(a.loops, b.loops, .Intersect)
+}
+
+pub fn geom.diff(a: geom.Polys, b: geom.Polys) -> geom.Polys {
+    if a.is_empty() || b.is_empty() || !geom.bounds(a).meets(geom.bounds(b)) { return a.clone() }
+    geom.combine(a.loops, b.loops, .Diff)
+}
+
+pub fn geom.xor(a: geom.Polys, b: geom.Polys) -> geom.Polys { geom.combine(a.loops, b.loops, .Xor) }
+
+/// The part of `a` that is not covered by every one of `parts`.
+pub fn geom.not_under_all(a: geom.Polys, parts: [geom.Polys]) -> geom.Polys {
+    if a.is_empty() || parts.is_empty() { return geom.Polys.none() }
+    let loops: Vec<geom.Loop> = []
+    for p in parts {
+        if p.is_empty() { return a.clone() }
+        for l in p.loops { loops.push(l.clone()) }
+    }
+    geom.combine(a.loops, loops, .Fewer(parts.len().to_i64()))
+}
+
+/// Everything that any of `parts` covers.
+pub fn geom.union_all(parts: [geom.Polys]) -> geom.Polys {
+    let loops: Vec<geom.Loop> = []
+    for p in parts { for l in p.loops { loops.push(l.clone()) } }
+    geom.combine(loops, [], .Union)
+}

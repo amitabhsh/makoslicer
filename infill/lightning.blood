@@ -1,0 +1,191 @@
+/// Lightning infill: thin trees that hold up only what needs holding, grown from the top down.
+namespace infill
+
+priv const NO_BRANCH: u64 = 0xFFFF_FFFF
+
+/// A branch from a free tip to where it rests: on a wall, or on the earlier branch `parent`.
+@derive(Copy)
+priv struct Branch { tip: geom.Pt, root: geom.Pt, parent: u64 }
+
+/// Straight pieces sorted into square cells, to find the one nearest to a point.
+priv struct Near2d { x0: i64, y0: i64, cell: i64, nx: i64, ny: i64, cells: Vec<Vec<u64>>, pieces: Vec<(geom.Pt, geom.Pt)> }
+
+/// The nearest point found, how far it is, and which piece it is on.
+@derive(Copy)
+priv struct Found { at: geom.Pt, far: f64, piece: u64 }
+
+priv fn near2d(box: geom.Box, pitch: i64) -> Near2d {
+    let span = std.num.max(box.max.x - box.min.x, box.max.y - box.min.y)
+    let cell = std.num.max(std.num.max(pitch, span / 128), 1)
+    let nx = std.num.max((box.max.x - box.min.x) / cell + 1, 1)
+    let ny = std.num.max((box.max.y - box.min.y) / cell + 1, 1)
+    let cells: Vec<Vec<u64>> = Vec.with_capacity((nx * ny).to_u64())
+    for _ in 0..(nx * ny).to_u64() { cells.push([]) }
+    Near2d { x0: box.min.x, y0: box.min.y, cell, nx, ny, cells, pieces: [] }
+}
+
+priv fn add_piece(mut g: Near2d, a: geom.Pt, b: geom.Pt) {
+    let id = g.pieces.len()
+    g.pieces.push((a, b))
+    let cx0 = std.num.clamp(std.i64.div_floor(std.num.min(a.x, b.x) - g.x0, g.cell), 0, g.nx - 1)
+    let cx1 = std.num.clamp(std.i64.div_floor(std.num.max(a.x, b.x) - g.x0, g.cell), 0, g.nx - 1)
+    let cy0 = std.num.clamp(std.i64.div_floor(std.num.min(a.y, b.y) - g.y0, g.cell), 0, g.ny - 1)
+    let cy1 = std.num.clamp(std.i64.div_floor(std.num.max(a.y, b.y) - g.y0, g.cell), 0, g.ny - 1)
+    for y in cy0..=cy1 {
+        for x in cx0..=cx1 { g.cells[(y * g.nx + x).to_u64()].push(id) }
+    }
+}
+
+/// The better of `best` and what is in cell (`x`, `y`). Of equally near pieces the first added wins.
+priv fn look(g: Near2d, x: i64, y: i64, p: geom.Pt, best: Found) -> Found {
+    let found = best
+    if x < 0 || y < 0 || x >= g.nx || y >= g.ny { return found }
+    for id in g.cells[(y * g.nx + x).to_u64()] {
+        let (a, b) = g.pieces[id]
+        let q = geom.nearest_on(a, b, p)
+        let d = geom.dist(p, q)
+        if d < found.far || (d == found.far && id < found.piece) { found = Found { at: q, far: d, piece: id } }
+    }
+    found
+}
+
+/// The nearest point of the pieces to `p`, if nearer than `from`. Searches rings of cells outward.
+priv fn nearest(g: Near2d, p: geom.Pt, from: Found) -> Found {
+    let cx = std.i64.div_floor(p.x - g.x0, g.cell)
+    let cy = std.i64.div_floor(p.y - g.y0, g.cell)
+    let most = std.num.max(std.num.max(cx.abs(), (g.nx - 1 - cx).abs()), std.num.max(cy.abs(), (g.ny - 1 - cy).abs()))
+    let best = from
+    for r in 0..=most {
+        for x in cx - r..=cx + r {
+            best = look(g, x, cy - r, p, best)
+            if r > 0 { best = look(g, x, cy + r, p, best) }
+        }
+        for y in cy - r + 1..cy + r {
+            best = look(g, cx - r, y, p, best)
+            best = look(g, cx + r, y, p, best)
+        }
+        // Whatever is farther out is at least `r` cells away.
+        if best.far <= (r * g.cell).to_f64() { break }
+    }
+    best
+}
+
+priv fn walls_of(area: geom.Polys, pitch: i64) -> Near2d {
+    let g = near2d(geom.bounds(area), pitch)
+    for l in area.loops {
+        let n = l.pts.len()
+        for i in 0..n { add_piece(mut g, l.pts[i], l.pts[(i + 1) % n]) }
+    }
+    g
+}
+
+/// The trees on one layer and the places to rest on.
+priv struct Forest { walls: Near2d, twigs: Near2d, tree: Vec<Branch> }
+
+/// The nearest place to rest on: a wall or a branch. `piece` is the branch, if it is one.
+priv fn support_near(f: Forest, p: geom.Pt) -> Found {
+    let wall = nearest(f.walls, p, Found { at: p, far: std.f64.MAX, piece: NO_BRANCH })
+    let twig = nearest(f.twigs, p, Found { at: p, far: wall.far, piece: NO_BRANCH })
+    if twig.piece == NO_BRANCH { Found { at: wall.at, far: wall.far, piece: NO_BRANCH } } else { twig }
+}
+
+priv fn grow(mut f: Forest, b: Branch) {
+    add_piece(mut f.twigs, b.tip, b.root)
+    f.tree.push(b)
+}
+
+/// Moves the trees one layer further down. Each free tip moves toward its root by at most `drop`,
+/// which is what the layer above can overhang, but not past a place where another branch rests on
+/// it. Branches that are used up go. The rest find new roots where theirs have moved.
+priv fn descend(mut f: Forest, above: [Branch], inside: geom.Strips, walls_moved: bool, drop: f64) {
+    let keep: Vec<f64> = Vec.filled(above.len(), 0.0)
+    for b in above {
+        if b.parent != NO_BRANCH { keep[b.parent] = keep[b.parent].max(geom.dist(above[b.parent].root, b.root)) }
+    }
+    // Where each branch of the layer above is now.
+    let now: Vec<u64> = Vec.filled(above.len(), NO_BRANCH)
+    for i in 0..above.len() {
+        let b = above[i]
+        let size = geom.dist(b.tip, b.root)
+        let left = (size - drop).max(keep[i])
+        if left < 1.0 { continue }
+        let t = left / size
+        let tip = geom.pt(b.root.x + ((b.tip.x - b.root.x).to_f64() * t).round().to_i64(),
+            b.root.y + ((b.tip.y - b.root.y).to_f64() * t).round().to_i64())
+        if !inside.contains(tip) { continue }
+        let parent = if b.parent == NO_BRANCH { NO_BRANCH } else { now[b.parent] }
+        let next = if parent != NO_BRANCH {
+            Branch { tip, root: geom.nearest_on(f.tree[parent].tip, f.tree[parent].root, b.root), parent }
+        } else if b.parent == NO_BRANCH && !walls_moved {
+            Branch { tip, root: b.root, parent }
+        } else {
+            let found = support_near(f, b.root)
+            Branch { tip, root: found.at, parent: found.piece }
+        }
+        if next.root != next.tip {
+            now[i] = f.tree.len()
+            grow(mut f, next)
+        }
+    }
+}
+
+/// Starts a branch for every point of `under`, on a grid of `pitch`, that is farther than the
+/// grid's reach from a wall or branch. Points near walls come first, so that trees grow inward.
+priv fn sprout(mut f: Forest, under: geom.Polys, pitch: i64) {
+    if under.is_empty() { return }
+    let strips = geom.Strips.new(under)
+    let box = geom.bounds(under)
+    let reach = 0.75 * pitch.to_f64()
+    let spots: Vec<(f64, geom.Pt)> = []
+    let y = std.i64.div_floor(box.min.y, pitch) * pitch + pitch / 2
+    while y <= box.max.y {
+        let x = std.i64.div_floor(box.min.x, pitch) * pitch + pitch / 2
+        while x <= box.max.x {
+            let p = geom.pt(x, y)
+            if strips.contains(p) && support_near(f, p).far > reach {
+                spots.push((nearest(f.walls, p, Found { at: p, far: std.f64.MAX, piece: NO_BRANCH }).far, p))
+            }
+            x += pitch
+        }
+        y += pitch
+    }
+    spots.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+    for spot in spots {
+        let p = spot.1
+        let found = support_near(f, p)
+        if found.far > reach { grow(mut f, Branch { tip: p, root: found.at, parent: found.piece }) }
+    }
+}
+
+/// Lightning infill for all layers, bottom first. `areas[i]` is the sparse area of layer `i` and
+/// `tops[i]` the part of it that something above rests on. `spacing` is the line distance at full
+/// density; with `s.sparse_infill_density` it sets how far apart the branch tips may be. A branch
+/// moves by at most one layer height from layer to layer (45 degrees).
+pub fn infill.lightning(areas: [geom.Polys], tops: [geom.Polys], spacing: i64, s: conf.Settings) -> Vec<Vec<geom.Line>> {
+    let out: Vec<Vec<geom.Line>> = Vec.with_capacity(areas.len())
+    for _ in 0..areas.len() { out.push([]) }
+    let density = s.sparse_infill_density.min(1.0)
+    if spacing <= 0 || !(density > 0.0) { return out }
+    let pitch = (std.num.max(spacing, MIN_SPACING).to_f64() / density).round().to_i64()
+    let drop = conf.um(s.layer_height).to_f64()
+    let tree: Vec<Branch> = []
+    for k in 0..areas.len() {
+        let i = areas.len() - 1 - k
+        let under = if i < tops.len() && !tops[i].is_empty() { geom.intersect(areas[i], tops[i]) } else { geom.Polys.none() }
+        if (tree.is_empty() && under.is_empty()) || areas[i].is_empty() {
+            tree.clear()
+            continue
+        }
+        let f = Forest { walls: walls_of(areas[i], pitch), twigs: near2d(geom.bounds(areas[i]), pitch), tree: [] }
+        let walls_moved = k == 0 || areas[i] != areas[i + 1]
+        descend(mut f, tree.view_of(), geom.Strips.new(areas[i]), walls_moved, drop)
+        sprout(mut f, under, pitch)
+        tree = f.tree.clone()
+        let clip = clipper(areas[i])
+        for b in tree {
+            let pts: Vec<geom.Pt> = [b.tip, b.root]
+            clip_path(clip, mut pts, mut out[i])
+        }
+    }
+    out
+}

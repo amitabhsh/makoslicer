@@ -1,0 +1,58 @@
+/// One step of the printer, before it is written as text.
+namespace gcode
+
+@derive(Copy, std.Eq)
+priv enum Kind {
+    /// Goes without extruding.
+    Travel
+    /// Extrudes along a straight line.
+    Extrude
+    /// Extrudes along a clockwise arc round `(x0 + i, y0 + j)`.
+    Cw
+    /// Extrudes along a counterclockwise arc.
+    Ccw
+    /// Moves while pulling filament back.
+    Wipe
+    /// A circle round `(x + i, y + j)` that rises to `z`.
+    Lift
+    /// Moves only up or down.
+    ZOnly
+    /// Moves only filament.
+    Filament
+    /// Changes to extruder `arg`.
+    Tool
+    /// The paths of object `arg` begin.
+    ObjectStart
+    /// The paths of object `arg` end.
+    ObjectEnd
+}
+
+/// Lengths are micrometres but `e` (mm of filament, negative pulls back) and `len` (mm moved).
+/// `z` below zero leaves the height alone.
+priv struct Mv {
+    kind: Kind
+    role: path.Role = .Skirt
+    x: i64 = 0
+    y: i64 = 0
+    z: i64 = -1
+    i: i64 = 0
+    j: i64 = 0
+    e: f64 = 0.0
+    len: f64 = 0.0
+    /// Direction at the start and at the end, unit length.
+    ux: f64 = 0.0
+    uy: f64 = 0.0
+    wx: f64 = 0.0
+    wy: f64 = 0.0
+    /// mm/s
+    v: f64 = 0.0
+    /// mm/s²
+    a: f64 = 0.0
+    width: i64 = 0
+    height: i64 = 0
+    /// Needs the overhang fan.
+    cold: bool = false
+    arg: u32 = 0
+}
+
+priv fn is_print(k: Kind) -> bool { k == .Extrude || k == .Cw || k == .Ccw }

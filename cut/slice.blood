@@ -1,0 +1,113 @@
+/// Cutting a mesh into the outlines of its layers: corners in micrometres, triangles sorted into
+/// the layers that they cross, then every layer on its own.
+namespace cut
+
+/// A corner in micrometres, `z` above the plate.
+@derive(Copy)
+priv struct Corner { x: i32, y: i32, z: i32 }
+
+/// The layers `from..to` that a triangle crosses.
+@derive(Copy)
+priv struct Span { from: u32, to: u32 }
+
+/// The triangles of layer `k` are `items[start[k]..start[k + 1]]`.
+priv struct Buckets { start: Vec<u64>, items: Vec<u32> }
+
+priv const CHUNK: u64 = 16384
+
+/// The area of `m` at the middle of each slab, outer outlines counterclockwise and holes
+/// clockwise. Meshes that are not closed are healed where the gaps are at most 2 mm.
+pub fn cut.slice(m: model.Mesh, slabs: [path.Slab], s: conf.Settings) -> Vec<geom.Polys> needs { std.tasks.Tasks } {
+    if slabs.is_empty() { return [] }
+    let mids: Vec<i64> = Vec.with_capacity(slabs.len())
+    for x in slabs { mids.push(x.middle()) }
+    let corners = corners_of(m)
+    let buckets = bucket(m, corners, mids)
+    let wish = finishing(s)
+    let layers: Vec<u64> = Vec.with_capacity(slabs.len())
+    for k in 0..slabs.len() { layers.push(k) }
+    std.tasks.par_map_dynamic(layers, 1, { k => slice_layer(m, corners, buckets, mids[k], k, wish) })
+}
+
+priv fn slice_layer(m: model.Mesh, corners: [Corner], buckets: Buckets, plane: i64, k: u64, wish: Finish) -> geom.Polys {
+    let tris = buckets.items.view_of()[buckets.start[k]..buckets.start[k + 1]]
+    if tris.is_empty() { return geom.Polys.none() }
+    let segments = segments_of(m, corners, tris, plane)
+    finish(outlines(segments), wish, k == 0)
+}
+
+/// Every corner of the mesh in micrometres.
+priv fn corners_of(m: model.Mesh) -> Vec<Corner> needs { std.tasks.Tasks } {
+    let (z0, _) = z_range(m)
+    let base = z0.to_i32()
+    let out: Vec<Corner> = Vec.filled(m.verts.len(), Corner { x: 0, y: 0, z: 0 })
+    let verts = m.verts.view_of()
+    std.tasks.par_for_chunks_mut(mut out, CHUNK, { c, mut part =>
+        let first = c * CHUNK
+        for i in 0..part.len() {
+            let v = verts[first + i]
+            part[i] = Corner { x: safe_um(v.x), y: safe_um(v.y), z: safe_um(v.z) - base }
+        }
+    })
+    out
+}
+
+/// Sorts the triangles into layers by counting: one list for all layers, with no list per layer.
+priv fn bucket(m: model.Mesh, corners: [Corner], mids: [i64]) -> Buckets needs { std.tasks.Tasks } {
+    let spans = spans_of(m, corners, mids)
+    let n = mids.len()
+    let change: Vec<i64> = Vec.filled(n + 1, 0)
+    for s in spans {
+        if s.from < s.to {
+            change[s.from.to_u64()] += 1
+            change[s.to.to_u64()] -= 1
+        }
+    }
+    let start: Vec<u64> = Vec.with_capacity(n + 1)
+    start.push(0)
+    let live: i64 = 0
+    for k in 0..n {
+        live += change[k]
+        start.push(start[k] + live.to_u64())
+    }
+    let items: Vec<u32> = Vec.filled(start[n], 0)
+    let next = start.clone()
+    for i in 0..spans.len() {
+        let s = spans[i]
+        for k in s.from.to_u64()..s.to.to_u64() {
+            items[next[k]] = i.to_u32()
+            next[k] += 1
+        }
+    }
+    Buckets { start, items }
+}
+
+/// The layers that each triangle crosses. A corner on a cutting plane counts as above it, so a
+/// triangle crosses the planes above its lowest corner, up to and with its highest one.
+priv fn spans_of(m: model.Mesh, corners: [Corner], mids: [i64]) -> Vec<Span> needs { std.tasks.Tasks } {
+    // `below[z]` is how many planes are at or under the height `z`.
+    let top = std.num.max(mids[mids.len() - 1], 0)
+    let below: Vec<u32> = Vec.with_capacity(top.to_u64() + 1)
+    let k: u64 = 0
+    for z in 0..=top {
+        while k < mids.len() && mids[k] <= z { k += 1 }
+        below.push(k.to_u32())
+    }
+    let out: Vec<Span> = Vec.filled(m.tris.len(), Span { from: 0, to: 0 })
+    let tris = m.tris.view_of()
+    let table = below.view_of()
+    let all = mids.len().to_u32()
+    std.tasks.par_for_chunks_mut(mut out, CHUNK, { c, mut part =>
+        let first = c * CHUNK
+        for i in 0..part.len() {
+            let t = tris[first + i]
+            let (a, b, d) = (corners[t.a.to_u64()].z, corners[t.b.to_u64()].z, corners[t.c.to_u64()].z)
+            let lo = std.num.min(std.num.min(a, b), d).to_u64()
+            let hi = std.num.max(std.num.max(a, b), d).to_u64()
+            let from = if lo < table.len() { table[lo] } else { all }
+            let to = if hi < table.len() { table[hi] } else { all }
+            part[i] = Span { from, to }
+        }
+    })
+    out
+}

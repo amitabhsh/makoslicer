@@ -1,0 +1,179 @@
+/// Setting and reading values by key text, as profile files write them. Every value is checked
+/// against its key's kind, limits and choices, then stored in canonical form.
+namespace conf
+
+/// A key split into its name and, for a filament key with an index, the extruder number.
+priv struct conf.Key { name: str, indexed: bool, index: u64 }
+
+/// Splits `name[2]` into its name and, for a filament key with an index, the extruder number. The
+/// index is the text between the last opening bracket and the closing one; a key without brackets
+/// has no index. Scans the bytes, so that a lookup does not allocate.
+priv fn conf.split_key(key: str) -> Option<conf.Key> {
+    let n = key.len()
+    let open: u64 = 0
+    let found = false
+    for i in 0..n {
+        if key.byte(i) == '[' {
+            open = i
+            found = true
+        }
+    }
+    if !found { return .Some(conf.Key { name: key.clone(), indexed: false, index: 0 }) }
+    if key.byte(n - 1) != ']' { return .None }
+    let name: str = key[0..open].clone()
+    let digits: str = key[open + 1..n - 1].clone()
+    match parse_count(digits) {
+        .Some(i) => .Some(conf.Key { name, indexed: true, index: i }),
+        .None => .None,
+    }
+}
+
+/// Sets one key from text. `filament_type[2]` sets the third extruder alone, and a filament key
+/// without an index sets every extruder. A percentage on a width or a speed is a share of the
+/// nozzle or of a related speed, taken from the settings as they are when the value is set.
+pub fn conf.Settings.set(mut s: conf.Settings, key: str, value: str) fails { conf.Unknown, conf.BadValue } {
+    let .Some(k) = conf.split_key(key) else { fail conf.Unknown { key: key.clone() } }
+    let .Some(info) = spec_for(k.name) else { fail conf.Unknown { key: key.clone() } }
+    let filament = info.category == "Filament"
+    if k.indexed && !filament { fail conf.Unknown { key: key.clone() } }
+    if k.index >= conf.MAX_EXTRUDERS {
+        fail conf.BadValue { message: "$key: extruder ${k.index} is past the last extruder, which is ${conf.MAX_EXTRUDERS - 1}." }
+    }
+    let text = conf.normal(s, info, value)?
+    if filament {
+        ensure_filaments(mut s, if k.indexed { k.index + 1 } else { 1 })
+        if k.indexed {
+            put_filament(mut s.filaments[k.index], k.name, text)
+        } else {
+            for i in 0..s.filaments.len() { put_filament(mut s.filaments[i], k.name, text) }
+        }
+    } else {
+        put_setting(mut s, k.name, text)
+    }
+}
+
+/// The value of a key as text, or none when there is no such key or no such extruder. A
+/// percentage is shown with its percent sign. Filament keys without an index read the first extruder.
+pub fn conf.Settings.get(s: conf.Settings, key: str) -> Option<str> {
+    let .Some(k) = conf.split_key(key) else { return .None }
+    let .Some(text) = conf.read(s, k) else { return .None }
+    if is_percent_name(k.name) { return .Some(conf.percent_text(text)) }
+    .Some(text)
+}
+
+/// The canonical text of the value that a key names.
+priv fn conf.read(s: conf.Settings, k: conf.Key) -> Option<str> {
+    if !is_filament_name(k.name) {
+        if k.indexed { return .None }
+        return field_text(s, k.name)
+    }
+    let i: u64 = if k.indexed { k.index } else { 0 }
+    if i >= s.filaments.len() { return .None }
+    filament_text(s.filaments[i], k.name)
+}
+
+/// A fraction written as a percentage with at most six decimals.
+priv fn conf.percent_text(canon: str) -> str {
+    let x = round6(num_of(canon) * 100.0)
+    "${fmt(x)}%"
+}
+
+/// The width of a line in millimetres: the width itself, or 1.05 times the nozzle when the width is
+/// zero, which means automatic.
+pub fn conf.Settings.width_or_auto(s: conf.Settings, width: f64) -> f64 {
+    if width > 0.0 { width } else { round3(1.05 * s.nozzle_diameter) }
+}
+
+/// The canonical text of a value for one key, or a BadValue whose sentence names the key, the value
+/// and the limits.
+priv fn conf.normal(s: conf.Settings, info: conf.KeyInfo, value: str) -> str fails { conf.BadValue } {
+    match info.kind {
+        .Text => value.clone(),
+        .Toggle => conf.toggle_of(info.key, value)?,
+        .Choice => conf.choice_of(info, value)?,
+        .Whole => conf.whole_of(info, value)?,
+        .Number => fmt(conf.number_of(s, info, value)?),
+        .Percent => fmt(conf.number_of(s, info, value)?),
+    }
+}
+
+/// 1 or 0 for the spellings of a yes or no value.
+priv fn conf.toggle_of(key: str, value: str) -> str fails { conf.BadValue } {
+    match value.trim() {
+        "1" | "true" => "1",
+        "0" | "false" => "0",
+        _ => fail conf.BadValue { message: "$key = $value is not a yes or no value; write 1, 0, true or false." },
+    }
+}
+
+/// The canonical spelling of one of a key's choices, accepting the spellings that profile files use.
+priv fn conf.choice_of(info: conf.KeyInfo, value: str) -> str fails { conf.BadValue } {
+    let canon = canonical_choice(value.trim())
+    if info.choices.contains(canon) { return canon }
+    let list = std.text.join(info.choices, ", ")
+    fail conf.BadValue { message: "${info.key} = $value is not one of the choices: $list." }
+}
+
+/// A whole number within the key's limits, as canonical text.
+priv fn conf.whole_of(info: conf.KeyInfo, value: str) -> str fails { conf.BadValue } {
+    let .Some(n) = parse_int(value.trim()) else {
+        fail conf.BadValue { message: "${info.key} = $value is not a whole number." }
+    }
+    conf.check_range(info, value, n.to_f64())?
+    std.text.show(n)
+}
+
+/// A number within the key's limits. A percentage on a fraction key is divided by 100, and on a
+/// width or speed it is a share of the setting that percent_base names.
+priv fn conf.number_of(s: conf.Settings, info: conf.KeyInfo, value: str) -> f64 fails { conf.BadValue } {
+    let v = value.trim()
+    let pct = v.ends_with("%")
+    let body: str = if pct { v.split("%")[0].clone() } else { v.clone() }
+    let .Some(n) = parse_num(body) else {
+        fail conf.BadValue { message: "${info.key} = $value is not a number." }
+    }
+    match info.kind {
+        .Percent => {
+            let x = if pct { n / 100.0 } else { n }
+            conf.check_range(info, value, x)?
+            x
+        }
+        _ => {
+            if !pct {
+                conf.check_range(info, value, n)?
+                return n
+            }
+            let base = percent_base(info.key)
+            if base.is_empty() {
+                fail conf.BadValue { message: "${info.key} = $value: this setting takes no percentage; write a number with its unit." }
+            }
+            let reference = num_of(conf.Settings.get(s, base) ?? "0")
+            let x = round3(reference * n / 100.0)
+            conf.check_range(info, value, x)?
+            x
+        }
+    }
+}
+
+/// Fails when a number is outside the key's limits. A NaN is outside them too.
+priv fn conf.check_range(info: conf.KeyInfo, value: str, x: f64) fails { conf.BadValue } {
+    if !(x >= info.min && x <= info.max) {
+        fail conf.BadValue { message: conf.range_message(info, value) }
+    }
+}
+
+/// The sentence for a value outside its limits.
+priv fn conf.range_message(info: conf.KeyInfo, value: str) -> str {
+    let lo = conf.limit_text(info, info.min)
+    let hi = conf.limit_text(info, info.max)
+    "${info.key} = $value is outside the limits $lo to $hi."
+}
+
+/// A limit as it reads to a user: a percentage for a fraction key, otherwise the number and its unit.
+priv fn conf.limit_text(info: conf.KeyInfo, x: f64) -> str {
+    let plain = fmt(round3(x))
+    match info.kind {
+        .Percent => "${fmt(round3(x * 100.0))}%",
+        _ => if info.unit.is_empty() { plain } else { "$plain ${info.unit}" },
+    }
+}

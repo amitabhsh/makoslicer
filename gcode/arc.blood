@@ -1,0 +1,55 @@
+/// Finding runs of points that lie on a circle.
+namespace gcode
+
+/// A circle arc standing for the segments from point `from` to point `to`.
+@derive(Copy)
+priv struct Arc { to: u64, cx: f64, cy: f64, ccw: bool, len: f64 }
+
+/// The most points that one arc stands for.
+const ARC_POINTS: u64 = 64
+
+/// The arc through the first, middle and last of `pts[from..=to]`, if all of them and the middles
+/// of the segments keep close to it and go one way round.
+priv fn try_arc(pts: [geom.Pt], from: u64, to: u64, tol: f64) -> Option<Arc> {
+    let a = pts[from]
+    let (bx, by) = ((pts[(from + to) / 2].x - a.x).to_f64(), (pts[(from + to) / 2].y - a.y).to_f64())
+    let (cx, cy) = ((pts[to].x - a.x).to_f64(), (pts[to].y - a.y).to_f64())
+    let d = 2.0 * (bx * cy - by * cx)
+    if d.abs() < 1.0 { return .None }
+    let (b2, c2) = (bx * bx + by * by, cx * cx + cy * cy)
+    let ox = (cy * b2 - by * c2) / d
+    let oy = (bx * c2 - cx * b2) / d
+    let r = (ox * ox + oy * oy).sqrt()
+    if r < 100.0 || r > 1_000_000.0 { return .None }
+    // The command gives the centre in whole micrometres, so check against that one.
+    let (mx, my) = (a.x.to_f64() + ox.round(), a.y.to_f64() + oy.round())
+    let ccw = d > 0.0
+    let sweep = 0.0
+    // How far a chord may fall short of the arc, so that polygons with few sides stay polygons.
+    let sag = tol.max(50.0)
+    for i in from..to {
+        let (px, py) = (pts[i].x.to_f64() - mx, pts[i].y.to_f64() - my)
+        let (qx, qy) = (pts[i + 1].x.to_f64() - mx, pts[i + 1].y.to_f64() - my)
+        if (((qx * qx + qy * qy).sqrt()) - r).abs() > tol { return .None }
+        let (hx, hy) = ((px + qx) / 2.0, (py + qy) / 2.0)
+        if r - (hx * hx + hy * hy).sqrt() > sag { return .None }
+        let turn = std.f64.atan2(px * qy - py * qx, px * qx + py * qy)
+        if turn == 0.0 || (turn > 0.0) != ccw { return .None }
+        sweep += turn.abs()
+    }
+    if sweep > 5.5 { return .None }
+    .Some(Arc { to, cx: mx, cy: my, ccw, len: r * sweep / 1000.0 })
+}
+
+/// The longest arc of at least five points that starts at `from`. Widths must be nearly even.
+priv fn find_arc(pts: [geom.Pt], widths: [i64], from: u64, tol: f64) -> Option<Arc> {
+    let best: Option<Arc> = .None
+    loop (to: u64 = from + 4) {
+        if to >= pts.len() || to - from >= ARC_POINTS { break }
+        if !widths.is_empty() && std.num.max(widths[to] - widths[from], widths[from] - widths[to]) > 20 { break }
+        let .Some(arc) = try_arc(pts, from, to, tol) else { break }
+        best = .Some(arc)
+        continue(to + 1)
+    }
+    best
+}

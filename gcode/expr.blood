@@ -1,0 +1,256 @@
+/// The sums and conditions inside placeholders.
+namespace gcode
+
+priv enum Val { Num { v: f64, whole: bool }, Flag { on: bool }, Text { s: str } }
+
+/// The expression can't be worked out: an unknown name, or something this doesn't understand.
+priv struct Unclear {}
+
+priv struct At { i: u64 }
+
+/// What `text` comes to, as it is written into the G-code.
+priv fn value_of(text: str, vars: [Var]) -> Option<str> {
+    let v = try whole_expr(text, vars)
+    match move v {
+        .Ok(x) => .Some(shown(x)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn truth_of(text: str, vars: [Var]) -> Option<bool> {
+    let v = try whole_expr(text, vars)
+    match move v {
+        .Ok(x) => .Some(truth(x)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn whole_expr(text: str, vars: [Var]) -> Val fails { Unclear } {
+    let at = At { i: 0 }
+    let v = either(text, mut at, vars)?
+    blanks(text, mut at)
+    if at.i < text.len() { fail Unclear {} }
+    v
+}
+
+priv fn shown(v: Val) -> str {
+    match v {
+        .Num { v, whole } => if whole { "${v.round().to_i64()}" } else { amount_text(v) },
+        .Flag { on } => if on { "true" } else { "false" },
+        .Text { s } => s.clone(),
+    }
+}
+
+priv fn truth(v: Val) -> bool {
+    match v { .Num { v, .. } => v != 0.0, .Flag { on } => on, .Text { s } => !s.is_empty() }
+}
+
+priv fn number(v: Val) -> (f64, bool) fails { Unclear } {
+    match v { .Num { v, whole } => (v, whole), .Flag { on } => (if on { 1.0 } else { 0.0 }, true), .Text { .. } => fail Unclear {} }
+}
+
+/// A value as a setting has it.
+priv fn read(s: str) -> Val {
+    if s == "true" || s == "false" { return Val.Flag { on: s == "true" } }
+    let v = std.num.parse_f64(s) catch { _ => return Val.Text { s: s.clone() } }
+    Val.Num { v, whole: !s.contains(".") }
+}
+
+priv fn blanks(t: str, mut at: At) { while at.i < t.len() && (t.byte(at.i) == ' ' || t.byte(at.i) == '\n' || t.byte(at.i) == '\t') { at.i += 1 } }
+
+/// Goes past `mark` if it comes next.
+priv fn takes(t: str, mut at: At, mark: str) -> bool {
+    blanks(t, mut at)
+    let n = mark.len()
+    if at.i + n > t.len() { return false }
+    for k in 0..n { if t.byte(at.i + k) != mark.byte(k) { return false } }
+    // A word has to end where the mark does.
+    if name_byte(mark.byte(n - 1)) && at.i + n < t.len() && name_byte(t.byte(at.i + n)) { return false }
+    at.i += n
+    true
+}
+
+/// `a ? b : c`, and all that binds tighter.
+priv fn either(t: str, mut at: At, vars: [Var]) -> Val fails { Unclear } {
+    let c = any_of(t, mut at, vars)?
+    if !takes(t, mut at, "?") { return c }
+    let a = either(t, mut at, vars)?
+    if !takes(t, mut at, ":") { fail Unclear {} }
+    let b = either(t, mut at, vars)?
+    if truth(c) { a } else { b }
+}
+
+priv fn any_of(t: str, mut at: At, vars: [Var]) -> Val fails { Unclear } {
+    let v = all_of(t, mut at, vars)?
+    while takes(t, mut at, "||") || takes(t, mut at, "or") {
+        let w = all_of(t, mut at, vars)?
+        v = Val.Flag { on: truth(v) || truth(w) }
+    }
+    v
+}
+
+priv fn all_of(t: str, mut at: At, vars: [Var]) -> Val fails { Unclear } {
+    let v = compared(t, mut at, vars)?
+    while takes(t, mut at, "&&") || takes(t, mut at, "and") {
+        let w = compared(t, mut at, vars)?
+        v = Val.Flag { on: truth(v) && truth(w) }
+    }
+    v
+}
+
+priv fn compared(t: str, mut at: At, vars: [Var]) -> Val fails { Unclear } {
+    let v = summed(t, mut at, vars)?
+    if takes(t, mut at, "=~") || takes(t, mut at, "!~") {
+        let not = t.byte(at.i - 2) == '!'
+        return Val.Flag { on: matches(shown(v), pattern(t, mut at)?)? != not }
+    }
+    let marks: [str; 8] = ["==", "!=", "<>", "<=", ">=", "<", ">", "="]
+    for k in 0..8u64 {
+        if !takes(t, mut at, marks[k]) { continue }
+        let w = summed(t, mut at, vars)?
+        let order: i64 = match (v, w) {
+            (.Text { s: a }, .Text { s: b }) => if a == b { 0 } else if a < b { -1 } else { 1 },
+            _ => {
+                let d = number(v)?.0 - number(w)?.0
+                if d.abs() < 0.0000001 { 0 } else if d < 0.0 { -1 } else { 1 }
+            },
+        }
+        let on = match k { 0 | 7 => order == 0, 1 | 2 => order != 0, 3 => order <= 0, 4 => order >= 0, 5 => order < 0, _ => order > 0 }
+        return Val.Flag { on }
+    }
+    v
+}
+
+priv fn summed(t: str, mut at: At, vars: [Var]) -> Val fails { Unclear } {
+    let v = product(t, mut at, vars)?
+    loop {
+        let plus = takes(t, mut at, "+")
+        if !plus && !takes(t, mut at, "-") { break }
+        let w = product(t, mut at, vars)?
+        if plus && (v is .Text { .. } || w is .Text { .. }) {
+            v = Val.Text { s: "${shown(v)}${shown(w)}" }
+            continue
+        }
+        let ((a, x), (b, y)) = (number(v)?, number(w)?)
+        v = Val.Num { v: if plus { a + b } else { a - b }, whole: x && y }
+    }
+    v
+}
+
+priv fn product(t: str, mut at: At, vars: [Var]) -> Val fails { Unclear } {
+    let v = single(t, mut at, vars)?
+    loop {
+        let op: u8 = if takes(t, mut at, "*") { '*' } else if takes(t, mut at, "/") { '/' } else if takes(t, mut at, "%") { '%' } else { break }
+        let w = single(t, mut at, vars)?
+        let ((a, x), (b, y)) = (number(v)?, number(w)?)
+        if op != '*' && b == 0.0 { fail Unclear {} }
+        let q = if op == '*' { a * b } else if op == '/' { a / b } else { a - b * (a / b).trunc() }
+        // Whole numbers divide to a whole number.
+        v = Val.Num { v: if op == '/' && x && y { q.trunc() } else { q }, whole: x && y }
+    }
+    v
+}
+
+priv fn single(t: str, mut at: At, vars: [Var]) -> Val fails { Unclear } {
+    if takes(t, mut at, "!") || takes(t, mut at, "not") { return Val.Flag { on: !truth(single(t, mut at, vars)?) } }
+    if takes(t, mut at, "-") {
+        let (v, whole) = number(single(t, mut at, vars)?)?
+        return Val.Num { v: -v, whole }
+    }
+    if takes(t, mut at, "+") {
+        let (v, whole) = number(single(t, mut at, vars)?)?
+        return Val.Num { v, whole }
+    }
+    if takes(t, mut at, "(") {
+        let v = either(t, mut at, vars)?
+        if !takes(t, mut at, ")") { fail Unclear {} }
+        return v
+    }
+    if at.i >= t.len() { fail Unclear {} }
+    let from = at.i
+    if t.byte(from) == '"' {
+        let j = from + 1
+        while j < t.len() && t.byte(j) != '"' { j += 1 }
+        if j >= t.len() { fail Unclear {} }
+        at.i = j + 1
+        return Val.Text { s: "${t[from + 1..j]}" }
+    }
+    while at.i < t.len() && (name_byte(t.byte(at.i)) || (t.byte(at.i) == '.' && (t.byte(from) < 'A'))) { at.i += 1 }
+    let word = "${t[from..at.i]}"
+    if word.is_empty() { fail Unclear {} }
+    if t.byte(from) < 'A' || word == "true" || word == "false" {
+        let v = read(word)
+        if v is .Text { .. } { fail Unclear {} }
+        return v
+    }
+    if takes(t, mut at, "(") {
+        let v = call(word, t, mut at, vars)?
+        return v
+    }
+    // The last one counts: a layer's own values are added after those of the whole print.
+    for back in 0..vars.len() {
+        let v = vars[vars.len() - 1 - back]
+        if v.name != word { continue }
+        if !takes(t, mut at, "[") { return read(v.value) }
+        let (k, _) = number(either(t, mut at, vars)?)?
+        if !takes(t, mut at, "]") { fail Unclear {} }
+        if v.items.is_empty() { return read(v.value) }
+        // A list that is too short answers with its first value.
+        let i = if k >= 0.0 && k < v.items.len().to_f64() { k.to_u64() } else { 0 }
+        return read(v.items[i])
+    }
+    fail Unclear {}
+}
+
+/// A function's value. Its opening bracket has been read.
+priv fn call(name: str, t: str, mut at: At, vars: [Var]) -> Val fails { Unclear } {
+    let args: Vec<(f64, bool)> = []
+    while !takes(t, mut at, ")") {
+        if !args.is_empty() && !takes(t, mut at, ",") { fail Unclear {} }
+        args.push(number(either(t, mut at, vars)?)?)
+    }
+    if args.len() == 2 && (name == "min" || name == "max") {
+        let (a, b) = (args[0], args[1])
+        return Val.Num { v: if name == "min" { a.0.min(b.0) } else { a.0.max(b.0) }, whole: a.1 && b.1 }
+    }
+    if args.len() != 1 { fail Unclear {} }
+    let v = args[0].0
+    match name {
+        "int" => Val.Num { v: v.trunc(), whole: true },
+        "round" => Val.Num { v: v.round(), whole: true },
+        "floor" => Val.Num { v: v.floor(), whole: true },
+        "ceil" => Val.Num { v: v.ceil(), whole: true },
+        "abs" => Val.Num { v: v.abs(), whole: args[0].1 },
+        _ => fail Unclear {},
+    }
+}
+
+/// The text between the two slashes that come next.
+priv fn pattern(t: str, mut at: At) -> str fails { Unclear } {
+    if !takes(t, mut at, "/") { fail Unclear {} }
+    let from = at.i
+    while at.i < t.len() && t.byte(at.i) != '/' { at.i += 1 }
+    if at.i >= t.len() { fail Unclear {} }
+    at.i += 1
+    "${t[from..at.i - 1]}"
+}
+
+/// Whether the whole of `s` is one of the words of `pat`, such as `PLA|PETG` or `.*WORD.*`. No
+/// other patterns are understood.
+priv fn matches(s: str, pat: str) -> bool fails { Unclear } {
+    let n = pat.len()
+    let grouped = n >= 2 && pat.byte(0) == '(' && pat.byte(n - 1) == ')'
+    let words = pat.split("|")
+    for k in 0..words.len() {
+        let w: str = "${words[k]}"
+        // The brackets around all the words.
+        if grouped && k == 0 { w = "${w[1..w.len()]}" }
+        if grouped && k + 1 == words.len() { w = "${w[0..w.len() - 1]}" }
+        let (front, back) = (w.starts_with(".*"), w.len() > 2 && w.ends_with(".*"))
+        let core: str = w[if front { 2 } else { 0 }..if back { w.len() - 2 } else { w.len() }]
+        for i in 0..core.len() { if !name_byte(core.byte(i)) && core.byte(i) != '-' && core.byte(i) != ' ' { fail Unclear {} } }
+        let yes = if front && back { s.contains(core) } else if front { s.ends_with(core) } else if back { s.starts_with(core) } else { s == core }
+        if yes { return true }
+    }
+    false
+}

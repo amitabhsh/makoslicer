@@ -1,0 +1,75 @@
+namespace surf
+
+priv fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> geom.Polys {
+    geom.Polys { loops: [geom.Loop { pts: [geom.pt(x0, y0), geom.pt(x1, y0), geom.pt(x1, y1), geom.pt(x0, y1)] }] }
+}
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+priv fn run(outlines: [geom.Polys], s: conf.Settings) -> Vec<surf.Areas> needs { std.tasks.Tasks } {
+    let inner: Vec<geom.Polys> = [geom.offset(o, -850, geom.MITER) for o in outlines]
+    let heights: Vec<i64> = [200i64 for _ in outlines]
+    surf.classify(outlines, inner, heights, s)
+}
+
+/// Every layer's parts together are its inner area.
+priv fn whole(outlines: [geom.Polys], got: [surf.Areas]) -> bool {
+    for i in 0..got.len() {
+        let a = got[i]
+        let sum = a.top.area_mm2() + a.bottom.area_mm2() + a.bridge.area_mm2() + a.internal_bridge.area_mm2() + a.solid.area_mm2() + a.sparse.area_mm2()
+        if !near(sum, geom.offset(outlines[i], -850, geom.MITER).area_mm2(), 0.6) { return false }
+    }
+    true
+}
+
+test "a block has a bottom, shells, sparse layers and a top" {
+    let block: Vec<geom.Polys> = [rect(0, 0, 20000, 20000) for _ in 0..30]
+    provide { std.tasks.PoolTasks } {
+        let got = run(block, conf.Settings.default())
+        assert !got[0].bottom.is_empty() && got[0].sparse.is_empty()
+        assert !got[1].solid.is_empty() && !got[2].solid.is_empty()
+        assert got[3].solid.is_empty() && !got[3].sparse.is_empty()
+        assert got[24].solid.is_empty()
+        // The first solid layer above the infill bridges it, five layers from the top.
+        assert !got[25].internal_bridge.is_empty()
+        assert !got[26].solid.is_empty() && got[26].internal_bridge.is_empty()
+        assert near(got[29].top.area_mm2(), 18.3 * 18.3, 0.01)
+        assert whole(block, got)
+    }
+}
+
+test "a table top bridges the gap between its legs the short way" {
+    let legs = geom.union(rect(0, 0, 5000, 20000), rect(15000, 0, 20000, 20000))
+    let layers: Vec<geom.Polys> = [legs.clone() for _ in 0..10]
+    for _ in 0..10 { layers.push(rect(0, 0, 20000, 20000)) }
+    provide { std.tasks.PoolTasks } {
+        let got = run(layers, conf.Settings.default())
+        assert !got[10].bridge.is_empty()
+        assert got[10].bridge_angle == 0.0
+        assert got[10].bridge.area_mm2() > 10.0 * 18.0
+        assert whole(layers, got)
+    }
+}
+
+test "full density leaves no sparse area and zero density none either" {
+    let block: Vec<geom.Polys> = [rect(0, 0, 20000, 20000) for _ in 0..20]
+    provide { std.tasks.PoolTasks } {
+        let full = run(block, conf.Settings { sparse_infill_density: 1.0, ..conf.Settings.default() })
+        let none = run(block, conf.Settings { sparse_infill_density: 0.0, ..conf.Settings.default() })
+        for a in full { assert a.sparse.is_empty() }
+        for a in none { assert a.sparse.is_empty() }
+        assert near(full[10].solid.area_mm2(), 18.3 * 18.3, 0.01)
+        assert none[10].solid.is_empty()
+    }
+}
+
+test "a slope is backed by a solid band as wide as its shell" {
+    // Each layer is half a millimetre smaller on the right: a slope of about 22 degrees.
+    let layers: Vec<geom.Polys> = [rect(0, 0, 60000 - i.to_i64() * 500, 20000) for i in 0..40]
+    provide { std.tasks.PoolTasks } {
+        let got = run(layers, conf.Settings.default())
+        // Five layers of 0.5 mm less the walls' 0.85 mm, and a line's width of anchor.
+        let solid = got[20].solid.area_mm2() + got[20].internal_bridge.area_mm2() + got[20].top.area_mm2()
+        assert solid > 18.3 * 1.6 && solid < 18.3 * 2.4
+        assert whole(layers, got)
+    }
+}

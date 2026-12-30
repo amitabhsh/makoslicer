@@ -1,0 +1,363 @@
+/// The command line of MakoSlicer.
+namespace makoslicer
+
+priv const USAGE: str = """
+MakoSlicer 0.1 - a 3D-printing slicer
+
+  makoslicer MODEL                    open MODEL in the live preview
+  makoslicer serve [MODEL] [--port N] the same, or an empty plate
+  makoslicer slice MODEL... -o FILE   write G-code
+  makoslicer mcp                      serve AI assistants over the Model Context Protocol
+  makoslicer check FILE...            look G-code over for mistakes; fails when it finds one
+  makoslicer info MODEL...            say what is in a file
+  makoslicer settings [TEXT]          list settings, or those that match TEXT
+  makoslicer calibrate KIND -o FILE   write a test print; without KIND, list them
+  makoslicer convert MODEL... -o FILE write the plate as one 3MF or STL file
+
+Options for slice and serve
+  -p, --profile FILE   read settings from a JSON profile (may be repeated)
+  -s, --set KEY=VALUE  change one setting (may be repeated)
+      --preset NAME    start from one of MakoSlicer's printers
+      --json           print the result as one line of JSON
+      --scale N        make the models N times as large
+      --rotate X,Y,Z   turn the models, in degrees
+      --copies N       put every model on the plate N times
+
+Options for check
+      --bed X,Y,Z      the printer's room in mm, to find lines that are off it
+
+Options for calibrate
+      --from N --to N --step N   the values to try
+
+Models can be STL, 3MF or OBJ files.
+"""
+
+@derive(cli.Command)
+priv struct SliceArgs {
+    @cli.Command(positional: true, help: "Models")
+    models: Vec<str>,
+    @cli.Command(short: "o", value_name: "FILE", help: "Where to write the G-code")
+    output: Option<str>,
+    @cli.Command(short: "p", value_name: "FILE", help: "Profile to read")
+    profile: Vec<str>,
+    @cli.Command(short: "s", value_name: "KEY=VALUE", help: "Setting to change")
+    set: Vec<str>,
+    @cli.Command(value_name: "NAME", help: "Printer to start from")
+    preset: Option<str>,
+    @cli.Command(help: "Print JSON")
+    json: bool,
+    @cli.Command(value_name: "N", help: "Port of the preview")
+    port: Option<u16>,
+    @cli.Command(value_name: "N", help: "Size factor")
+    scale: Option<f64>,
+    @cli.Command(value_name: "X,Y,Z", help: "Degrees to turn")
+    rotate: Option<str>,
+    @cli.Command(value_name: "N", help: "How many of each model")
+    copies: Option<u64>,
+    @cli.Command(value_name: "N", help: "First value to try")
+    from: Option<f64>,
+    @cli.Command(value_name: "N", help: "Last value to try")
+    to: Option<f64>,
+    @cli.Command(value_name: "N", help: "Difference between values")
+    step: Option<f64>,
+}
+
+@derive(cli.Command)
+priv struct CheckArgs {
+    @cli.Command(positional: true, help: "G-code files")
+    files: Vec<str>,
+    @cli.Command(value_name: "X,Y,Z", help: "The printer's room in mm")
+    bed: Option<str>,
+}
+
+/// A sentence for the person at the keyboard about why the program can't go on.
+@derive(std.Show)
+pub struct makoslicer.Stop { pub why: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            try { run(std.os.args())? } catch {
+                makoslicer.Stop { why } => {
+                    std.sys.Stdio.eprintln("makoslicer: $why")
+                    1
+                },
+                std.sys.IoError { .. } => 1,
+                u => cli.report(u),
+            }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError, cli.Usage } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        std.sys.Stdio.write_out(USAGE)?
+        return 0
+    }
+    if args[0] == "--version" {
+        std.sys.Stdio.write_out("makoslicer 0.1.0\n")?
+        return 0
+    }
+    let rest: Vec<str> = args.slice(1, args.len())
+    match args[0] {
+        "slice" => slice_command(cli.parse<SliceArgs>(rest)?)?,
+        "serve" => serve_command(cli.parse<SliceArgs>(rest)?)?,
+        "mcp" => makoslicer.mcp()?,
+        "check" => return check_command(cli.parse<CheckArgs>(rest)?)?,
+        "info" => info_command(rest)?,
+        "calibrate" => calibrate_command(cli.parse<SliceArgs>(rest)?)?,
+        "convert" => convert_command(cli.parse<SliceArgs>(rest)?)?,
+        "settings" => settings_command(if rest.is_empty() { "" } else { rest[0] })?,
+        _ => serve_command(cli.parse<SliceArgs>(args)?)?,
+    }
+    0
+}
+
+/// The largest file that is read, in bytes.
+priv const MAX_FILE: u64 = 2_000_000_000
+
+/// Reads an ordinary file. A device or a pipe could go on for ever.
+priv fn read_file(p: str) -> Vec<u8> needs { std.sys.Fs } fails { makoslicer.Stop } {
+    try {
+        let st = std.sys.Fs.stat(std.sys.Fs.resolve(p)?)?
+        if st.kind != .File { fail makoslicer.Stop { why: "$p is not a file" } }
+        if st.len > MAX_FILE { fail makoslicer.Stop { why: "$p is larger than 2 GB" } }
+    } catch {
+        std.sys.IoError { .. } => fail makoslicer.Stop { why: "can't read $p" },
+        makoslicer.Stop { why } => fail makoslicer.Stop { why },
+    }
+    std.sys.Fs.read(p) catch { std.sys.IoError { .. } => fail makoslicer.Stop { why: "can't read $p" } }
+}
+
+/// The settings that the options ask for. `notes` gets what the user should know about them.
+priv fn settings_from(a: SliceArgs, mut notes: Vec<str>) -> conf.Settings needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let s = conf.Settings.default()
+    if a.preset is .Some(name) {
+        let found = false
+        for p in conf.presets() {
+            if p.0 == name {
+                s = p.1.clone()
+                found = true
+            }
+        }
+        if !found { fail makoslicer.Stop { why: "there is no printer called $name; the printers are ${std.text.join([p.0.clone() for p in conf.presets()], ", ")}" } }
+    }
+    for p in a.profile {
+        let bytes = read_file(p)?
+        let report = conf.load_profile(mut s, bytes) catch { conf.BadProfile { message } => fail makoslicer.Stop { why: "$p is not a profile: $message" } }
+        if !report.inherits.is_empty() { notes.push("$p builds on the profile \"${report.inherits}\", which is not read. Export the whole profile, or give that one first.") }
+        if !report.ignored.is_empty() { notes.push("$p: ${report.applied.len()} settings read, ${report.ignored.len()} not supported") }
+    }
+    for kv in a.set { set_pair(mut s, kv)? }
+    s
+}
+
+/// Makes the change KEY=VALUE.
+priv fn set_pair(mut s: conf.Settings, kv: str) fails { makoslicer.Stop } {
+    let at = kv.find("=") catch { std.NotFound { .. } => fail makoslicer.Stop { why: "write --set KEY=VALUE, not $kv" } }
+    let key: str = "${kv[0..at]}"
+    let value: str = "${kv[at + 1..kv.len()]}"
+    s.set(key, value) catch {
+        conf.Unknown { .. } => fail makoslicer.Stop { why: "there is no setting called $key" },
+        conf.BadValue { message } => fail makoslicer.Stop { why: message },
+    }
+}
+
+/// The models on the plate, turned, scaled and copied as asked, all in the middle of the bed.
+priv fn scene_from(a: SliceArgs, s: conf.Settings, mut notes: Vec<str>) -> model.Scene needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let objects: Vec<model.Object> = []
+    let change = transform_from(a)?
+    let copies = a.copies ?? 1
+    if copies == 0 || copies > 200 { fail makoslicer.Stop { why: "copies takes 1 to 200" } }
+    for f in a.models {
+        let bytes = read_file(f)?
+        let scene = model.load(f, bytes) catch { model.BadFile { why } => fail makoslicer.Stop { why: "$f: $why" } }
+        let model.Scene { objects: more } = move scene
+        for o in move more {
+            if change is .Some(t) {
+                let turned = o.mesh.transformed(t)
+                o.mesh = move turned
+            }
+            for _ in 1..copies { objects.push(o.clone()) }
+            objects.push(move o)
+        }
+    }
+    let scene = model.Scene { objects }
+    if !makoslicer.place(mut scene, s) {
+        // Left where they are, copies and separate files would be printed into one another.
+        if copies > 1 || a.models.len() > 1 { fail makoslicer.Stop { why: "the models do not fit beside each other on the bed. Print fewer at a time, or make them smaller" } }
+        notes.push("The models do not fit beside each other on the bed; they stay where the file puts them.")
+    }
+    scene
+}
+
+priv fn transform_from(a: SliceArgs) -> Option<model.Transform> fails { makoslicer.Stop } {
+    if a.scale is .None && a.rotate is .None { return .None }
+    let t = model.Transform.identity()
+    if a.rotate is .Some(text) {
+        let parts = text.split(",")
+        if parts.len() != 3 { fail makoslicer.Stop { why: "write --rotate X,Y,Z in degrees, such as 90,0,0" } }
+        let turn: Vec<f64> = []
+        for p in parts { turn.push(std.num.parse_f64(p.trim()) catch { _ => fail makoslicer.Stop { why: "$p is not a number of degrees" } }) }
+        t = t.rotate_x(turn[0]).rotate_y(turn[1]).rotate_z(turn[2])
+    }
+    let size = a.scale ?? 1.0
+    if !(size > 0.0 && size <= 1000.0) { fail makoslicer.Stop { why: "scale takes a number above 0 and up to 1000" } }
+    .Some(t.scale(size, size, size))
+}
+
+/// Puts everything on the plate, in the middle of the bed. False when it does not fit.
+pub fn makoslicer.place(mut scene: model.Scene, s: conf.Settings) -> bool {
+    for o in mut scene.objects { model.drop_to_plate(mut o.mesh) }
+    model.arrange(mut scene, s.bed_size_x, s.bed_size_y, 5.0)
+}
+
+priv fn slice_command(a: SliceArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    if a.models.is_empty() { fail makoslicer.Stop { why: "name a model to slice" } }
+    let begin = std.perf.now_ns()
+    let notes: Vec<str> = []
+    let s = settings_from(a, mut notes)?
+    let scene = scene_from(a, s, mut notes)?
+    say(notes)
+    let read_ms = (std.perf.now_ns() - begin).to_f64() / 1.0e6
+    finish(a, engine.Session.new(move scene), s, begin, read_ms)?
+}
+
+/// Writes a file that others may read, as other programs do. One that exists keeps its permissions.
+priv fn save(file: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { makoslicer.Stop } {
+    try {
+        if !std.sys.Fs.exists(file)? {
+            let made = std.sys.Fs.open(file, .CreateNew)?
+            std.sys.Fs.close(move made)?
+        }
+        std.sys.Fs.write(file, bytes)?
+    } catch { std.sys.IoError { .. } => fail makoslicer.Stop { why: "can't write $file" } }
+}
+
+/// Slices, writes the file and says how it went.
+priv fn finish(a: SliceArgs, move session: engine.Session, s: conf.Settings, begin: u64, read_ms: f64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    let file = a.output ?? "${if a.models.is_empty() { "print" } else { a.models[0] }}.gcode"
+    let low = std.text.ascii_lower_str(file)
+    if low.ends_with(".stl") || low.ends_with(".3mf") || low.ends_with(".obj") { fail makoslicer.Stop { why: "$file has the name of a model; G-code goes into a file such as model.gcode" } }
+    let made = session.slice(s, false) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
+    for w in made.warnings { std.sys.Stdio.eprintln("Note: $w") }
+    let bytes = made.out.text.len()
+    let stats = made.out.stats.clone()
+    let ms = made.ms
+    let engine.Sliced { out, .. } = move made
+    let gcode.Out { text, .. } = move out
+    save(file, text)?
+    let all_ms = (std.perf.now_ns() - begin).to_f64() / 1.0e6
+    let grams = 0.0
+    for g in stats.filament_g { grams += g }
+    let length = 0.0
+    for f in stats.filament_mm { length += f }
+    if a.json {
+        std.sys.Stdio.write_out("{\"file\":${std.json.encode(file)},\"bytes\":$bytes,\"layers\":${stats.layers},\"seconds\":${fixed(stats.seconds, 1)},\"filament_mm\":${fixed(length, 1)},\"filament_g\":${fixed(grams, 2)},\"ms\":{\"read\":${fixed(read_ms, 1)},\"cut\":${fixed(ms.cut, 1)},\"walls\":${fixed(ms.walls, 1)},\"surfaces\":${fixed(ms.surfaces, 1)},\"infill\":${fixed(ms.infill, 1)},\"support\":${fixed(ms.support, 1)},\"order\":${fixed(ms.order, 1)},\"gcode\":${fixed(ms.gcode, 1)},\"slice\":${fixed(ms.total, 1)},\"all\":${fixed(all_ms, 1)}}}\n")?
+        return
+    }
+    std.sys.Stdio.write_out("$file: ${stats.layers} layers, ${clock(stats.seconds)}, ${fixed(grams, 1)} g (${fixed(length / 1000.0, 2)} m), sliced in ${fixed(all_ms, 0)} ms\n")?
+}
+
+priv fn calibrate_command(a: SliceArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    let begin = std.perf.now_ns()
+    if a.models.is_empty() {
+        for k in calib.kinds() { std.sys.Stdio.write_out("${k.0}\n    ${k.2}\n")? }
+        return
+    }
+    let notes: Vec<str> = []
+    let s = settings_from(a, mut notes)?
+    say(notes)
+    for k in calib.kinds() {
+        if k.0 != a.models[0] { continue }
+        let usual = calib.usual(k.1)
+        let print = calib.make(k.1, mut s, a.from ?? usual.0, a.to ?? usual.1, a.step ?? usual.2) catch { calib.Bad { why } => fail makoslicer.Stop { why } }
+        let calib.Test { scene, steps } = move print
+        let _ = makoslicer.place(mut scene, s)
+        let session = engine.Session.new(move scene)
+        session.steps = move steps
+        finish(a, move session, s, begin, 0.0)?
+        return
+    }
+    fail makoslicer.Stop { why: "there is no test print called ${a.models[0]}; run makoslicer calibrate to list them" }
+}
+
+priv fn convert_command(a: SliceArgs) needs { std.sys.Fs, std.sys.Stdio } fails { makoslicer.Stop, std.sys.IoError } {
+    let .Some(file) = a.output else { fail makoslicer.Stop { why: "name the file to write with -o FILE.3mf or -o FILE.stl" } }
+    if a.models.is_empty() { fail makoslicer.Stop { why: "name a model to convert" } }
+    let notes: Vec<str> = []
+    let scene = scene_from(a, conf.Settings.default(), mut notes)?
+    say(notes)
+    let low = std.text.ascii_lower_str(file)
+    if !low.ends_with(".stl") && !low.ends_with(".3mf") { fail makoslicer.Stop { why: "the name of the file to write has to end in .3mf or .stl" } }
+    let bytes = if low.ends_with(".stl") { model.write_stl(engine.joined(scene)) } else { model.write_3mf(scene) }
+    save(file, bytes)?
+    std.sys.Stdio.write_out("$file: ${scene.objects.len()} objects\n")?
+}
+
+priv fn info_command(files: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { makoslicer.Stop, std.sys.IoError } {
+    for f in files {
+        let bytes = read_file(f)?
+        let scene = model.load(f, bytes) catch { model.BadFile { why } => fail makoslicer.Stop { why: "$f: $why" } }
+        for o in scene.objects {
+            let b = o.mesh.bounds()
+            let open = o.mesh.open_edges()
+            let state = if open == 0 { "closed" } else { "$open open edges" }
+            std.sys.Stdio.write_out("${o.name}: ${o.mesh.tris.len()} triangles, ${fixed((b.max.x - b.min.x).to_f64(), 2)} x ${fixed((b.max.y - b.min.y).to_f64(), 2)} x ${fixed((b.max.z - b.min.z).to_f64(), 2)} mm, ${fixed(o.mesh.volume() / 1000.0, 2)} cm3, $state\n")?
+        }
+    }
+}
+
+priv fn say(notes: [str]) needs { std.sys.Stdio } { for n in notes { std.sys.Stdio.eprintln("makoslicer: $n") } }
+
+/// 1 when a file has a mistake.
+priv fn check_command(a: CheckArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { makoslicer.Stop, std.sys.IoError } {
+    if a.files.is_empty() { fail makoslicer.Stop { why: "name a G-code file to check" } }
+    let room: Vec<f64> = []
+    if a.bed is .Some(text) {
+        for p in text.split(",") { room.push(std.num.parse_f64(p.trim()) catch { _ => fail makoslicer.Stop { why: "write --bed X,Y,Z in mm, such as 250,250,250" } }) }
+        if room.len() != 3 || !(room[0] > 0.0 && room[1] > 0.0 && room[2] > 0.0) { fail makoslicer.Stop { why: "write --bed X,Y,Z in mm, such as 250,250,250" } }
+    }
+    let wrong = false
+    for f in a.files {
+        let r = makoslicer.review(read_file(f)?, if room.is_empty() { (0.0, 0.0, 0.0) } else { (room[0], room[1], room[2]) })
+        if !r.problems.is_empty() { wrong = true }
+        std.sys.Stdio.write_out("$f: ${r.layers} layers, ${fixed(r.filament_mm / 1000.0, 2)} m of filament, ${if r.problems.is_empty() { "no mistakes found" } else { if r.problems.len() == 1 { "1 mistake" } else { "${r.problems.len()} mistakes" } }}\n")?
+        for p in r.problems { std.sys.Stdio.write_out("  mistake: $p\n")? }
+        for n in r.notes { std.sys.Stdio.write_out("  note: $n\n")? }
+    }
+    if wrong { 1 } else { 0 }
+}
+
+priv fn settings_command(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for k in conf.keys() {
+        if k.key.contains(text) || k.help.contains(text) || k.label.contains(text) { std.sys.Stdio.write_out("${k.key} = ${k.default}${if k.unit.is_empty() || k.default.ends_with(k.unit) { "" } else { " ${k.unit}" }}\n    ${k.help}\n")? }
+    }
+}
+
+priv fn serve_command(a: SliceArgs) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    let notes: Vec<str> = []
+    let s = settings_from(a, mut notes)?
+    let scene = scene_from(a, s, mut notes)?
+    say(notes)
+    makoslicer.serve(move scene, move s, a.port ?? 7373)?
+}
+
+/// `x` with `places` decimals.
+pub fn makoslicer.fixed(x: f64, places: u64) -> str {
+    let scale = std.f64.pow(10.0, places.to_f64())
+    let n = (x.abs() * scale).round().to_u64()
+    let whole = n / scale.to_u64()
+    let sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { return "$sign$whole" }
+    let part = "${n % scale.to_u64()}"
+    let zeros = ""
+    for _ in part.len()..places { zeros.push("0") }
+    "$sign$whole.$zeros$part"
+}
+
+/// Seconds as hours and minutes.
+pub fn makoslicer.clock(seconds: f64) -> str {
+    let m = (seconds / 60.0).round().to_u64()
+    if m < 60 { "$m min" } else { "${m / 60} h ${m % 60} min" }
+}

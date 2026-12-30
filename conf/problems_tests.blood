@@ -1,0 +1,134 @@
+namespace conf
+
+/// The problems of the defaults with one key changed.
+priv fn problems_with(key: str, value: str) -> Vec<str> fails { conf.Unknown, conf.BadValue } {
+    let s = conf.Settings.default()
+    s.set(key, value)?
+    s.problems()
+}
+
+test "the defaults have no problems" {
+    assert conf.Settings.default().problems().len() == 0
+}
+
+test "a layer over 80% of the nozzle is a problem" {
+    let p = problems_with("layer_height", "0.33")?
+    assert p.len() == 1
+    assert p[0].contains("Layer height is 0.33 mm")
+    assert p[0].contains("0.32 mm")
+    assert problems_with("layer_height", "0.32")?.len() == 0
+}
+
+test "a first layer over 80% of the nozzle is a problem" {
+    let p = problems_with("initial_layer_print_height", "0.5")?
+    assert p.len() == 1
+    assert p[0].contains("First layer height is 0.5 mm")
+}
+
+test "a line under 60% of the nozzle is a problem" {
+    let p = problems_with("sparse_infill_line_width", "0.2")?
+    assert p.len() == 1
+    assert p[0].contains("Sparse infill line width is 0.2 mm")
+    assert p[0].contains("0.24 mm")
+}
+
+test "a line over 250% of the nozzle is a problem" {
+    let p = problems_with("outer_wall_line_width", "1.2")?
+    assert p.len() == 1
+    assert p[0].contains("Outer wall line width is 1.2 mm")
+    assert p[0].contains("1 mm")
+}
+
+test "an automatic line width, zero, is never a problem" {
+    assert problems_with("line_width", "0")?.len() == 0
+    assert problems_with("support_line_width", "0")?.len() == 0
+}
+
+test "a bed or a nozzle with no size is a problem" {
+    let s = conf.Settings.default()
+    s.bed_size_x = 0.0
+    let p = s.problems()
+    assert p.len() == 1
+    assert p[0].contains("0 mm wide")
+    let q = conf.Settings.default()
+    q.bed_size_y = -5.0
+    assert q.problems()[0].contains("-5 mm deep")
+    let r = conf.Settings.default()
+    r.printable_height = 0.0
+    assert r.problems()[0].contains("printable height")
+    let n = conf.Settings.default()
+    n.nozzle_diameter = 0.0
+    assert n.problems().len() >= 1
+}
+
+test "a nozzle temperature over 320 °C is a problem" {
+    let p = problems_with("nozzle_temperature", "350")?
+    assert p.len() == 1
+    assert p[0].contains("350 °C")
+    assert p[0].contains("320 °C")
+    let q = problems_with("nozzle_temperature_initial_layer", "330")?
+    assert q.len() == 1
+}
+
+test "spiral vase mode with two walls is a problem" {
+    let s = conf.Settings.default()
+    s.set("spiral_mode", "1")?
+    s.set("wall_loops", "1")?
+    s.set("top_shell_layers", "0")?
+    s.set("sparse_infill_density", "0%")?
+    assert s.problems().len() == 0
+    s.set("wall_loops", "2")?
+    let p = s.problems()
+    assert p.len() == 1
+    assert p[0].contains("wall loops is 2")
+}
+
+test "spiral vase mode with infill, top layers or support is a problem" {
+    let s = conf.Settings.default()
+    s.set("spiral_mode", "1")?
+    s.set("wall_loops", "1")?
+    s.set("top_shell_layers", "0")?
+    s.set("sparse_infill_density", "0%")?
+    s.set("sparse_infill_density", "15%")?
+    let p = s.problems()
+    assert p.len() == 1
+    assert p[0].contains("infill density is 15%")
+    s.set("sparse_infill_density", "0%")?
+    s.set("top_shell_layers", "3")?
+    assert s.problems()[0].contains("top layers")
+    s.set("top_shell_layers", "0")?
+    s.set("enable_support", "1")?
+    assert s.problems()[0].contains("support")
+}
+
+test "zero walls and zero infill is a problem" {
+    let p = problems_with("wall_loops", "0")?
+    let s = conf.Settings.default()
+    s.set("wall_loops", "0")?
+    s.set("sparse_infill_density", "0%")?
+    let q = s.problems()
+    assert q.len() == 1
+    assert q[0].contains("zero walls and zero infill")
+    assert p.len() == 0
+}
+
+test "a bed over 130 °C is a problem on either layer" {
+    let p = problems_with("hot_plate_temp", "140")?
+    assert p.len() == 1
+    assert p[0].contains("140 °C")
+    assert p[0].contains("130 °C")
+    let q = problems_with("hot_plate_temp_initial_layer", "135")?
+    assert q.len() == 1
+    let r = problems_with("hot_plate_temp", "130")?
+    assert r.len() == 0
+}
+
+test "a smallest layer taller than the largest layer is a problem" {
+    let s = conf.Settings.default()
+    s.min_layer_height = 0.5
+    s.max_layer_height = 0.3
+    let p = s.problems()
+    assert p.len() == 1
+    assert p[0].contains("0.5 mm")
+    assert p[0].contains("0.3 mm")
+}

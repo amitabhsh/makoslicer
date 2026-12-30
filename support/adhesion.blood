@@ -1,0 +1,188 @@
+/// Skirt, brim and raft.
+namespace support
+
+/// Corners sharper than this many degrees get an ear.
+priv const EAR_ANGLE: f64 = 125.0
+/// Islands smaller than this, in mm², or narrower than `AUTO_WIDTH`, get a brim on `Auto`.
+priv const AUTO_AREA: f64 = 150.0
+priv const AUTO_WIDTH: f64 = 5.0
+
+/// Width of a first-layer line and the distance between two such lines that bond.
+priv fn first_line(s: conf.Settings) -> (i64, i64) {
+    let width = std.num.max(conf.um(s.initial_layer_line_width), 100)
+    let height = std.num.clamp(conf.um(s.initial_layer_print_height), 0, width)
+    (width, width - (height.to_f64() * 0.2146).round().to_i64())
+}
+
+/// The smallest convex outline around `area`.
+priv fn hull(area: geom.Polys) -> geom.Polys {
+    let pts: Vec<geom.Pt> = []
+    for l in area.loops { for p in l.pts { pts.push(p) } }
+    pts.sort_by { a, b => if a.x != b.x { a.x.cmp(b.x) } else { a.y.cmp(b.y) } }
+    let out: Vec<geom.Pt> = []
+    // The lower side from left to right, then the upper side back.
+    for half in 0..2 {
+        let start = out.len()
+        for i in 0..pts.len() {
+            let p = pts[if half == 0 { i } else { pts.len() - 1 - i }]
+            while out.len() >= start + 2 && geom.cross(out[out.len() - 2], out[out.len() - 1], p) <= 0 { out.truncate(out.len() - 1) }
+            out.push(p)
+        }
+        if !out.is_empty() { out.truncate(out.len() - 1) }
+    }
+    if out.len() < 3 { return geom.Polys.none() }
+    geom.Polys { loops: [geom.Loop { pts: out }] }
+}
+
+/// Loops around everything on the first layer, the outermost first. `first` should hold all that
+/// is printed there, brim and support too.
+pub fn support.skirt(first: geom.Polys, s: conf.Settings) -> Vec<path.Path> {
+    let out: Vec<path.Path> = []
+    if s.skirt_loops == 0 || first.is_empty() { return out }
+    let (width, pitch) = first_line(s)
+    let around = hull(first)
+    let k = std.num.min(s.skirt_loops, 1000)
+    while k > 0 {
+        k -= 1
+        let at = geom.offset(around, conf.um(s.skirt_distance) + width / 2 + k.to_i64() * pitch, geom.ROUND)
+        for l in at.loops { out.push(loop_path(l, .Skirt, width)) }
+    }
+    out
+}
+
+/// `p` with every hole closed.
+priv fn without_holes(p: geom.Polys) -> geom.Polys {
+    let loops: Vec<geom.Loop> = []
+    for l in p.loops { if l.area2() > 0 { loops.push(l.clone()) } }
+    geom.combine(loops, [], .Union)
+}
+
+/// The islands that a brim chosen by itself goes around.
+priv fn shaky(first: geom.Polys) -> geom.Polys {
+    let loops: Vec<geom.Loop> = []
+    for island in geom.islands(first) {
+        let around: f64 = island.loops[0].length() / 1000.0
+        let area = island.area_mm2()
+        if area < AUTO_AREA || 2.0 * area < AUTO_WIDTH * around { gather(mut loops, island) }
+    }
+    geom.Polys { loops }
+}
+
+/// A brim in loops, those farthest from the model first. `grown(d)` gives the centre lines at `d`
+/// from the model.
+priv fn rings(count: u64, width: i64, pitch: i64, gap: i64, mut out: Vec<path.Path>, grown: i64 -> geom.Polys) {
+    let k = count
+    while k > 0 {
+        k -= 1
+        for l in grown(gap + width / 2 + k.to_i64() * pitch).loops { out.push(loop_path(l, .Brim, width)) }
+    }
+}
+
+/// The upright box around all points of `paths`.
+priv fn box_around(paths: [path.Path]) -> geom.Polys {
+    let b = geom.Box.none()
+    for p in paths { for q in p.pts { b = b.with(q) } }
+    if b.is_empty() { return geom.Polys.none() }
+    geom.Polys { loops: [geom.Loop { pts: [b.min, geom.pt(b.max.x, b.min.y), b.max, geom.pt(b.min.x, b.max.y)] }] }
+}
+
+/// Cuts the brim loops from `from` on where they come within `gap` of `others`.
+priv fn keep_off(mut out: Vec<path.Path>, from: u64, others: geom.Polys, gap: i64) {
+    if others.is_empty() { return }
+    let loops = out.slice(from, out.len())
+    out.truncate(from)
+    let taken = geom.offset(others, gap, geom.MITER)
+    let room = geom.diff(geom.offset(box_around(loops), 10, geom.MITER), taken)
+    let free = geom.Strips.new(room)
+    for p in loops {
+        let line = geom.Line { pts: p.pts.clone() }
+        line.pts.push(p.pts[0])
+        let parts: Vec<geom.Line> = []
+        free.clip(line, mut parts)
+        for q in parts { out.push(line_path(move q.clone(), .Brim, p.width)) }
+    }
+}
+
+/// Round pads at the sharp corners of the outer outlines.
+priv fn ears(first: geom.Polys, radius: i64, gap: i64, width: i64, pitch: i64, mut out: Vec<path.Path>) {
+    let pads: Vec<geom.Loop> = []
+    let limit = std.f64.cos(EAR_ANGLE * 0.017453292519943295)
+    for l in first.simplified(100.0).loops {
+        if l.area2() <= 0 { continue }
+        let n = l.pts.len()
+        for i in 0..n {
+            let (a, p, b) = (l.pts[(i + n - 1) % n], l.pts[i], l.pts[(i + 1) % n])
+            if geom.cross(a, p, b) <= 0 { continue }
+            let dot = (a.x - p.x) * (b.x - p.x) + (a.y - p.y) * (b.y - p.y)
+            // The angle inside the corner is below the limit when its cosine is above.
+            if dot.to_f64() > limit * geom.dist(a, p) * geom.dist(b, p) { pads.push(circle(p, radius)) }
+        }
+    }
+    if pads.is_empty() { return }
+    let area = geom.diff(geom.combine(pads, [], .Union), geom.offset(first, gap, geom.MITER))
+    let inset = width / 2
+    loop {
+        let at = geom.offset(area, -inset, geom.MITER)
+        if at.is_empty() { break }
+        for l in at.loops { out.push(loop_path(l, .Brim, width)) }
+        inset += pitch
+    }
+}
+
+/// The brim around the first layer, in printing order.
+pub fn support.brim(first: geom.Polys, s: conf.Settings) -> Vec<path.Path> {
+    let out: Vec<path.Path> = []
+    if s.brim_type == .None || s.brim_width <= 0.0 || first.is_empty() { return out }
+    let (width, pitch) = first_line(s)
+    let gap = std.num.max(conf.um(s.brim_object_gap), 0)
+    let count = std.num.clamp((conf.um(s.brim_width).to_f64() / pitch.to_f64()).round().to_i64(), 1, 1000).to_u64()
+    let kind = s.brim_type
+    if kind == .Ears {
+        ears(first, conf.um(s.brim_width), gap, width, pitch, mut out)
+        return out
+    }
+    let target = if kind == .Auto { shaky(first) } else { first.clone() }
+    if target.is_empty() { return out }
+    let solid = without_holes(target)
+    if kind != .Inner {
+        let from = out.len()
+        rings(count, width, pitch, gap, mut out, { d => geom.offset(solid, d, geom.ROUND) })
+        if kind == .Auto { keep_off(mut out, from, geom.diff(without_holes(first), solid), gap) }
+    }
+    if kind == .Inner || kind == .OuterAndInner {
+        let holes = geom.diff(solid, first)
+        if !holes.is_empty() { rings(count, width, pitch, gap, mut out, { d => geom.diff(holes, geom.offset(first, d, geom.ROUND)) }) }
+    }
+    out
+}
+
+/// The layers to print below the model: a coarse base, then denser layers that carry it. The
+/// engine lifts the model by the top of the last one and `raft_contact_distance`.
+pub fn support.raft(first: geom.Polys, s: conf.Settings) -> Vec<path.Layer> {
+    let out: Vec<path.Layer> = []
+    if s.raft_layers == 0 || first.is_empty() { return out }
+    let area = geom.offset(first, std.num.max(conf.um(s.raft_expansion), 0), geom.ROUND)
+    let (wide, tight) = first_line(s)
+    let fine = std.num.max(conf.um(s.support_line_width), 100)
+    let low = std.num.max(conf.um(s.initial_layer_print_height), 40)
+    let high = std.num.max(conf.um(s.layer_height), 40)
+    let count = std.num.min(s.raft_layers, 100)
+    let outlines = Vec.filled(count, area.clone())
+    let z: i64 = 0
+    for i in 0..count {
+        let base = i == 0
+        let width = if base { wide } else { fine }
+        let height = if base { low } else { high }
+        let paths: Vec<path.Path> = []
+        // Upright in the base, then turning on every layer.
+        if base {
+            let inner = walls_in(area, 1, width, .Raft, mut paths)
+            lines_in(inner, tight * 2, width, true, .Raft, mut paths)
+        } else {
+            lines_in(area, width, width, i % 2 == 0, .Raft, mut paths)
+        }
+        out.push(path.Layer { slab: path.Slab { bottom: z, top: z + height }, paths, outline: std.mem.replace(mut outlines[i], geom.Polys.none()) })
+        z += height
+    }
+    out
+}

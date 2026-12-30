@@ -1,0 +1,129 @@
+/// Binary and ASCII STL files: reading them fast, and writing the binary form.
+namespace model
+
+/// Bytes before the first triangle of a binary STL: an 80-byte header and a 4-byte count.
+const model.STL_START: u64 = 84
+
+/// Bytes per triangle of a binary STL: a normal, three corners and a 2-byte attribute count.
+const model.STL_STRIDE: u64 = 50
+
+/// Whether the bytes are a binary STL: the triangle count in the header makes the size exact.
+/// A file that starts with `solid` can still be binary.
+pub fn model.stl_is_binary(bytes: [u8]) -> bool {
+    if bytes.len() < model.STL_START { return false }
+    let n = std.bytes.load_u32_le(bytes, 80).to_u64()
+    bytes.len() == model.STL_START + model.STL_STRIDE * n
+}
+
+priv fn stl_f32(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+}
+
+/// Reads a binary STL. Fails with a plain sentence when the file is cut off or has extra bytes.
+pub fn model.read_stl_binary(bytes: [u8]) -> model.Mesh fails { model.BadFile } {
+    if bytes.len() < model.STL_START {
+        fail model.BadFile { why: "The STL file is cut off: it is shorter than its 84-byte header." }
+    }
+    let n = std.bytes.load_u32_le(bytes, 80).to_u64()
+    let want = model.STL_START + model.STL_STRIDE * n
+    let have = bytes.len()
+    if have < want {
+        let fits = (have - model.STL_START) / model.STL_STRIDE
+        fail model.BadFile { why: "The STL file is cut off: its header counts ${n} triangles but only ${fits} fit in the file." }
+    }
+    if have > want {
+        fail model.BadFile { why: "The STL file has ${have - want} bytes more than its ${n} triangles need." }
+    }
+    let corners: Vec<model.V3> = Vec.with_capacity(3 * n)
+    for t in 0..n {
+        let at = model.STL_START + model.STL_STRIDE * t
+        for k in 0..3 {
+            let p = at + 12 + 12 * k
+            corners.push(model.V3 { x: stl_f32(bytes, p), y: stl_f32(bytes, p + 4), z: stl_f32(bytes, p + 8) })
+        }
+    }
+    model.weld(corners)
+}
+
+/// The corner on a `vertex` line that starts after `from`, and the position just after its numbers.
+priv fn stl_vertex(bytes: [u8], from: u64) -> (u64, model.V3) fails { model.BadFile } {
+    let (s1, e1) = text_word(bytes, from, bytes.len())
+    let (s2, e2) = text_word(bytes, e1, bytes.len())
+    let (s3, e3) = text_word(bytes, e2, bytes.len())
+    if s1 == e1 || s2 == e2 || s3 == e3 {
+        fail model.BadFile { why: "The ASCII STL file is cut off in the middle of a vertex line." }
+    }
+    let x = text_f32(bytes, s1, e1)?
+    let y = text_f32(bytes, s2, e2)?
+    let z = text_f32(bytes, s3, e3)?
+    (e3, model.V3 { x, y, z })
+}
+
+/// Reads an ASCII STL: each `vertex` line gives one corner, three corners make a triangle.
+/// The file must end with its `endsolid` line, so a file cut short is refused.
+pub fn model.read_stl_ascii(bytes: [u8]) -> model.Mesh fails { model.BadFile } {
+    let corners: Vec<model.V3> = []
+    let at: u64 = 0
+    let ended = false
+    loop {
+        let (s, e) = text_word(bytes, at, bytes.len())
+        if s == e { break }
+        at = e
+        if text_is(bytes, s, e, "vertex") {
+            let (end, v) = stl_vertex(bytes, at)?
+            corners.push(v)
+            at = end
+        }
+        if text_is(bytes, s, e, "endsolid") { ended = true }
+    }
+    if !ended {
+        fail model.BadFile { why: "The ASCII STL file is cut off: it has no endsolid line." }
+    }
+    if corners.len() == 0 {
+        fail model.BadFile { why: "The STL file has no triangles." }
+    }
+    if corners.len() % 3 != 0 {
+        fail model.BadFile { why: "The ASCII STL file is cut off: its vertex lines do not make whole triangles." }
+    }
+    model.weld(corners)
+}
+
+/// The unit normal of the triangle a, b, c, or zero when the triangle has no area.
+priv fn stl_normal(a: model.V3, b: model.V3, c: model.V3) -> model.V3 {
+    let (ax, ay, az) = (a.x.to_f64(), a.y.to_f64(), a.z.to_f64())
+    let (ux, uy, uz) = (b.x.to_f64() - ax, b.y.to_f64() - ay, b.z.to_f64() - az)
+    let (vx, vy, vz) = (c.x.to_f64() - ax, c.y.to_f64() - ay, c.z.to_f64() - az)
+    let (nx, ny, nz) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    let len = (nx * nx + ny * ny + nz * nz).sqrt()
+    if len == 0.0 { return model.v3(0.0, 0.0, 0.0) }
+    model.v3((nx / len).to_f32(), (ny / len).to_f32(), (nz / len).to_f32())
+}
+
+priv fn stl_push_f32(mut out: std.bytes.Bytes, x: f32) {
+    out.push_u32_le(std.f32.to_bits(x))
+}
+
+/// Writes the mesh as a binary STL: an 80-byte header, the triangle count, then each triangle with
+/// its unit normal, its three corners and a zero attribute count.
+pub fn model.write_stl(m: model.Mesh) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(model.STL_START + model.STL_STRIDE * m.tris.len())
+    out.push_str("MakoSlicer binary STL")
+    out.resize(80, 0)
+    out.push_u32_le(m.tris.len().to_u32())
+    for t in m.tris {
+        let a = m.verts[t.a.to_u64()]
+        let b = m.verts[t.b.to_u64()]
+        let c = m.verts[t.c.to_u64()]
+        let n = stl_normal(a, b, c)
+        stl_push_f32(mut out, n.x)
+        stl_push_f32(mut out, n.y)
+        stl_push_f32(mut out, n.z)
+        for v in [a, b, c] {
+            stl_push_f32(mut out, v.x)
+            stl_push_f32(mut out, v.y)
+            stl_push_f32(mut out, v.z)
+        }
+        out.push_u16_le(0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

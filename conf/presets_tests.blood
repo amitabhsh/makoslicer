@@ -1,0 +1,58 @@
+namespace conf
+
+test "there are three printers with their names" {
+    let p = conf.presets()
+    assert p.len() == 3
+    assert p[0].0 == "Generic Marlin 220"
+    assert p[1].0 == "Generic Klipper 250"
+    assert p[2].0 == "Generic Klipper 350"
+}
+
+test "the Marlin printer uses Marlin and a 220 mm bed, and the Klipper ones use Klipper" {
+    let p = conf.presets()
+    assert p[0].1.gcode_flavor == .Marlin
+    assert p[0].1.bed_size_x == 220.0
+    assert p[1].1.gcode_flavor == .Klipper
+    assert p[1].1.bed_size_x == 250.0
+    assert p[2].1.bed_size_y == 350.0
+}
+
+test "every printer has no problems" {
+    let p = conf.presets()
+    for i in 0..p.len() {
+        assert p[i].1.problems().len() == 0
+    }
+}
+
+test "every process variant applies to every printer with no problems" {
+    let p = conf.presets()
+    for v in ["0.12 Fine", "0.20 Standard", "0.28 Draft"] {
+        for i in 0..p.len() {
+            let s = p[i].1.clone()
+            conf.variant(mut s, v)?
+            assert s.problems().len() == 0
+        }
+    }
+}
+
+test "a process variant sets its layers and walls" {
+    let s = conf.Settings.default()
+    conf.variant(mut s, "0.12 Fine")?
+    assert s.layer_height == 0.12
+    assert s.wall_loops == 3
+    conf.variant(mut s, "0.28 Draft")?
+    assert s.layer_height == 0.28
+    assert s.sparse_infill_density == 0.1
+}
+
+test "an unknown process variant fails as unknown" {
+    let s = conf.Settings.default()
+    let r = try {
+        conf.variant(mut s, "0.5 Huge")?
+        "applied"
+    } catch {
+        conf.Unknown { key } => key,
+        conf.BadValue { .. } => "other",
+    }
+    assert r == "0.5 Huge"
+}

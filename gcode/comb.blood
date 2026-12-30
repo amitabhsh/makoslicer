@@ -1,0 +1,81 @@
+/// Travel that goes around along the inside of the outline instead of crossing walls.
+namespace gcode
+
+/// Where a way from `a` to `b` meets an outline: how far along, which loop, which side of it.
+@derive(Copy)
+priv struct Hit { t: f64, ring: u64, edge: u64, at: geom.Pt }
+
+priv fn hits(area: geom.Polys, a: geom.Pt, b: geom.Pt) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for r in 0..area.loops.len() {
+        let n = area.loops[r].pts.len()
+        for i in 0..n {
+            let (p, q) = (area.loops[r].pts[i], area.loops[r].pts[(i + 1) % n])
+            if (geom.cross(a, b, p) > 0) == (geom.cross(a, b, q) > 0) { continue }
+            let (ca, cb) = (geom.cross(p, q, a), geom.cross(p, q, b))
+            if (ca > 0) == (cb > 0) { continue }
+            let t = ca.to_f64() / (ca - cb).to_f64()
+            let at = geom.pt(a.x + ((b.x - a.x).to_f64() * t).round().to_i64(), a.y + ((b.y - a.y).to_f64() * t).round().to_i64())
+            out.push(Hit { t, ring: r, edge: i, at })
+        }
+    }
+    out.sort_by { x, y => if x.t < y.t { .Less } else if x.t > y.t { .Greater } else { .Equal } }
+    out
+}
+
+/// The corners passed when going the shorter way round a loop from one hit to another.
+priv fn around(pts: [geom.Pt], from: Hit, to: Hit, mut out: Vec<geom.Pt>) {
+    let n = pts.len()
+    out.push(from.at)
+    if from.edge != to.edge {
+        let ahead: Vec<geom.Pt> = []
+        let i = from.edge
+        while i != to.edge {
+            i = (i + 1) % n
+            ahead.push(pts[i])
+        }
+        let back: Vec<geom.Pt> = []
+        let j = from.edge
+        while j != to.edge {
+            back.push(pts[j])
+            j = (j + n - 1) % n
+        }
+        let pick = if way_length(from.at, ahead, to.at) <= way_length(from.at, back, to.at) { ahead } else { back }
+        for q in pick { out.push(q) }
+    }
+    out.push(to.at)
+}
+
+priv fn way_length(a: geom.Pt, via: [geom.Pt], b: geom.Pt) -> f64 {
+    let sum = 0.0
+    let last = a
+    for q in via {
+        sum += geom.dist(last, q)
+        last = q
+    }
+    sum + geom.dist(last, b)
+}
+
+/// The points to pass between `a` and `b` so as to stay in `area`. Empty when there is no short
+/// way of that kind (an odd number of crossings of one loop, or a detour of more than four times
+/// the straight way).
+priv fn comb_route(area: geom.Polys, a: geom.Pt, b: geom.Pt) -> Vec<geom.Pt> {
+    let all = hits(area, a, b)
+    let out: Vec<geom.Pt> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let last = i
+        let count: u64 = 0
+        for j in i..all.len() {
+            if all[j].ring == all[i].ring {
+                last = j
+                count += 1
+            }
+        }
+        if count % 2 != 0 { return [] }
+        around(area.loops[all[i].ring].pts, all[i], all[last], mut out)
+        i = last + 1
+    }
+    if way_length(a, out, b) > 4.0 * geom.dist(a, b) + 5000.0 { return [] }
+    out
+}

@@ -1,0 +1,5 @@
+/makoslicer
+*.gcode
+__pycache__/
+.DS_Store
+/dist/

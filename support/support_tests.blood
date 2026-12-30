@@ -1,0 +1,377 @@
+/// Supports measured on small stacks of shapes.
+namespace support
+
+/// An upright box of the plate, in millimetres.
+priv fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> geom.Polys {
+    let (a, b, c, d) = (conf.um(x0), conf.um(y0), conf.um(x1), conf.um(y1))
+    geom.Polys { loops: [geom.Loop { pts: [geom.pt(a, b), geom.pt(c, b), geom.pt(c, d), geom.pt(a, d)] }] }
+}
+
+priv fn round_area(r: f64) -> geom.Polys {
+    let pts: Vec<geom.Pt> = []
+    for i in 0..48 {
+        let t = i.to_f64() / 48.0 * 6.283185307179586
+        pts.push(geom.pt(conf.um(r * std.f64.cos(t)), conf.um(r * std.f64.sin(t))))
+    }
+    geom.Polys { loops: [geom.Loop { pts }] }
+}
+
+priv fn slabs_of(n: u64) -> Vec<path.Slab> { [path.Slab { bottom: i.to_i64() * 200, top: (i.to_i64() + 1) * 200 } for i in 0..n] }
+
+priv fn normal() -> conf.Settings {
+    let s = conf.Settings.default()
+    s.enable_support = true
+    s.support_type = .NormalAuto
+    s
+}
+
+priv fn tree() -> conf.Settings {
+    let s = normal()
+    s.support_type = .TreeAuto
+    s
+}
+
+priv fn planned(outlines: [geom.Polys], s: conf.Settings) -> Vec<support.Areas> needs { std.tasks.Tasks } { support.plan(outlines, slabs_of(outlines.len()), s) }
+
+priv fn whole(a: support.Areas) -> geom.Polys { geom.union(a.body, a.interface) }
+
+priv fn volume(areas: [support.Areas]) -> f64 {
+    let sum = 0.0
+    for a in areas { sum += (a.body.area_mm2() + a.interface.area_mm2()) * 0.2 }
+    sum
+}
+
+/// The most that support, on any layer, comes into the model grown by the xy distance less 2 µm.
+priv fn worst_overlap(outlines: [geom.Polys], areas: [support.Areas], s: conf.Settings) -> f64 {
+    let worst = 0.0
+    for i in 0..areas.len() {
+        let a = whole(areas[i])
+        if a.is_empty() { continue }
+        let keep = geom.offset(outlines[i], conf.um(s.support_object_xy_distance) - 2, geom.ROUND)
+        worst = worst.max(geom.intersect(a, keep).area_mm2())
+    }
+    worst
+}
+
+/// A stem 4 mm wide and 50 layers high, with a bar 30 mm wide on it.
+priv fn t_shape() -> Vec<geom.Polys> { [if i < 50 { rect(-2.0, -5.0, 2.0, 5.0) } else { rect(-15.0, -5.0, 15.0, 5.0) } for i in 0..55] }
+
+/// A wall that leans out, `angle` degrees from level.
+priv fn slope(angle: f64) -> Vec<geom.Polys> {
+    let out: Vec<geom.Polys> = []
+    let t = angle * 0.017453292519943295
+    for i in 0..40 { out.push(rect(0.0, 0.0, 5.0 + i.to_f64() * 0.2 * std.f64.cos(t) / std.f64.sin(t), 10.0)) }
+    out
+}
+
+/// A round stem of radius 3 mm with a cap of radius 12 mm.
+priv fn mushroom() -> Vec<geom.Polys> { [if i < 100 { round_area(3.0) } else { round_area(12.0) } for i in 0..110] }
+
+/// A cap over a stem that stands on a ledge reaching to one side only.
+priv fn ledge() -> Vec<geom.Polys> { [if i < 10 { rect(-2.0, -5.0, 16.0, 5.0) } else if i < 50 { rect(-2.0, -5.0, 2.0, 5.0) } else { rect(-15.0, -5.0, 15.0, 5.0) } for i in 0..55] }
+
+test "a T gets support under both arms, one empty layer below them" {
+    provide { std.tasks.PoolTasks } {
+        let m = t_shape()
+        let s = normal()
+        let a = planned(m, s)
+        assert a.len() == 55
+        let top = whole(a[48])
+        assert top.contains(geom.pt(-9000, 0))
+        assert top.contains(geom.pt(9000, 0))
+        assert !top.contains(geom.pt(0, 0))
+        // Each arm is 13 mm by 10 mm, less the 0.35 mm gap to the stem.
+        assert top.area_mm2() > 250.0 && top.area_mm2() < 256.0
+        for i in 49..55 { assert whole(a[i]).is_empty() }
+        assert !whole(a[0]).is_empty()
+        assert worst_overlap(m, a, s) < 0.001
+        assert !a[48].interface.is_empty() && !a[47].interface.is_empty() && a[46].interface.is_empty()
+        assert a[20].interface.is_empty()
+    }
+}
+
+test "the top distance counts whole layers" {
+    provide { std.tasks.PoolTasks } {
+        let s = normal()
+        s.support_top_z_distance = 0.0
+        assert !whole(planned(t_shape(), s)[49]).is_empty()
+        s.support_top_z_distance = 0.05
+        assert whole(planned(t_shape(), s)[49]).is_empty()
+        s.support_top_z_distance = 0.45
+        let a = planned(t_shape(), s)
+        assert whole(a[48]).is_empty() && !whole(a[47]).is_empty()
+    }
+}
+
+test "a 45 degree wall needs no support at 30 degrees, a 20 degree one does" {
+    provide { std.tasks.PoolTasks } {
+        let s = normal()
+        assert volume(planned(slope(45.0), s)) == 0.0
+        let m = slope(20.0)
+        let a = planned(m, s)
+        assert volume(a) > 500.0
+        assert worst_overlap(m, a, s) < 0.001
+    }
+}
+
+test "support resting on the model keeps the bottom distance" {
+    provide { std.tasks.PoolTasks } {
+        let a = planned(ledge(), normal())
+        let right = geom.pt(9000, 0)
+        assert !whole(a[10]).contains(right)
+        assert whole(a[11]).contains(right)
+        assert a[11].interface.contains(right)
+        assert whole(a[5]).contains(geom.pt(-9000, 0))
+    }
+}
+
+test "on the plate only, columns over the model are dropped" {
+    provide { std.tasks.PoolTasks } {
+        let s = normal()
+        s.support_on_build_plate_only = true
+        let right = geom.pt(9000, 0)
+        for x in [s, { let t = tree()
+            t.support_on_build_plate_only = true
+            t }] {
+            let a = planned(ledge(), x)
+            for l in a { assert !whole(l).contains(right) }
+            assert !whole(a[0]).is_empty()
+            assert volume(a) > 0.0
+        }
+    }
+}
+
+test "bridges are left open when asked" {
+    provide { std.tasks.PoolTasks } {
+        let posts = geom.union(rect(0.0, 0.0, 3.0, 5.0), rect(11.0, 0.0, 14.0, 5.0))
+        let m = [if i < 20 { posts.clone() } else { rect(0.0, 0.0, 14.0, 5.0) } for i in 0..24]
+        let s = normal()
+        assert volume(planned(m, s)) > 0.0
+        s.bridge_no_support = true
+        assert volume(planned(m, s)) == 0.0
+        assert volume(planned(t_shape(), s)) > 0.0
+    }
+}
+
+test "nothing to hold gives nothing" {
+    provide { std.tasks.PoolTasks } {
+        let m = [rect(0.0, 0.0, 10.0, 10.0) for _ in 0..30]
+        assert volume(planned(m, normal())) == 0.0
+        assert volume(planned(m, tree())) == 0.0
+        let off = normal()
+        off.enable_support = false
+        assert volume(planned(t_shape(), off)) == 0.0
+        assert planned([], normal()).is_empty()
+    }
+}
+
+test "trees use less than 60 percent of the material of columns" {
+    provide { std.tasks.PoolTasks } {
+        let m = mushroom()
+        let columns = planned(m, normal())
+        let s = tree()
+        let branches = planned(m, s)
+        assert volume(branches) > 50.0
+        assert volume(branches) < 0.6 * volume(columns)
+        assert worst_overlap(m, branches, s) < 0.001
+        assert !whole(branches[0]).is_empty()
+        assert !whole(branches[98]).is_empty() && whole(branches[99]).is_empty()
+        assert !branches[98].interface.is_empty()
+    }
+}
+
+/// The farthest any branch moves beyond its step, in micrometres, and the number of moves.
+priv fn worst_step(m: [geom.Polys], s: conf.Settings) -> (f64, u64) needs { std.tasks.Tasks } {
+    let slabs = slabs_of(m.len())
+    let contacts = contact_areas(m, slabs, s)
+    let g = plant(prepare(m, s), slabs, s)
+    let layers = grow(g, contacts, slabs)
+    let (worst, moves): (f64, u64) = (0.0, 0)
+    for j in 1..layers.len() {
+        for n in layers[j] {
+            if n.down < 0 { continue }
+            worst = worst.max(geom.dist(n.at, layers[j - 1][n.down.to_u64()].at) - g.steps[j].to_f64())
+            moves += 1
+        }
+    }
+    (worst, moves)
+}
+
+test "every branch layer is within a step of the one below" {
+    provide { std.tasks.PoolTasks } {
+        for m in [mushroom(), t_shape(), ledge()] {
+            let (worst, moves) = worst_step(m, tree())
+            assert moves > 100
+            assert worst <= 1.0
+        }
+    }
+}
+
+/// Branch ends above the plate that have no model under them.
+priv fn floating(m: [geom.Polys], s: conf.Settings) -> u64 needs { std.tasks.Tasks } {
+    let slabs = slabs_of(m.len())
+    let layers = grow(plant(prepare(m, s), slabs, s), contact_areas(m, slabs, s), slabs)
+    let count: u64 = 0
+    for j in 1..layers.len() {
+        for n in layers[j] { if n.down < 0 && !m[j - 1].contains(n.at) { count += 1 } }
+    }
+    count
+}
+
+test "branches end on the plate or on the model, never in the air" {
+    provide { std.tasks.PoolTasks } {
+        for m in [mushroom(), ledge(), slope(20.0)] { assert floating(m, tree()) == 0 }
+        for seed in 1..13 { assert floating(random_stack(seed * 7919), tree()) == 0 }
+    }
+}
+
+test "tree heads are under both arms of a T and along a slope" {
+    provide { std.tasks.PoolTasks } {
+        let a = planned(t_shape(), tree())
+        for x in [-12000i64, -7000, 7000, 12000] {
+            let near = geom.intersect(whole(a[48]), rect(x.to_f64() / 1000.0 - 3.0, -5.0, x.to_f64() / 1000.0 + 3.0, 5.0))
+            assert near.area_mm2() > 3.0
+        }
+        assert volume(planned(slope(20.0), tree())) > 50.0
+    }
+}
+
+test "branches merge on the way down" {
+    provide { std.tasks.PoolTasks } {
+        let a = planned(mushroom(), tree())
+        assert geom.islands(a[20].body).len() * 4 <= geom.islands(a[96].body).len()
+    }
+}
+
+/// A linear congruential step, for stacks that are the same every time.
+priv fn roll(mut seed: u64, below: u64) -> u64 {
+    seed = (seed * 48271) % 2147483647
+    seed % below
+}
+
+priv fn random_stack(start: u64) -> Vec<geom.Polys> {
+    let seed = start
+    let out: Vec<geom.Polys> = []
+    let area = geom.Polys.none()
+    for i in 0..30 {
+        if i % 5 == 0 {
+            let parts: Vec<geom.Polys> = []
+            for _ in 0..roll(mut seed, 4) {
+                let (x, y) = (roll(mut seed, 300).to_f64() / 10.0, roll(mut seed, 300).to_f64() / 10.0)
+                let (w, h) = (roll(mut seed, 150).to_f64() / 10.0 + 0.1, roll(mut seed, 150).to_f64() / 10.0 + 0.1)
+                parts.push(rect(x, y, x + w, y + h))
+            }
+            area = geom.union_all(parts)
+        }
+        out.push(area.clone())
+    }
+    out
+}
+
+test "random stacks never trap and never touch the model" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 1..13 {
+            let m = random_stack(seed * 7919)
+            for x in [normal(), tree()] {
+                let s = x
+                s.support_on_build_plate_only = seed % 2 == 0
+                s.bridge_no_support = seed % 3 == 0
+                let a = planned(m, s)
+                assert a.len() == m.len()
+                assert worst_overlap(m, a, s) < 0.001
+                for i in 0..a.len() {
+                    let slab = path.Slab { bottom: 0, top: 200 }
+                    for p in support.paths(a[i], i, slab, s) { assert p.pts.len() >= 2 }
+                }
+            }
+        }
+    }
+}
+
+test "columns are sparse lines, interfaces dense crossing ones" {
+    let a = support.Areas { body: rect(0.0, 0.0, 20.0, 20.0), interface: rect(30.0, 0.0, 50.0, 20.0) }
+    let s = normal()
+    let paths = support.paths(a, 3, path.Slab { bottom: 600, top: 800 }, s)
+    let (sparse, dense): (f64, f64) = (0.0, 0.0)
+    for p in paths {
+        if p.role == .Support { sparse += p.length() / 1000.0 } else { dense += p.length() / 1000.0 }
+        assert p.role == .Support || p.role == .SupportInterface
+        assert p.width == 420
+    }
+    // 400 mm² of lines 2.92 mm and 0.92 mm apart.
+    assert sparse > 120.0 && sparse < 165.0
+    assert dense > 390.0 && dense < 460.0
+    let first = support.paths(a, 0, path.Slab { bottom: 0, top: 200 }, s)
+    let low = 0.0
+    for p in first { if p.role == .Support { low += p.length() / 1000.0 } }
+    assert low > sparse * 2.0
+}
+
+test "thin branches are walls only" {
+    let a = support.Areas { body: round_area(1.0), interface: geom.Polys.none() }
+    let paths = support.paths(a, 3, path.Slab { bottom: 600, top: 800 }, tree())
+    assert paths.len() == 1 && paths[0].closed
+    let thick = support.Areas { body: round_area(8.0), interface: geom.Polys.none() }
+    assert support.paths(thick, 3, path.Slab { bottom: 600, top: 800 }, tree()).len() > 1
+}
+
+test "the same plan comes out every time" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = (planned(mushroom(), tree()), planned(mushroom(), tree()))
+        for i in 0..a.len() { assert a[i].body == b[i].body && a[i].interface == b[i].interface }
+    }
+}
+
+/// The longest stretch of the upright lines of `roof` with nothing of `under` below, in
+/// micrometres, the ends of the lines included.
+priv fn longest_free(roof: [path.Path], under: geom.Polys) -> i64 {
+    let worst: i64 = 0
+    for p in roof {
+        for i in 1..p.pts.len() {
+            let (a, b) = (p.pts[i - 1], p.pts[i])
+            if a.x != b.x { continue }
+            let free: i64 = 0
+            let y = std.num.min(a.y, b.y)
+            while y <= std.num.max(a.y, b.y) {
+                free = if under.contains(geom.pt(a.x, y)) { 0 } else { free + 50 }
+                worst = std.num.max(worst, free)
+                y += 50
+            }
+        }
+    }
+    worst
+}
+
+test "a tree holds up a floating plate with a full roof, close tips and few trunks" {
+    provide { std.tasks.PoolTasks } {
+        let m = [if i < 150 { geom.Polys.none() } else { rect(0.0, 0.0, 40.0, 20.0) } for i in 0..155]
+        let s = tree()
+        let a = planned(m, s)
+        for j in [147u64, 148] {
+            assert a[j].interface.area_mm2() > 0.95 * 800.0
+            assert a[j].body.is_empty()
+        }
+        assert a[149].interface.is_empty() && a[146].interface.is_empty()
+        let roof = support.paths(a[147], 147, path.Slab { bottom: 29400, top: 29600 }, s)
+        assert roof.len() > 0
+        assert longest_free(roof, a[146].body) <= 3200
+        let tips = geom.islands(a[146].body).len()
+        assert tips > 80
+        assert geom.islands(a[75].body).len() * 4 <= tips
+        // Without a roof the tips touch the overhang itself.
+        s.support_interface_top_layers = 0
+        let bare = planned(m, s)
+        assert bare[148].interface.is_empty()
+        assert longest_free(roof, bare[148].body) <= 3200
+    }
+}
+
+test "no branch is thinner than 2 mm from 5 mm under its tip" {
+    provide { std.tasks.PoolTasks } {
+        let m = [if i < 150 { geom.Polys.none() } else { rect(0.0, 0.0, 40.0, 20.0) } for i in 0..155]
+        let a = planned(m, tree())
+        for j in [20u64, 60, 100, 120] {
+            for island in geom.islands(a[j].body) { assert island.area_mm2() > 3.0 }
+        }
+    }
+}

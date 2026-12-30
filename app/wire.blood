@@ -1,0 +1,134 @@
+/// What the preview gets: the lines of a print as a flat table that the graphics card can draw
+/// without further work.
+namespace makoslicer
+
+pub const makoslicer.ROLES: [(path.Role, str); 17] = [
+    (path.Role.OuterWall, "Outer wall"), (path.Role.InnerWall, "Inner wall"), (path.Role.OverhangWall, "Overhang wall"), (path.Role.GapFill, "Gap fill"),
+    (path.Role.SparseFill, "Sparse infill"), (path.Role.SolidFill, "Solid infill"), (path.Role.TopSurface, "Top surface"),
+    (path.Role.BottomSurface, "Bottom surface"), (path.Role.Bridge, "Bridge"), (path.Role.InternalBridge, "Internal bridge"), (path.Role.Ironing, "Ironing"),
+    (path.Role.Support, "Support"), (path.Role.SupportInterface, "Support interface"), (path.Role.Skirt, "Skirt"), (path.Role.Brim, "Brim"),
+    (path.Role.Raft, "Raft"), (path.Role.PrimeTower, "Prime tower"),
+]
+
+priv fn role_id(r: path.Role) -> u8 {
+    for i in 0..makoslicer.ROLES.len() { if makoslicer.ROLES[i].0 == r { return i.to_u8() } }
+    0
+}
+
+/// The speed setting that belongs to a line, for colouring.
+priv fn speed_of(p: path.Path, first: bool, s: conf.Settings) -> f64 {
+    if p.speed > 0.0 { return p.speed }
+    if first { return if p.role is .OuterWall | .InnerWall { s.initial_layer_speed } else { s.initial_layer_infill_speed } }
+    match p.role {
+        .OuterWall => s.outer_wall_speed,
+        .InnerWall => s.inner_wall_speed,
+        .OverhangWall => s.overhang_3_4_speed,
+        .GapFill => s.gap_infill_speed,
+        .SparseFill => s.sparse_infill_speed,
+        .SolidFill | .BottomSurface => s.internal_solid_infill_speed,
+        .TopSurface => s.top_surface_speed,
+        .Bridge => s.bridge_speed,
+        .InternalBridge => s.internal_bridge_speed,
+        .Ironing => s.ironing_speed,
+        .Support => s.support_speed,
+        .SupportInterface => s.support_interface_speed,
+        _ => s.initial_layer_speed,
+    }
+}
+
+priv fn push_f32(mut out: std.bytes.Bytes, x: f64) { out.push_u32_le(x.to_f32().to_bits()) }
+
+priv fn layer_lines(l: path.Layer, first: bool, s: conf.Settings) -> std.bytes.Bytes {
+    let count: u64 = 0
+    for p in l.paths { count += p.pts.len() }
+    let out = std.bytes.Bytes.with_capacity(count * 32)
+    let top = l.slab.top.to_f64() / 1000.0
+    for p in l.paths {
+        let n = p.pts.len()
+        if n < 2 { continue }
+        let high = (if p.height > 0 { p.height } else { l.slab.height() }).to_f64() / 1000.0
+        let (role, speed) = (role_id(p.role), std.num.min(speed_of(p, first, s).to_u64(), 65535).to_u16())
+        let ends = if p.closed { n } else { n - 1 }
+        for i in 0..ends {
+            let j = if i + 1 == n { 0 } else { i + 1 }
+            let width = if p.widths.is_empty() { p.width } else { (p.widths[i] + p.widths[j]) / 2 }
+            push_f32(mut out, p.pts[i].x.to_f64() / 1000.0)
+            push_f32(mut out, p.pts[i].y.to_f64() / 1000.0)
+            push_f32(mut out, p.pts[j].x.to_f64() / 1000.0)
+            push_f32(mut out, p.pts[j].y.to_f64() / 1000.0)
+            push_f32(mut out, top)
+            push_f32(mut out, width.to_f64() / 1000.0)
+            push_f32(mut out, high)
+            out.push_byte(role)
+            out.push_byte(p.tool)
+            out.push_u16_le(speed)
+        }
+    }
+    out
+}
+
+priv fn two(x: f64) -> str { makoslicer.fixed(x, 2) }
+
+priv fn list_of(names: [str]) -> str { "[${std.text.join([std.json.encode(n.clone()) for n in names], ",")}]" }
+
+priv fn numbers(xs: [f64]) -> str { "[${std.text.join([makoslicer.fixed(x, 2) for x in xs], ",")}]" }
+
+/// The answer to `POST /api/slice`. docs/PREVIEW.md describes it.
+pub fn makoslicer.lines_message(r: engine.Sliced, s: conf.Settings, seq: u64) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = [i for i in 0..r.plan.layers.len()]
+    let plan = r.plan
+    let parts = std.tasks.par_map_dynamic(rows, 4, { i => layer_lines(plan.layers[i], i == 0, s) })
+    let layers = std.bytes.Bytes.new()
+    let first: u64 = 0
+    for i in 0..parts.len() {
+        let count = parts[i].len() / 32
+        let slab = r.plan.layers[i].slab
+        if i > 0 { layers.push_byte(',') }
+        layers.push_str("{\"z\":${makoslicer.fixed(slab.top.to_f64() / 1000.0, 3)},\"height\":${makoslicer.fixed(slab.height().to_f64() / 1000.0, 3)},\"first\":$first,\"count\":$count}")
+        first += count
+    }
+    let m = r.ms
+    let st = r.out.stats
+    let head = std.bytes.Bytes.new()
+    head.push_str("{\"seq\":$seq,\"stats\":{\"seconds\":${two(st.seconds)},\"filament_mm\":${numbers(st.filament_mm)},\"filament_g\":${numbers(st.filament_g)},\"cost\":${two(st.cost)},\"layers\":${st.layers}},")
+    head.push_str("\"ms\":{\"total\":${two(m.total)},\"cut\":${two(m.cut)},\"walls\":${two(m.walls)},\"surfaces\":${two(m.surfaces)},\"infill\":${two(m.infill)},\"support\":${two(m.support)},\"order\":${two(m.order)},\"gcode\":${two(m.gcode)}},")
+    head.push_str("\"reused\":${list_of(r.reused)},\"warnings\":${list_of(r.warnings)},\"segments\":$first,\"roles\":${list_of([x.1.clone() for x in makoslicer.ROLES])},\"layers\":[")
+    head.push_bytes(layers.view_of())
+    head.push_str("]}")
+    while head.len() % 4 != 0 { head.push_byte(' ') }
+    let out = std.bytes.Bytes.with_capacity(12 + head.len() + first * 32)
+    out.push_str("MAKO0001")
+    out.push_u32_le(head.len().to_u32())
+    out.push_bytes(head.view_of())
+    for p in parts { out.push_bytes(p.view_of()) }
+    out
+}
+
+/// The answer to `GET /api/mesh`.
+pub fn makoslicer.mesh_message(s: model.Scene) -> std.bytes.Bytes {
+    let (verts, tris): (u64, u64) = (0, 0)
+    for o in s.objects {
+        verts += o.mesh.verts.len()
+        tris += o.mesh.tris.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + verts * 12 + tris * 12)
+    out.push_u32_le(verts.to_u32())
+    out.push_u32_le(tris.to_u32())
+    for o in s.objects {
+        for v in o.mesh.verts {
+            out.push_u32_le(v.x.to_bits())
+            out.push_u32_le(v.y.to_bits())
+            out.push_u32_le(v.z.to_bits())
+        }
+    }
+    let base: u32 = 0
+    for o in s.objects {
+        for t in o.mesh.tris {
+            out.push_u32_le(t.a + base)
+            out.push_u32_le(t.b + base)
+            out.push_u32_le(t.c + base)
+        }
+        base += o.mesh.verts.len().to_u32()
+    }
+    out
+}

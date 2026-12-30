@@ -1,0 +1,263 @@
+namespace walls
+
+priv fn ring_of(move pts: Vec<geom.Pt>) -> geom.Polys { geom.Polys { loops: [geom.Loop { pts }] } }
+
+priv fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> geom.Polys {
+    ring_of([geom.pt(x0, y0), geom.pt(x1, y0), geom.pt(x1, y1), geom.pt(x0, y1)])
+}
+
+priv fn circle(r: f64, n: u64) -> geom.Polys {
+    let pts: Vec<geom.Pt> = []
+    for i in 0..n {
+        let t = i.to_f64() / n.to_f64() * 6.283185307179586
+        pts.push(geom.pt((r * std.f64.cos(t)).round().to_i64(), (r * std.f64.sin(t)).round().to_i64()))
+    }
+    ring_of(move pts)
+}
+
+priv fn annulus(out: f64, inside: f64) -> geom.Polys { geom.diff(circle(out, 180), circle(inside, 180)) }
+
+priv fn classic() -> conf.Settings {
+    let s = conf.Settings.default()
+    s.wall_generator = .Classic
+    s
+}
+
+/// Sum of length times width over all paths, in mm².
+priv fn covered(paths: [path.Path]) -> f64 {
+    let sum = 0.0
+    for p in paths {
+        let n = p.pts.len()
+        let sides = if p.closed { n } else { n - 1 }
+        for i in 0..sides {
+            let j = (i + 1) % n
+            let w = if p.widths.is_empty() { p.width.to_f64() } else { (p.widths[i] + p.widths[j]).to_f64() * 0.5 }
+            sum += geom.dist(p.pts[i], p.pts[j]) * w
+        }
+    }
+    sum / 1_000_000.0
+}
+
+/// Whether every point of every path is in `area` or within 5 µm of its outline.
+priv fn check_inside(area: geom.Polys, paths: [path.Path]) -> bool {
+    let strips = geom.Strips.new(area)
+    for p in paths {
+        for q in p.pts {
+            if strips.contains(q) { continue }
+            if clearance(area, q) > 5.0 { return false }
+        }
+    }
+    true
+}
+
+priv fn clearance(area: geom.Polys, q: geom.Pt) -> f64 {
+    let best: f64 = 1.0e30
+    for l in area.loops {
+        let n = l.pts.len()
+        for i in 0..n { best = best.min(geom.dist_to(l.pts[i], l.pts[(i + 1) % n], q)) }
+    }
+    best
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+test "a square with two walls is exact" {
+    let s = classic()
+    let area = rect(0, 0, 20000, 20000)
+    let o = walls.build(area, area, 1, 200, s)
+    assert o.paths.len() == 2
+    // Inner first. Widths 420 and 450, rooms 377 and 407, centres at 210 and 602.
+        assert o.paths[0].role == .InnerWall && o.paths[1].role == .OuterWall
+    for p in o.paths { assert p.closed && p.pts.len() == 4 }
+    assert near(o.paths[1].length(), 4.0 * (20000.0 - 420.0), 1.0)
+    assert near(o.paths[0].length(), 4.0 * (20000.0 - 1204.0), 1.0)
+    for p in o.paths[1].pts { assert near(clearance(area, p), 210.0, 1.0) }
+    for p in o.paths[0].pts { assert near(clearance(area, p), 602.0, 1.0) }
+    let side = (20000.0 - 2.0 * 805.0) / 1000.0
+    assert near(o.inner.area_mm2(), side * side, 0.05)
+}
+
+test "the first layer uses its own width and extra walls alternate" {
+    let s = classic()
+    let area = rect(0, 0, 20000, 20000)
+    let first = walls.build(area, geom.Polys.none(), 0, 200, s)
+    assert first.paths[0].width == 500 && first.paths[1].width == 500
+    s.alternate_extra_wall = true
+    assert walls.build(area, area, 1, 200, s).paths.len() == 3
+    assert walls.build(area, area, 2, 200, s).paths.len() == 2
+    s.wall_loops = 0
+    let none = walls.build(area, area, 2, 200, s)
+    assert none.paths.is_empty() && near(none.inner.area_mm2(), 400.0, 0.001)
+}
+
+test "thin walls are covered" {
+    for wide in [900i64, 500, 300, 700] {
+        let area = rect(0, 0, 20000, wide)
+        let o = walls.build(area, area, 1, 200, classic())
+        let truth = 20.0 * wide.to_f64() / 1000.0
+        let ratio = covered(o.paths) / truth
+        assert ratio > 0.9 && ratio < 1.12
+        assert check_inside(area, o.paths)
+    }
+}
+
+test "a thin wall is one line of the wall's width" {
+    let area = rect(0, 0, 20000, 500)
+    let o = walls.build(area, area, 1, 200, classic())
+    assert o.paths.len() == 1
+    let p = o.paths[0]
+    assert p.role == .OuterWall && !p.closed
+    assert p.width >= 490 && p.width <= 500
+    for w in p.widths { assert w >= 490 && w <= 500 }
+    for q in p.pts { assert q.y >= 245 && q.y <= 255 }
+    assert p.length() > 19400.0
+}
+
+test "without thin wall detection a thin part is left out" {
+    let s = classic()
+    s.detect_thin_wall = false
+    let area = rect(0, 0, 20000, 500)
+    assert walls.build(area, area, 1, 200, s).paths.is_empty()
+    s.wall_generator = .Arachne
+    assert walls.build(area, area, 1, 200, s).paths.len() == 1
+}
+
+test "a wedge is covered down to its thinnest part" {
+    let area = ring_of([geom.pt(0, 0), geom.pt(30000, 1400), geom.pt(30000, 1600), geom.pt(0, 3000)])
+    let o = walls.build(area, area, 1, 200, classic())
+    let ratio = (covered(o.paths) + o.inner.area_mm2()) / area.area_mm2()
+    assert ratio > 0.88 && ratio < 1.12
+    assert check_inside(area, o.paths)
+}
+
+test "a thin ring and a wide ring" {
+    for inside in [9500.0f64, 9100.0, 8000.0] {
+        let area = annulus(10000.0, inside)
+        let o = walls.build(area, area, 1, 200, classic())
+        // What walls and gap fill cover, with what is left for infill, is the whole ring.
+        let ratio = (covered(o.paths) + o.inner.area_mm2()) / area.area_mm2()
+        assert ratio > 0.9 && ratio < 1.12
+        assert check_inside(area, o.paths)
+    }
+}
+
+test "wall order" {
+    let s = classic()
+    s.wall_loops = 3
+    let area = rect(0, 0, 20000, 20000)
+    s.wall_sequence = .OuterInner
+    let a = walls.build(area, area, 1, 200, s).paths
+    assert a.len() == 3 && a[0].role == .OuterWall && a[1].length() > a[2].length()
+    s.wall_sequence = .InnerOuter
+    let b = walls.build(area, area, 1, 200, s).paths
+    assert b[2].role == .OuterWall && b[0].length() < b[1].length()
+    s.wall_sequence = .InnerOuterInner
+    let c = walls.build(area, area, 1, 200, s).paths
+    assert c[1].role == .OuterWall && c[0].length() < c[2].length()
+}
+
+test "holes are printed before the outline" {
+    let area = geom.diff(rect(0, 0, 30000, 20000), rect(5000, 5000, 10000, 10000))
+    let paths = walls.build(area, area, 1, 200, classic()).paths
+    assert paths.len() == 4
+    assert paths[0].length() < 30000.0 && paths[1].length() < 30000.0
+    assert paths[2].length() > 90000.0 && paths[3].length() > 90000.0
+}
+
+test "overhang bands on a shifted square" {
+    let s = classic()
+    s.wall_loops = 1
+    let area = rect(0, 0, 20000, 20000)
+    // The layer below is shifted so the left side hangs by a set share of the 420 µm line.
+    for case in [(100i64, 0.25f64), (180, 0.5), (280, 0.75), (380, 0.9), (430, 1.0)] {
+        let (shift, share) = case
+        let below = rect(shift, 0, 20000 + shift, 20000)
+        let paths = walls.build(area, below, 1, 200, s).paths
+        let hanging = 0.0
+        for p in paths {
+            assert !p.closed
+            // Short pieces at the two corners pass through the bands in between.
+            if p.overhang == share { hanging += p.length() } else { assert p.overhang == 0.0 || (p.overhang < share && p.length() < 500.0) }
+            assert (p.role == .OverhangWall) == (p.overhang > 0.5)
+        }
+        assert hanging > 19000.0 && hanging < 20600.0
+    }
+}
+
+test "no overhang keeps loops whole" {
+    let area = rect(0, 0, 20000, 20000)
+    for below in [area.clone(), rect(-100, -100, 20100, 20100)] {
+        let paths = walls.build(area, below, 1, 200, classic()).paths
+        assert paths.len() == 2 && paths[0].closed && paths[1].closed && paths[1].overhang == 0.0
+    }
+}
+
+test "a loop over nothing is all overhang" {
+    let area = rect(0, 0, 20000, 20000)
+    let paths = walls.build(area, rect(50000, 0, 60000, 10000), 1, 200, classic()).paths
+    assert paths.len() == 2
+    for p in paths { assert p.closed && p.overhang == 1.0 && p.role == .OverhangWall }
+}
+
+test "fuzzy skin is deterministic and stays inside" {
+    let s = classic()
+    s.fuzzy_skin = .External
+    let area = rect(0, 0, 20000, 20000)
+    let a = walls.build(area, area, 5, 200, s).paths
+    let b = walls.build(area, area, 5, 200, s).paths
+    let c = walls.build(area, area, 6, 200, s).paths
+    assert a[1].pts == b[1].pts && a[1].pts != c[1].pts
+    assert a[1].pts.len() > 80 && a[0].pts.len() == 4
+    let (low, high): (f64, f64) = (1000.0, 0.0)
+    for p in a[1].pts {
+        low = low.min(clearance(area, p))
+        high = high.max(clearance(area, p))
+    }
+    assert low >= 59.0 && high <= 361.0 && high - low > 150.0
+}
+
+@derive(Copy)
+priv struct Rand { s: u64 }
+
+@overflow(wrap)
+priv fn roll(mut r: Rand, n: i64) -> i64 {
+    r.s ^= r.s << 13
+    r.s ^= r.s >> 7
+    r.s ^= r.s << 17
+    (r.s % n.to_u64()).to_i64()
+}
+
+priv fn random_area(mut r: Rand) -> geom.Polys {
+    let loops: Vec<geom.Loop> = []
+    let count = 1 + roll(mut r, 3)
+    for _ in 0..count {
+        let size = 1000 + roll(mut r, 15000)
+        let n = 3 + roll(mut r, 12)
+        let pts: Vec<geom.Pt> = []
+        for _ in 0..n { pts.push(geom.pt(roll(mut r, size), roll(mut r, size))) }
+        loops.push(geom.Loop { pts })
+    }
+    geom.combine(loops, [], .NonZero)
+}
+
+test "random polygons" {
+    let r = Rand { s: 88172645463325252 }
+    for round in 0..150u64 {
+        let area = random_area(mut r)
+        let below = if round % 2 == 0 { area.clone() } else { random_area(mut r) }
+        let s = conf.Settings.default()
+        s.wall_loops = 1 + round % 3
+        if round % 4 < 2 { s.wall_generator = .Classic }
+        if round % 7 == 0 { s.fuzzy_skin = .All }
+        s.wall_sequence = if round % 3 == 0 { .OuterInner } else { .InnerOuter }
+        let o = walls.build(area, below, round % 5, 200, s)
+        // Half the narrowest thing that gets a line: `min_feature_size` or the thinnest classic line.
+        let least = 0.5 * conf.um(if s.wall_generator == .Arachne { s.min_feature_size } else { s.nozzle_diameter * 0.3 }).to_f64()
+        for p in o.paths {
+            assert p.pts.len() >= 2
+            assert p.widths.is_empty() || p.widths.len() == p.pts.len()
+            if s.fuzzy_skin == .None { for q in p.pts { assert clearance(area, q) >= least - 10.0 } }
+        }
+        assert check_inside(area, o.paths)
+    }
+}

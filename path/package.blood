@@ -1,0 +1,6 @@
+Package {
+    name: "path"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "geom", caps: [] }]
+}

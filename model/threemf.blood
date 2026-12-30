@@ -1,0 +1,313 @@
+/// 3MF files: a ZIP of XML model parts. Reads the build items with their objects, and writes a simple
+/// 3MF of millimetres.
+namespace model
+
+/// A reference from one object to another, or from a build item to an object: the part it is in
+/// (empty for the same part), the object number, and the transform applied to it.
+priv struct model.XmlRef { pub path: str, pub id: u64, pub t: model.Transform }
+
+/// One object of an XML model part: its number, name and kind, its own corners and triangles, and the
+/// references that make it up when it has no mesh of its own.
+priv struct model.XmlObj { pub id: u64, pub name: str, pub support: bool, pub verts: Vec<model.V3>, pub tris: Vec<model.Tri>, pub comps: Vec<model.XmlRef> }
+
+/// One XML model part: its name in the archive, its unit in millimetres, its objects and its build items.
+priv struct model.XmlPart { pub name: str, pub unit: f64, pub objects: Vec<model.XmlObj>, pub items: Vec<model.XmlRef> }
+
+/// The triangles and corners gathered from one build item, with the corners' numbers counted from zero.
+priv struct model.Emit { pub verts: Vec<model.V3>, pub tris: Vec<model.Tri> }
+
+/// The first place at or after `from` that holds the byte `c`, or the length of `x` when there is none.
+priv fn xml_find(x: [u8], from: u64, c: u8) -> u64 {
+    let k = from
+    while k < x.len() && x[k] != c { k += 1 }
+    k
+}
+
+/// The start of the first `-->` at or after `from`, or the length of `x` when there is none.
+priv fn xml_find_comment_end(x: [u8], from: u64) -> u64 {
+    let k = from
+    while k + 3 <= x.len() && !(x[k] == '-' && x[k + 1] == '-' && x[k + 2] == '>') { k += 1 }
+    if k + 3 > x.len() { return x.len() }
+    k
+}
+
+/// Where the name of a tag that starts at `s` and ends before `e` stops.
+priv fn xml_name_end(x: [u8], s: u64, e: u64) -> u64 {
+    let k = s
+    while k < e && !text_is_space(x[k]) && x[k] != '/' { k += 1 }
+    k
+}
+
+/// The value span of attribute `key` in the attributes from `s` to `e`, if the tag has it.
+priv fn xml_attr(x: [u8], s: u64, e: u64, key: str) -> Option<(u64, u64)> {
+    let at = s
+    while at < e {
+        while at < e && text_is_space(x[at]) { at += 1 }
+        let ks = at
+        while at < e && x[at] != '=' && !text_is_space(x[at]) { at += 1 }
+        let ke = at
+        while at < e && x[at] != '=' { at += 1 }
+        if at + 1 >= e { break }
+        at += 1
+        let q = x[at]
+        at += 1
+        let vs = at
+        while at < e && x[at] != q { at += 1 }
+        let ve = at
+        at += 1
+        if text_is(x, ks, ke, key) { return .Some((vs, ve)) }
+    }
+    .None
+}
+
+/// The value of attribute `key`, which must be there.
+priv fn xml_need(x: [u8], s: u64, e: u64, key: str) -> (u64, u64) fails { model.BadFile } {
+    if xml_attr(x, s, e, key) is .Some(span) { return span }
+    fail model.BadFile { why: "An element in the 3MF file has no ${key} attribute." }
+}
+
+/// The text of a span of the XML, which is empty when the span is absent.
+priv fn xml_text(x: [u8], span: Option<(u64, u64)>) -> str {
+    if span is .Some((a, b)) { return (std.bytes.to_str(x[a..b]) ?? "") }
+    ""
+}
+
+/// A whole number written in an attribute, such as an object number.
+priv fn xml_uint(x: [u8], span: (u64, u64)) -> u64 fails { model.BadFile } {
+    let v = text_number(x, span.0, span.1)?
+    if v < 0.0 || v.to_u64().to_f64() != v {
+        fail model.BadFile { why: "A number in the 3MF file should be a whole number." }
+    }
+    v.to_u64()
+}
+
+/// The factor that turns a unit named in the model into millimetres.
+priv fn xml_unit(x: [u8], s: u64, e: u64) -> f64 fails { model.BadFile } {
+    let u = xml_text(x, xml_attr(x, s, e, "unit"))
+    if u.len() == 0 || u == "millimeter" { return 1.0 }
+    if u == "micron" { return 0.001 }
+    if u == "centimeter" { return 10.0 }
+    if u == "inch" { return 25.4 }
+    if u == "foot" { return 304.8 }
+    if u == "meter" { return 1000.0 }
+    fail model.BadFile { why: "The 3MF file uses a unit, ${u}, that MakoSlicer does not know." }
+}
+
+/// The matrix in a `transform` attribute: twelve numbers, the 3x3 part column by column, then the offset.
+priv fn xml_transform(x: [u8], span: (u64, u64)) -> model.Transform fails { model.BadFile } {
+    let v: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let k: u64 = 0
+    let at = span.0
+    loop {
+        let (ws, we) = text_word(x, at, span.1)
+        if ws == we { break }
+        if k == 12 { fail model.BadFile { why: "A transform in the 3MF file has more than twelve numbers." } }
+        v[k] = text_number(x, ws, we)?
+        k += 1
+        at = we
+    }
+    if k != 12 { fail model.BadFile { why: "A transform in the 3MF file needs twelve numbers." } }
+    let m: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for r in 0..3 {
+        for c in 0..3 { m[r * 4 + c] = v[3 * c + r] }
+        m[r * 4 + 3] = v[9 + r]
+    }
+    model.Transform { m }
+}
+
+/// The transform given by the `transform` attribute, or the identity when it is absent.
+priv fn xml_optional_transform(x: [u8], s: u64, e: u64) -> model.Transform fails { model.BadFile } {
+    if xml_attr(x, s, e, "transform") is .Some(span) { return xml_transform(x, span)? }
+    model.Transform.identity()
+}
+
+/// A reference from a `component` or `item` tag.
+priv fn xml_ref(x: [u8], s: u64, e: u64) -> model.XmlRef fails { model.BadFile } {
+    let path = xml_text(x, xml_attr(x, s, e, "p:path"))
+    let id = xml_uint(x, xml_need(x, s, e, "objectid")?)?
+    let t = xml_optional_transform(x, s, e)?
+    model.XmlRef { path, id, t }
+}
+
+/// Handles the tag whose text lies from `s` to `e`, between `<` and `>`. Returns whether an object is
+/// open after it, so that the vertices and triangles that follow go to that object.
+priv fn xml_tag(x: [u8], s: u64, e: u64, mut part: model.XmlPart, open: bool) -> bool fails { model.BadFile } {
+    if s >= e { return open }
+    if x[s] == '/' {
+        let ce = xml_name_end(x, s + 1, e)
+        return if text_is(x, s + 1, ce, "object") { false } else { open }
+    }
+    let ne = xml_name_end(x, s, e)
+    let selfc = x[e - 1] == '/'
+    if text_is(x, s, ne, "object") {
+        let id = xml_uint(x, xml_need(x, ne, e, "id")?)?
+        let name = xml_text(x, xml_attr(x, ne, e, "name"))
+        let kind = xml_text(x, xml_attr(x, ne, e, "type"))
+        let support = kind == "support" || kind == "solidsupport"
+        part.objects.push(model.XmlObj { id, name, support, verts: [], tris: [], comps: [] })
+        return !selfc
+    }
+    if text_is(x, s, ne, "model") {
+        part.unit = xml_unit(x, ne, e)?
+        return open
+    }
+    if text_is(x, s, ne, "item") {
+        part.items.push(xml_ref(x, ne, e)?)
+        return open
+    }
+    if !open { return open }
+    let k = part.objects.len() - 1
+    if text_is(x, s, ne, "vertex") {
+        let ax = xml_need(x, ne, e, "x")?
+        let ay = xml_need(x, ne, e, "y")?
+        let az = xml_need(x, ne, e, "z")?
+        part.objects[k].verts.push(model.V3 { x: text_f32(x, ax.0, ax.1)?, y: text_f32(x, ay.0, ay.1)?, z: text_f32(x, az.0, az.1)? })
+    } else if text_is(x, s, ne, "triangle") {
+        let a = xml_uint(x, xml_need(x, ne, e, "v1")?)?
+        let b = xml_uint(x, xml_need(x, ne, e, "v2")?)?
+        let c = xml_uint(x, xml_need(x, ne, e, "v3")?)?
+        part.objects[k].tris.push(model.Tri { a: a.to_u32(), b: b.to_u32(), c: c.to_u32() })
+    } else if text_is(x, s, ne, "component") {
+        part.objects[k].comps.push(xml_ref(x, ne, e)?)
+    }
+    open
+}
+
+/// The parts of one XML model part, read tag by tag.
+priv fn xml_part(name: str, x: [u8]) -> model.XmlPart fails { model.BadFile } {
+    let part = model.XmlPart { name: name.clone(), unit: 1.0, objects: [], items: [] }
+    let open = false
+    let at: u64 = 0
+    while at < x.len() {
+        let lt = xml_find(x, at, '<')
+        if lt >= x.len() { break }
+        if lt + 3 < x.len() && x[lt + 1] == '!' && x[lt + 2] == '-' && x[lt + 3] == '-' {
+            let q = xml_find_comment_end(x, lt + 4)
+            if q >= x.len() { fail model.BadFile { why: "The 3MF XML has a comment that is not closed." } }
+            at = q + 3
+        } else {
+            let gt = xml_find(x, lt + 1, '>')
+            if gt >= x.len() { fail model.BadFile { why: "The 3MF file is cut off in the middle of its XML." } }
+            if x[lt + 1] != '?' && x[lt + 1] != '!' {
+                open = xml_tag(x, lt + 1, gt, mut part, open)?
+            }
+            at = gt + 1
+        }
+    }
+    part
+}
+
+/// Whether the part called `name` is the one that a reference `path` means. Some files put a slash in
+/// front of a part's name, and that slash is ignored.
+priv fn xml_is_part(name: str, path: str) -> bool {
+    if name == path { return true }
+    if path.len() > 0 && path.byte(0) == '/' { return name == path[1..] }
+    false
+}
+
+/// The position of the part called `path`, where an empty path means the part `here`.
+priv fn xml_part_index(parts: [model.XmlPart], here: u64, path: str) -> u64 fails { model.BadFile } {
+    if path.len() == 0 { return here }
+    for i in 0..parts.len() {
+        if xml_is_part(parts[i].name, path) { return i }
+    }
+    fail model.BadFile { why: "The 3MF file refers to the part ${path}, which the file does not contain." }
+}
+
+/// The position in the part of the object numbered `id`.
+priv fn xml_obj_index(part: model.XmlPart, id: u64) -> u64 fails { model.BadFile } {
+    for i in 0..part.objects.len() {
+        if part.objects[i].id == id { return i }
+    }
+    fail model.BadFile { why: "The 3MF file refers to object ${id}, which it does not define." }
+}
+
+/// Adds the corners and triangles of object `id` of part `file`, moved by `t`, and of the objects it is
+/// made of. Fails when a reference points at nothing or the references go round in a circle.
+priv fn xml_emit(parts: [model.XmlPart], file: u64, id: u64, t: model.Transform, depth: u64, mut out: model.Emit) fails { model.BadFile } {
+    if depth > 16 { fail model.BadFile { why: "The objects of the 3MF file are nested too deeply, or refer to each other." } }
+    let o = xml_obj_index(parts[file], id)?
+    let base = out.verts.len()
+    let count = parts[file].objects[o].verts.len()
+    for v in parts[file].objects[o].verts { out.verts.push(t.point(v)) }
+    for f in parts[file].objects[o].tris {
+        if f.a.to_u64() >= count || f.b.to_u64() >= count || f.c.to_u64() >= count {
+            fail model.BadFile { why: "A triangle in the 3MF file uses a corner that its object does not have." }
+        }
+        out.tris.push(model.Tri { a: (base + f.a.to_u64()).to_u32(), b: (base + f.b.to_u64()).to_u32(), c: (base + f.c.to_u64()).to_u32() })
+    }
+    for c in parts[file].objects[o].comps {
+        let target = xml_part_index(parts, file, c.path)?
+        xml_emit(parts, target, c.id, c.t.then(t), depth + 1, mut out)?
+    }
+}
+
+/// Reads a 3MF: every `.model` part is read, and each build item becomes one object, with its
+/// components flattened into one mesh in millimetres. Support objects are left out.
+pub fn model.read_3mf(bytes: [u8]) -> model.Scene fails { model.BadFile } {
+    let parts: Vec<model.XmlPart> = []
+    let entries = model.zip_entries(bytes)?
+    for e in entries {
+        if e.name.ends_with(".model") {
+            let body = model.zip_read(bytes, e)?
+            parts.push(xml_part(e.name, body)?)
+        }
+    }
+    if parts.len() == 0 { fail model.BadFile { why: "The 3MF file has no model part." } }
+    let top: u64 = 0
+    for i in 0..parts.len() {
+        if parts[i].name == "3D/3dmodel.model" { top = i }
+    }
+    let unit = parts[top].unit
+    let objects: Vec<model.Object> = []
+    for it in parts[top].items {
+        let file = xml_part_index(parts, top, it.path)?
+        let o = xml_obj_index(parts[file], it.id)?
+        if parts[file].objects[o].support { continue }
+        let to_mm = model.Transform.identity().scale(unit, unit, unit)
+        let root = it.t.then(to_mm)
+        let out = model.Emit { verts: [], tris: [] }
+        xml_emit(parts, file, it.id, root, 0, mut out)?
+        let name = parts[file].objects[o].name.clone()
+        let name = if name.len() == 0 { "Object ${objects.len() + 1}" } else { name }
+        objects.push(model.Object { name, mesh: model.Mesh { verts: out.verts, tris: out.tris } })
+    }
+    if objects.len() == 0 { fail model.BadFile { why: "The 3MF file has no build items to print." } }
+    model.Scene { objects }
+}
+
+/// The text with the characters that XML does not allow in an attribute written as themselves.
+priv fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// Writes the scene as a 3MF in millimetres: one object for each object of the scene, with a build
+/// item for each, in a ZIP of stored entries.
+pub fn model.write_3mf(s: model.Scene) -> Vec<u8> {
+    let xml = std.bytes.Bytes.new()
+    xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#)
+    xml.push_str(r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>"#)
+    let id: u64 = 0
+    for o in s.objects {
+        id += 1
+        xml.push_str("<object id=\"${id}\" type=\"model\" name=\"${xml_escape(o.name)}\"><mesh><vertices>")
+        for v in o.mesh.verts {
+            xml.push_str("<vertex x=\"${v.x}\" y=\"${v.y}\" z=\"${v.z}\"/>")
+        }
+        xml.push_str("</vertices><triangles>")
+        for t in o.mesh.tris {
+            xml.push_str("<triangle v1=\"${t.a}\" v2=\"${t.b}\" v3=\"${t.c}\"/>")
+        }
+        xml.push_str("</triangles></mesh></object>")
+    }
+    xml.push_str("</resources><build>")
+    for i in 1..id + 1 {
+        xml.push_str("<item objectid=\"${i}\"/>")
+    }
+    xml.push_str("</build></model>")
+    let files: Vec<ZipOut> = []
+    files.push(ZipOut { name: "[Content_Types].xml", body: std.bytes.of_str(r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>"#) })
+    files.push(ZipOut { name: "_rels/.rels", body: std.bytes.of_str(r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#) })
+    files.push(ZipOut { name: "3D/3dmodel.model", body: std.bytes.Bytes.into_vec(move xml) })
+    zip_pack(files)
+}

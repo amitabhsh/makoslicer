@@ -1,0 +1,36 @@
+namespace model
+
+/// A binary STL of a flat grid of 500 by 1000 squares, each cut into two triangles: 1,000,000 triangles.
+priv fn grid_stl_for_bench() -> Vec<u8> {
+    let nx: u64 = 500
+    let ny: u64 = 1000
+    let verts: Vec<model.V3> = Vec.with_capacity((nx + 1) * (ny + 1))
+    for j in 0..ny + 1 {
+        for i in 0..nx + 1 {
+            verts.push(model.v3(i.to_f32(), j.to_f32(), ((i * 7 + j * 3) % 5).to_f32()))
+        }
+    }
+    let tris: Vec<model.Tri> = Vec.with_capacity(2 * nx * ny)
+    for j in 0..ny {
+        for i in 0..nx {
+            let p00 = (j * (nx + 1) + i).to_u32()
+            let p10 = p00 + 1
+            let p01 = p00 + (nx + 1).to_u32()
+            let p11 = p01 + 1
+            tris.push(model.Tri { a: p00, b: p10, c: p11 })
+            tris.push(model.Tri { a: p00, b: p11, c: p01 })
+        }
+    }
+    model.write_stl(model.Mesh { verts, tris })
+}
+
+/// Reads and welds a binary STL of one million triangles, timed per read.
+pub fn bench_stl_read_weld_1m(mut b: std.perf.Bencher) -> u64 {
+    let bytes = grid_stl_for_bench()
+    let n: u64 = 0
+    while b.step() {
+        let r = try model.read_stl_binary(bytes)
+        if r.ok() is .Some(m) { n += m.tris.len() }
+    }
+    n
+}

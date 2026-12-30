@@ -1,0 +1,61 @@
+/// Slowing quick layers down so that they can cool, and how hard the fan blows.
+namespace gcode
+
+/// An extrusion that may be slowed: its place, length and planned speed.
+@derive(Copy)
+priv struct Slow { at: u64, len: f64, v: f64, outer: bool }
+
+/// Seconds at constant speed for the slowable moves of one group at `k` times their speed.
+priv fn cruise(items: [Slow], outer: bool, k: f64, floor: f64) -> f64 {
+    let sum = 0.0
+    for it in items { if it.outer == outer { sum += it.len / (it.v * k).max(it.v.min(floor)) } }
+    sum
+}
+
+/// The factor, at most 1, at which the group takes `want` seconds, or as close as the floor lets.
+priv fn factor(items: [Slow], outer: bool, want: f64, floor: f64) -> f64 {
+    if cruise(items, outer, 1.0, floor) >= want { return 1.0 }
+    let (lo, hi): (f64, f64) = (0.0, 1.0)
+    for i in 0..24 {
+        let mid = (lo + hi) / 2.0
+        if cruise(items, outer, mid, floor) > want { lo = mid } else { hi = mid }
+    }
+    hi
+}
+
+/// Lowers extrusion speeds so that the layer takes `goal` seconds: all but outer walls first,
+/// never below `floor`.
+priv fn slow_down(mut moves: Vec<Mv>, mut times: Vec<f64>, goal: f64, floor: f64, s: conf.Settings) {
+    let items: Vec<Slow> = []
+    for i in 0..moves.len() {
+        let m = moves[i]
+        if !is_print(m.kind) || m.len <= 0.0 { continue }
+        items.push(Slow { at: i, len: m.len, v: m.v, outer: m.role == .OuterWall || m.role == .OverhangWall })
+    }
+    if items.is_empty() { return }
+    let inner = cruise(items, false, 1.0, floor)
+    let outer = cruise(items, true, 1.0, floor)
+    let want = inner + outer + goal - total(times)
+    // Acceleration is not in the constant-speed sums, so correct the aim a few times.
+    for round in 0..5 {
+        let k = factor(items, false, want - outer, floor)
+        let reached = cruise(items, false, k, floor)
+        let k_outer = factor(items, true, want - reached, floor)
+        for it in items {
+            let by = if it.outer { k_outer } else { k }
+            moves[it.at].v = (it.v * by).max(it.v.min(floor))
+        }
+        move_times(moves, s, mut times)
+        let miss = goal - total(times)
+        if miss.abs() < 0.01 { break }
+        want += miss
+    }
+}
+
+/// Fan speed, 0 to 100, for a layer that would take `seconds`.
+priv fn layer_fan(f: conf.Filament, seconds: f64) -> f64 {
+    if seconds <= f.slow_down_layer_time { return f.fan_max_speed }
+    if seconds >= f.fan_cooling_layer_time || f.fan_cooling_layer_time <= f.slow_down_layer_time { return f.fan_min_speed }
+    let t = (f.fan_cooling_layer_time - seconds) / (f.fan_cooling_layer_time - f.slow_down_layer_time)
+    f.fan_min_speed + (f.fan_max_speed - f.fan_min_speed) * t
+}

@@ -1,0 +1,22 @@
+namespace makoslicer
+
+priv fn seen(text: str) -> makoslicer.Review { makoslicer.review(std.bytes.of_str(text).view_of(), (100.0, 100.0, 50.0)) }
+
+test "review follows both ways of counting filament" {
+    let relative = seen("M83\nM109 S200\nG1 X10 Y10 Z.2\nG1 X20 E1.5\nG1 E-.8\nG1 E.8\nG1 Y20 E1\n")
+    let absolute = seen("M82\nM109 S200\nG1 X10 Y10 Z.2\nG1 X20 E1.5\nG92 E0\nG1 Y20 E1\n")
+    assert relative.problems.is_empty() && absolute.problems.is_empty()
+    assert (relative.filament_mm - 2.5).abs() < 0.0001 && (absolute.filament_mm - 2.5).abs() < 0.0001
+    assert relative.layers == 1 && relative.lo.0 == 10.0 && relative.hi.1 == 20.0
+}
+
+test "review survives lines that make no sense" {
+    for t in ["", "\n\n", "G", "G1", "G1 X", "G1 X--1 E1", "G99999999999999999999 X1", "M109 S", ";", "T", "{", "[a", "G1 Xnan E1", "\t G1 X1\r\n"] { let _ = seen(t) }
+    let r = seen("G1 X1e300 Y5 E5")
+    assert !r.problems.is_empty()
+}
+
+test "text for the display is no command" {
+    let r = seen("M109 S200\nM117 {x} [y]\nG1 X10 Y10 Z.2 E1\n")
+    assert r.problems.is_empty()
+}

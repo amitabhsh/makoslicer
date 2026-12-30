@@ -1,0 +1,58 @@
+/// Finding what hangs over nothing.
+namespace support
+
+/// The longest straight bridge that needs no support.
+priv const MAX_BRIDGE: i64 = 10_000
+
+/// For every layer `j`, the area of support that has to end on layer `j`: an overhang of a layer
+/// above, moved down by the top z distance.
+priv fn contact_areas(outlines: [geom.Polys], slabs: [path.Slab], s: conf.Settings) -> Vec<geom.Polys> needs { std.tasks.Tasks } {
+    let n = outlines.len()
+    let all = indices(n)
+    let over: Vec<geom.Polys> = std.tasks.par_map_dynamic(all, 1, { i => if i == 0 { geom.Polys.none() } else { overhang(outlines[i], outlines[i - 1], slabs[i].height(), s) } })
+    let out: Vec<geom.Polys> = [geom.Polys.none() for _ in 0..n]
+    for i in 1..n {
+        if over[i].is_empty() { continue }
+        let drop = 1 + gap_layers(slabs, i, s.support_top_z_distance)
+        if drop > i { continue }
+        let j = i - drop
+        out[j] = geom.union(out[j], over[i])
+    }
+    out
+}
+
+/// The part of `here` that is too flat to print on `below`.
+priv fn overhang(here: geom.Polys, below: geom.Polys, height: i64, s: conf.Settings) -> geom.Polys {
+    if here.is_empty() || here == below { return geom.Polys.none() }
+    let angle = std.num.clamp(s.support_threshold_angle, 1.0, 90.0) * 0.017453292519943295
+    let reach = (height.to_f64() * std.f64.cos(angle) / std.f64.sin(angle)).round().to_i64()
+    let past = geom.diff(here, geom.offset(below, reach, geom.MITER)).without_small(0.05)
+    if past.is_empty() { return past }
+    // Take back the strip next to the layer below, which hangs as well.
+    let free = geom.diff(here, below)
+    let whole = geom.intersect(geom.offset(past, reach + 5, geom.MITER), free).without_small(0.05)
+    let grown = if s.bridge_no_support { without_bridges(whole, below) } else { whole }
+    geom.offset(grown, std.num.max(conf.um(s.support_expansion), 0), geom.MITER)
+}
+
+/// Leaves out the areas that straight bridges span from one supported side to another.
+priv fn without_bridges(over: geom.Polys, below: geom.Polys) -> geom.Polys {
+    let held = geom.Strips.new(geom.offset(below, 100, geom.MITER))
+    let loops: Vec<geom.Loop> = []
+    for island in geom.islands(over) {
+        if !bridges(island, held, false) && !bridges(island, held, true) { gather(mut loops, island) }
+    }
+    geom.Polys { loops }
+}
+
+/// Whether nearly all level (or upright) lines across `area` are short and end on support.
+priv fn bridges(area: geom.Polys, held: geom.Strips, upright: bool) -> bool {
+    let rows = scan(if upright { transposed(area) } else { area.clone() }, 500)
+    let (good, total): (u64, u64) = (0, 0)
+    for r in rows {
+        total += 1
+        let (a, b) = (turned(geom.pt(r.x0 - 150, r.y), upright), turned(geom.pt(r.x1 + 150, r.y), upright))
+        if r.x1 - r.x0 <= MAX_BRIDGE && held.contains(a) && held.contains(b) { good += 1 }
+    }
+    total > 0 && good * 20 >= total * 19
+}

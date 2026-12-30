@@ -1,0 +1,131 @@
+category	feature	what it does	importance	source URL
+Files and models	3MF project export	Saves the whole project and its settings as one 3MF file	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/cli_actions
+Files and models	STL export	Exports the models as a single STL file	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/cli_actions
+Files and models	Reload from disk (new in 2.5)	Reloads a model from its file; default shortcut Ctrl+Shift+R	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_1
+Files and models	Cut tool	Cuts 3D models into smaller parts for easier printing or assembly	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/prepare_cutting_tool
+Files and models	Emboss (3D text)	Creates 3D text for embossed or engraved surface effects	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/prepare_emboss
+Files and models	Design tab (new in 2.5)	Experimental parametric part design inside the app	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+Plate and objects	Auto arrange	Places parts on the bed, now including parts nearly bed-width	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_2
+Plate and objects	Toolhead collision volumes (new in 2.5)	Keeps arrange, brims and travel clear of toolhead obstacles	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+Plate and objects	Mesh boolean	Combines or subtracts meshes to edit model geometry	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/prepare_mesh_boolean
+Plate and objects	Assemble tool	Joins parts into an assembly; fixed for stretched objects	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_2
+Plate and objects	Precise seam modifiers (new in 2.5)	Gives fine seam control on individual objects	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+Quality	Adaptive variable layer height	Uses finer layers in detailed areas and coarser layers where simple	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/prepare_variable_layer_height
+Quality	Smooth variable layer height	Gaussian radius smooths transitions between layer heights	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/prepare_variable_layer_height
+Quality	Manual variable layer height	Click to thin or thicken layers at chosen points on the model	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/prepare_variable_layer_height
+Quality	Seam position Aligned	Stacks seams vertically in the least visible spots	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_seam
+Quality	Seam position Nearest	Starts each loop near the nozzle to cut travel	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_seam
+Quality	Seam painting	Paints seam placement onto model surfaces	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/prepare_seam_painting
+Quality	Scarf joint seam	Ramps flow at loop start and end to blend the seam	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_seam
+Quality	Conditional scarf joint	Applies scarf only on smooth curves, not sharp corners	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_seam
+Walls	Classic wall generator	Adds as many walls as fit at the set line width	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_wall_generator
+Walls	Arachne wall generator	Varies wall width to follow shape and thin features	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_wall_generator
+Walls	Wall transition angle	Sets the maximum wedge angle for adding an extra center wall	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_wall_generator
+Walls	Wall transition length	Sets the length used to split or join wall segments on count change	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_wall_generator
+Walls	Minimum wall width	Sets the width of the wall that replaces thin features	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_wall_generator
+Walls	Minimum feature size	Skips features narrower than the set width	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_wall_generator
+Infill	Monotonic	Rectilinear printed in one direction for a smoother top surface	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Monotonic line	Monotonic variant that avoids overlapping the perimeter	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Rectilinear	Parallel lines, each layer perpendicular to the one below	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Aligned Rectilinear	Parallel lines with every layer in one direction; strong across lines	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Zig Zag	Rectilinear-style lines with a consistent pattern between layers	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Cross Zag	Zig Zag with each layer shifted by the infill shift step	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Locked Zag	Zig Zag variant with separate skin and skeleton densities	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Line	Rectilinear with slightly rotated lines for faster printing	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Grid	Two perpendicular line sets printed on every layer	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Triangles	Triangle-based grid with strong X-Y strength and triple overlaps	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Tri-hexagon	Triangle and hexagon design offset to avoid triple overlaps	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Cubic	3D cube pattern that spreads force in all directions	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Adaptive Cubic	Cubic pattern denser near walls and sparser in the center	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Quarter Cubic	Cubic pattern with extra internal divisions for X-Y strength	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Support Cubic	Cubic variant designed to support the top layers	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Lightning	Very low-material infill for fast or non-structural prints (Expert mode)	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Honeycomb	Hexagonal pattern that balances strength and material use	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	3D Honeycomb	Printable honeycomb of squares and octagons with optional top fill	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Lateral Honeycomb	Vertical honeycomb for low-density parts such as wings	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Lateral Lattice	Flexible, low-strength lattice with adjustable angles	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Cross Hatch	Linear pattern similar to gyroid, weak at internal corners	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	TPMS-D	Schwarz Diamond surface, isotropic and strong in all directions	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	TPMS-FK	Fischer-Koch S surface resembling trabecular bone	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Gyroid	Mathematical surface with equal strength in all directions	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Gyroid Optimized	Gyroid variant that tightens Z waves at low density	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Concentric	Progressively smaller copies of the outer contour	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Spiral Inset	Concentric variant that joins its loops into one continuous spiral	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Hilbert Curve	Space-filling curve pattern; slow to print and mainly aesthetic	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Adaptive density for gyroid and TPMS	Grades density for Gyroid, TPMS-D and TPMS-FK infill	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_patterns
+Infill	Sparse infill smooth corners	Corner resolution down to 0.005 mm, reducing tiny moves	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_2
+Infill	Sparse infill flow ratio modifier	Applies the flow ratio modifier to sparse infill	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_4
+Surfaces	Top and bottom shells	Sets the solid layers above and below the infill	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/strength_settings_top_bottom_shells
+Surfaces	Ironing	Final pass that smooths top surfaces; works on tree supports	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_ironing
+Surfaces	Extra bridge layers (beta)	Adds layers for internal bridges; fixes gaps above them	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_4
+Surfaces	Texture displacement (new in 2.5)	Applies a 3D surface texture to model surfaces	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+Surfaces	Paint-on fuzzy skin	Paints areas that receive a fuzzy, textured outer surface	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/prepare_paint_on_fuzzy_skin
+Supports	Standard support	Prints support under the overhangs of the model	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/support_settings_support
+Supports	Organic tree style	Tree support with organic branches that reach the tips	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/support_settings_tree
+Supports	Tree Slim style	Tree support style that also supports ironing and auto brim	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/support_settings_tree
+Supports	Tree Strong style	Tree support style that also supports auto brim	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/support_settings_tree
+Supports	Tree tip diameter	Sets branch tip diameter for Organic supports	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/support_settings_tree
+Supports	Tree branch density	Sets tip density; higher holds overhangs but is harder to remove	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/support_settings_tree
+Supports	Support painting	Paints areas to force or block support placement	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/prepare_support_painting
+Supports	Support filament	Sets a separate filament for support material	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/support_settings_filament
+Adhesion	Brim	Flat border around the first layer to improve bed adhesion	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/others_settings_brim
+Adhesion	Brim ears painting	Paints brim ears onto chosen spots for extra grip	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/prepare_brim_ears_painting
+Adhesion	Skirt	Loop printed around the object to prime the nozzle	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/others_settings_skirt
+Adhesion	Raft	Sacrificial base layers printed under the object	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/support_settings_raft
+Adhesion	Auto brim for tree supports	Per-branch first-layer brim for Slim, Strong and Hybrid styles	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/support_settings_tree
+Speed and cooling	Initial layer speed	Sets the speed for the first layer	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/speed_settings_initial_layer_speed
+Speed and cooling	Other layers speed	Sets the speed for all layers after the first	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/speed_settings_other_layers_speed
+Speed and cooling	Overhang speed	Slows perimeters printed on overhangs	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/speed_settings_overhang_speed
+Speed and cooling	Travel speed	Sets the speed for non-printing moves between features	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/speed_settings_travel
+Speed and cooling	Acceleration	Sets the print acceleration for moves	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/speed_settings_acceleration
+Speed and cooling	Smarter travel planning (new in 2.5)	Plans travel with fewer unneeded moves; no setting needed	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+Speed and cooling	Role-based wipe speed	Matches wipe speed to the feature just printed	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/quality_settings_seam
+Multi-material	Prime tower	Purges nozzle residue after tool changes and stabilizes chamber pressure	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/multimaterial_settings_prime_tower
+Multi-material	Prime volume	Sets the material purged after each tool change, default 45 mm3	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/multimaterial_settings_prime_tower
+Multi-material	Prime volume per filament (new in 2.5)	Sets per-filament purge volumes for the Type 1 prime tower	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_2
+Multi-material	Internal ribs	Type 1 option that keeps purge sections full size up the tower	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/multimaterial_settings_prime_tower
+Multi-material	Wipe tower wall type	Chooses the outer wall shape: rectangle, cone or rib	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/multimaterial_settings_prime_tower
+Multi-material	Flush into infill	Purges after a filament change inside the object's infill	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/multimaterial_settings_flush_options
+Multi-material	Flush into objects	Purges by printing the object's walls and infill with new filament	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/multimaterial_settings_flush_options
+Multi-material	Flush into support	Purges inside the object's support structure	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/multimaterial_settings_flush_options
+Multi-material	Color mixing (new in 2.5)	Mixes new colors from the filaments already loaded	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+Multi-material	Multicolor printing	Prints one object in several filament colors	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/multimaterial_settings_multicolor
+Multi-material	Filament for features	Chooses which filament each print feature uses	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/multimaterial_settings_filament_for_features
+G-code and printers	Machine G-code	Holds custom machine start, end and other G-code blocks	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/printer_machine_gcode
+G-code and printers	Printable space	Defines the build volume and bed shape	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/printer_basic_information_printable_space
+G-code and printers	Retraction	Sets retraction length and speed to limit stringing	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/printer_extruder_retraction
+G-code and printers	Z hop	Lifts the nozzle during travel to clear printed parts	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/printer_extruder_z_hop
+G-code and printers	Belt printer support (new in 2.5)	Prints on belt printers with belt-specific settings	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+G-code and printers	IDEX/IQEX parallel printing (new in 2.5)	Prints two to four parts at once on dual-carriage printers	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+G-code and printers	Arc fitting	Replaces curved paths with arc commands; presets keep the setting	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+G-code and printers	Printer agents	Connects printers through agents such as Moonraker or Bambu	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+G-code and printers	Upload and Upload and Print	Sends the sliced file to the printer over the network	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+G-code and printers	Bambu Lab H2C and A2L support (new in 2.5)	Adds H2C and A2L printer support and profiles	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+G-code and printers	Mixed nozzle sizes (new in 2.5)	Runs different nozzle sizes on H2D and X2D printers	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/mixed_nozzle_sizes
+Calibration	Temperature tower	Finds the nozzle temperature that suits flow and bed adhesion	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/calibration_guide
+Calibration	Max volumetric speed test	Finds the fastest flow the hotend sustains; set limit 10-20% below	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/calibration_guide
+Calibration	Pressure advance calibration	Reduces bulges at line ends and corners; PA line and PA tower methods	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/calibration_guide
+Calibration	Flow ratio calibration	Corrects extrusion amount for dimensional accuracy and layer adhesion	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/calibration_guide
+Calibration	Retraction test	Tunes retraction settings to reduce stringing	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/calibration_guide
+Calibration	Cornering calibration	Tunes jerk or junction deviation for faster cornering; most printers skip it	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/calibration_guide
+Calibration	Input shaping calibration	Compensates mechanical vibration to reduce ringing	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/calibration_guide
+Calibration	VFA test	Finds resonance speeds that cause vertical fine artifacts	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/calibration_guide
+Calibration	Tolerance test	Measures dimensional accuracy for part fit; run it last	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/calibration_guide
+Preview and interface	Speed Dial (new in 2.5)	One-click action launcher; pinned actions, right-click to unpin	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+Preview and interface	Expert, Advanced and Simple modes	Shows settings by complexity; Expert mode adds more options	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/option_mode
+Preview and interface	Keyboard shortcuts	Customizable shortcuts; Reload from disk defaults to Ctrl+Shift+R	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/keyboard_shortcuts
+Preview and interface	Transfer or discard changes	Prompts to keep or drop unsaved preset edits	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/transfer_discard_changes
+Preview and interface	User profiles	Saves and manages personal preset profiles	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/user_profiles
+Preview and interface	Import and export	Moves profiles and settings in and out of the app	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/import_export
+Command line and automation	CLI mode	Runs the slicer headless from the command line	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/cli_mode
+Command line and automation	CLI slice action	Slices plates; option 0 for all plates, i for plate i	core	https://github.com/OrcaSlicer/OrcaSlicer/wiki/cli_actions
+Command line and automation	CLI model info	Prints loaded model information to stdout, on the unrepaired model	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/cli_actions
+Command line and automation	CLI slicing data cache	Exports or loads slicing results to skip re-slicing	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/cli_actions
+Command line and automation	CLI validity checks	Skips G-code path conflict checks; normative checks on by default	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/cli_actions
+Command line and automation	CLI default filament	Uses the first filament for objects without an assigned filament	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/cli_actions
+Command line and automation	CLI project upgrade	Updates 3MF config values to current version defaults and schema	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/cli_actions
+Command line and automation	Python plugins (new in 2.5)	Adds tools, adjusts layers and G-code, or adds panels	common	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+Command line and automation	Plugin permissions (new in 2.5)	Lists each plugin's file, network, execution and audit access	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+Command line and automation	Plugin full access switch (new in 2.5)	Skips plugin permission checks after a warning	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/release_2_5_0
+Command line and automation	Local plugins	Plugins installed from files on the local computer	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/plugins_local
+Command line and automation	Cloud plugins	Plugins obtained from the online plugin catalog	niche	https://github.com/OrcaSlicer/OrcaSlicer/wiki/plugins_cloud

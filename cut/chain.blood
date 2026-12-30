@@ -1,0 +1,127 @@
+/// One layer: the line where each triangle meets the plane, chained into outlines. Two lines
+/// join when they end on the same edge of the mesh, so no rounded coordinates are compared.
+namespace cut
+
+/// The way across one triangle, with the material at its left, from the mesh edge `enter` to the
+/// mesh edge `leave`.
+@derive(Copy)
+priv struct Segment { enter: u64, leave: u64, a: geom.Pt, b: geom.Pt }
+
+/// A run of segments that did not close.
+priv struct Chain { pts: Vec<geom.Pt> }
+
+priv const NONE: u32 = 4294967295
+
+@inline
+priv fn edge_key(i: u32, j: u32) -> u64 {
+    if i < j { (i.to_u64() << 32) | j.to_u64() } else { (j.to_u64() << 32) | i.to_u64() }
+}
+
+/// Where the edge between corners `i` and `j` meets the plane. It is worked out from the lower
+/// corner number, so both triangles of an edge get the same point.
+@inline
+priv fn meeting(corners: [Corner], i: u32, j: u32, plane: i64) -> geom.Pt {
+    let (lo, hi) = if i < j { (i, j) } else { (j, i) }
+    let p = corners[lo.to_u64()]
+    let q = corners[hi.to_u64()]
+    let t = (plane - p.z.to_i64()).to_f64() / (q.z - p.z).to_f64()
+    geom.pt(p.x.to_i64() + ((q.x - p.x).to_f64() * t).round().to_i64(), p.y.to_i64() + ((q.y - p.y).to_f64() * t).round().to_i64())
+}
+
+priv fn segments_of(m: model.Mesh, corners: [Corner], tris: [u32], plane: i64) -> Vec<Segment> {
+    let out: Vec<Segment> = Vec.with_capacity(tris.len())
+    for id in tris {
+        let t = m.tris[id.to_u64()]
+        let za = corners[t.a.to_u64()].z.to_i64() >= plane
+        let zb = corners[t.b.to_u64()].z.to_i64() >= plane
+        let zc = corners[t.c.to_u64()].z.to_i64() >= plane
+        if za == zb && zb == zc { continue }
+        // The corner that is alone on its side, the one after it and the one before it.
+        let (lone, next, prev, above) = if zb == zc { (t.a, t.b, t.c, za) } else if za == zc { (t.b, t.c, t.a, zb) } else { (t.c, t.a, t.b, zc) }
+        let (i, j) = if above { (next, prev) } else { (prev, next) }
+        out.push(Segment { enter: edge_key(lone, i), leave: edge_key(lone, j), a: meeting(corners, lone, i, plane), b: meeting(corners, lone, j, plane) })
+    }
+    out
+}
+
+/// For each segment, the one that goes on from the edge where it ends, or `NONE`. No segment is
+/// given twice.
+priv fn successors(segs: [Segment]) -> Vec<u32> {
+    let bits: u64 = 4
+    while (1 << bits) < segs.len() * 2 { bits += 1 }
+    let mask: u64 = (1 << bits) - 1
+    let table: Vec<u32> = Vec.filled(mask + 1, NONE)
+    for i in 0..segs.len() {
+        let at = slot_of(segs[i].enter, bits)
+        while table[at] != NONE { at = (at + 1) & mask }
+        table[at] = i.to_u32()
+    }
+    let taken: Vec<bool> = Vec.filled(segs.len(), false)
+    let next: Vec<u32> = Vec.filled(segs.len(), NONE)
+    for i in 0..segs.len() {
+        let key = segs[i].leave
+        let at = slot_of(key, bits)
+        while table[at] != NONE {
+            let j = table[at].to_u64()
+            if segs[j].enter == key && !taken[j] {
+                taken[j] = true
+                next[i] = j.to_u32()
+                break
+            }
+            at = (at + 1) & mask
+        }
+    }
+    next
+}
+
+@inline
+@overflow(wrap)
+priv fn slot_of(key: u64, bits: u64) -> u64 { (key * 11400714819323198485) >> (64 - bits) }
+
+/// The closed outlines that the segments make, healing what does not close by itself.
+priv fn outlines(segs: [Segment]) -> Vec<geom.Loop> {
+    let next = successors(segs)
+    let has_prev: Vec<bool> = Vec.filled(segs.len(), false)
+    for n in next { if n != NONE { has_prev[n.to_u64()] = true } }
+    let used: Vec<bool> = Vec.filled(segs.len(), false)
+    let loops: Vec<geom.Loop> = []
+    let open: Vec<Chain> = []
+    for i in 0..segs.len() {
+        if has_prev[i] { continue }
+        let pts: Vec<geom.Pt> = []
+        let at = i
+        loop {
+            used[at] = true
+            add_point(mut pts, segs[at].a)
+            if next[at] == NONE { break }
+            at = next[at].to_u64()
+        }
+        add_point(mut pts, segs[at].b)
+        open.push(Chain { pts })
+    }
+    for i in 0..segs.len() {
+        if used[i] { continue }
+        let pts: Vec<geom.Pt> = []
+        let at = i
+        while !used[at] {
+            used[at] = true
+            add_point(mut pts, segs[at].a)
+            at = next[at].to_u64()
+        }
+        push_loop(mut loops, move pts)
+    }
+    if !open.is_empty() { heal(open, mut loops) }
+    loops
+}
+
+@inline
+priv fn add_point(mut pts: Vec<geom.Pt>, p: geom.Pt) {
+    if pts.is_empty() || pts[pts.len() - 1] != p { pts.push(p) }
+}
+
+/// Keeps `pts` as an outline when it can bound an area.
+priv fn push_loop(mut loops: Vec<geom.Loop>, move pts: Vec<geom.Pt>) {
+    let ring = move pts
+    while ring.len() > 1 && ring[ring.len() - 1] == ring[0] { ring.truncate(ring.len() - 1) }
+    if ring.len() >= 3 { loops.push(geom.Loop { pts: ring }) }
+}

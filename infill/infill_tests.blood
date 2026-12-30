@@ -1,0 +1,491 @@
+namespace infill
+
+priv fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> geom.Loop {
+    geom.Loop { pts: [geom.pt(x0, y0), geom.pt(x1, y0), geom.pt(x1, y1), geom.pt(x0, y1)] }
+}
+
+priv fn hole(x0: i64, y0: i64, x1: i64, y1: i64) -> geom.Loop {
+    geom.Loop { pts: [geom.pt(x0, y0), geom.pt(x0, y1), geom.pt(x1, y1), geom.pt(x1, y0)] }
+}
+
+priv fn square(size: i64) -> geom.Polys { geom.Polys { loops: [rect(0, 0, size, size)] } }
+
+priv fn framed() -> geom.Polys { geom.Polys { loops: [rect(-20000, -15000, 40000, 45000), hole(0, 0, 20000, 30000)] } }
+
+priv fn spec(pattern: conf.Pattern, density: f64) -> infill.Spec {
+    infill.Spec { pattern, spacing: 420, density, angle: 45.0, layer: 0, z: 200, height: 200, connect: false }
+}
+
+priv fn total(lines: [geom.Line]) -> f64 {
+    let sum = 0.0
+    for l in lines { sum += l.length() }
+    sum
+}
+
+/// Length times spacing over area, as a share of the density asked for.
+priv fn share(area: geom.Polys, s: infill.Spec) -> f64 {
+    total(infill.fill(area, s).view_of()) * s.spacing.to_f64() / (area.area_mm2() * 1_000_000.0) / s.density
+}
+
+priv const PATTERNS: [conf.Pattern; 25] = [
+    .Grid, .Lines, .Triangles, .TriHexagon, .Cubic, .AdaptiveCubic, .Gyroid, .Honeycomb, .Concentric,
+    .Rectilinear, .AlignedRectilinear, .Monotonic, .MonotonicLine, .CrossHatch, .Lightning, .HilbertCurve,
+    .ArchimedeanChords, .ZigZag, .QuarterCubic, .SupportCubic, .Honeycomb3D, .LateralHoneycomb,
+    .LateralLattice, .TpmsD, .TpmsFK,
+]
+
+/// Whether the length on one layer depends on the height, so that only the mean has the density.
+priv fn varies(pattern: conf.Pattern) -> bool {
+    pattern is .Gyroid | .CrossHatch | .Honeycomb3D | .LateralHoneycomb | .TpmsD | .TpmsFK
+}
+
+/// The length of the steps that do not run along a side of the square of `size`.
+priv fn inner_length(lines: [geom.Line], size: i64) -> f64 {
+    let sum = 0.0
+    for l in lines {
+        for i in 1..l.pts.len() {
+            let (a, b) = (l.pts[i - 1], l.pts[i])
+            let side = (a.x == b.x && (a.x == 0 || a.x == size)) || (a.y == b.y && (a.y == 0 || a.y == size))
+            if !side { sum += geom.dist(a, b) }
+        }
+    }
+    sum
+}
+
+/// The share averaged over heights spread over many periods, which is what counts where the
+/// outline varies with height.
+priv fn mean_share(area: geom.Polys, pattern: conf.Pattern, density: f64, connect: bool) -> f64 {
+    // The traced surface is slow to test, so it gets fewer heights.
+    let count: u64 = if pattern is .TpmsFK { 8 } else if varies(pattern) { 24 } else { 2 }
+    let sum = 0.0
+    for k in 0..count {
+        let z = 200 + k.to_i64() * 977
+        sum += share(area, infill.Spec { z, layer: k % 2, connect, ..spec(pattern, density) })
+    }
+    sum / count.to_f64()
+}
+
+/// The share of the joined patterns, not counting the ways along the sides of the square.
+priv fn joined_share(pattern: conf.Pattern, density: f64) -> f64 {
+    let lines = infill.fill(square(120000), spec(pattern, density))
+    inner_length(lines.view_of(), 120000) * 420.0 / (120000.0 * 120000.0) / density
+}
+
+/// The side of the square to measure on. The traced surface is slow to test, and at higher
+/// densities its period is small enough for a smaller square.
+priv fn sample_size(pattern: conf.Pattern, density: f64) -> i64 {
+    if !(pattern is .TpmsFK) { return 120000 }
+    if density < 0.3 { 60000 } else { 30000 }
+}
+
+/// Fails unless every pattern of `patterns` has the density at three densities.
+priv fn check_density(patterns: [conf.Pattern]) {
+    for pattern in patterns {
+        for density in [0.15f64, 0.4, 1.0] {
+            // These two always join their lines, and the ways along the sides are extra.
+            let got = if pattern is .Monotonic | .ZigZag { joined_share(pattern, density) } else { mean_share(square(sample_size(pattern, density)), pattern, density, false) }
+            if !((got - 1.0).abs() < 0.03) { let _ = dbg("$pattern at $density: share $got") }
+            assert (got - 1.0).abs() < 0.03
+        }
+    }
+}
+
+test "density of the straight and ring patterns is right" {
+    check_density([.Grid, .Lines, .Triangles, .TriHexagon, .Cubic, .AdaptiveCubic, .SupportCubic, .QuarterCubic, .LateralLattice])
+    check_density([.Rectilinear, .AlignedRectilinear, .ZigZag, .Monotonic, .MonotonicLine, .Lightning, .Concentric])
+}
+
+test "density of the curved patterns is right" {
+    check_density([.Honeycomb, .HilbertCurve, .ArchimedeanChords, .CrossHatch])
+}
+
+test "density of the patterns that change with height is right over a period" {
+    check_density([.LateralHoneycomb, .Honeycomb3D, .Gyroid])
+}
+
+test "density of the diamond surface is right over a period" { check_density([.TpmsD]) }
+
+test "density of the Fischer-Koch surface is right over a period" { check_density([.TpmsFK]) }
+
+test "density on one layer is right for patterns that do not change shape with height" {
+    let area = square(150000)
+    for pattern in PATTERNS {
+        if varies(pattern) { continue }
+        for z in [200i64, 1000, 3333] {
+            let got = share(area, infill.Spec { z, ..spec(pattern, 0.2) })
+            if !((got - 1.0).abs() < 0.03) { let _ = dbg("$pattern at z $z: share $got") }
+            assert (got - 1.0).abs() < 0.03
+        }
+    }
+}
+
+test "connect keeps the length share and makes far fewer paths" {
+    let area = square(120000)
+    for pattern in PATTERNS {
+        if pattern is .Concentric | .MonotonicLine | .HilbertCurve | .ArchimedeanChords | .ZigZag { continue }
+        let apart = infill.fill(area, spec(pattern, 0.15))
+        let joined = infill.fill(area, infill.Spec { connect: true, ..spec(pattern, 0.15) })
+        if pattern is .Monotonic {
+            if !(joined.len() == 1) { let _ = dbg("$pattern: ${joined.len()} paths") }
+            assert joined.len() == 1
+        } else {
+            if !(joined.len() * 3 < apart.len() * 2) { let _ = dbg("$pattern: ${apart.len()} paths became ${joined.len()}") }
+            assert joined.len() * 3 < apart.len() * 2
+        }
+        let got = mean_share(area, pattern, 0.15, true)
+        if !(got > 0.97 && got < 1.07) { let _ = dbg("$pattern joined: share $got") }
+        assert got > 0.97 && got < 1.07
+    }
+}
+
+test "joined rectilinear lines become one zigzag" {
+    let lines = infill.fill(square(20000), infill.Spec { angle: 0.0, connect: true, ..spec(.Rectilinear, 0.2) })
+    assert lines.len() == 1
+}
+
+/// Whether `p` is in the area or at most 2 micrometres from it.
+priv fn near_area(area: geom.Polys, p: geom.Pt) -> bool {
+    if area.contains(p) { return true }
+    for l in area.loops {
+        let n = l.pts.len()
+        for i in 0..n { if geom.dist_to(l.pts[i], l.pts[(i + 1) % n], p) <= 2.0 { return true } }
+    }
+    false
+}
+
+/// Whether every point, and three points of every step, are in the area or on its outline.
+priv fn all_inside(lines: [geom.Line], area: geom.Polys) -> bool {
+    for l in lines {
+        for i in 1..l.pts.len() {
+            let (a, b) = (l.pts[i - 1], l.pts[i])
+            for q in 0i64..=4 {
+                let p = geom.pt(a.x + (b.x - a.x) * q / 4, a.y + (b.y - a.y) * q / 4)
+                if !near_area(area, p) {
+                    let _ = dbg("outside at $p on the step $a $b")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+test "nothing leaves the area or enters a hole" {
+    let area = framed()
+    for pattern in PATTERNS {
+        for connect in [false, true] {
+            for layer in 0u64..3 {
+                let s = infill.Spec { connect, layer, z: 200 + layer.to_i64() * 1700, ..spec(pattern, 0.3) }
+                let lines = infill.fill(area, s)
+                if !(!lines.is_empty()) { let _ = dbg("$pattern gave nothing") }
+                assert !lines.is_empty()
+                if !(all_inside(lines.view_of(), area)) { let _ = dbg("$pattern leaves the area, connect $connect layer $layer") }
+                assert all_inside(lines.view_of(), area)
+            }
+        }
+    }
+}
+
+test "outlines that lie on pattern lines and corners are clipped the right way" {
+    // Sides at multiples of the line distance, so that curve points fall on them.
+    let area = square(42000)
+    for pattern in PATTERNS {
+        for angle in [0.0f64, 90.0] {
+            let lines = infill.fill(area, infill.Spec { angle, ..spec(pattern, 1.0) })
+            if !(all_inside(lines.view_of(), area)) { let _ = dbg("$pattern at $angle") }
+            assert all_inside(lines.view_of(), area)
+            let got = total(lines.view_of()) * 420.0 / (42000.0 * 42000.0)
+            // Where the length varies with height, one layer says nothing about the density.
+            if varies(pattern) { continue }
+            if !(got > 0.9 && got < 1.2) { let _ = dbg("$pattern at $angle: share $got") }
+            assert got > 0.9 && got < 1.2
+        }
+    }
+}
+
+priv fn same(a: [geom.Line], b: [geom.Line]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn layer_of(pattern: conf.Pattern, layer: u64, z: i64) -> Vec<geom.Line> {
+    infill.fill(square(30000), infill.Spec { layer, z, ..spec(pattern, 0.15) })
+}
+
+test "grid stacks, rectilinear turns, aligned rectilinear does not" {
+    assert same(layer_of(.Grid, 0, 200).view_of(), layer_of(.Grid, 5, 1200).view_of())
+    assert same(layer_of(.AlignedRectilinear, 0, 200).view_of(), layer_of(.AlignedRectilinear, 1, 400).view_of())
+    assert !same(layer_of(.Rectilinear, 0, 200).view_of(), layer_of(.Rectilinear, 1, 400).view_of())
+    assert same(layer_of(.Rectilinear, 0, 200).view_of(), layer_of(.Rectilinear, 2, 600).view_of())
+}
+
+test "cubic shifts with height and comes back after one period" {
+    // Line distance in a family is 3 * 420 / 0.15 = 8400, and a rise of 8400 * sqrt(2) = 11879
+    // moves every family by one.
+    assert !same(layer_of(.Cubic, 0, 0).view_of(), layer_of(.Cubic, 0, 2000).view_of())
+    let (a, b) = (layer_of(.Cubic, 0, 0), layer_of(.Cubic, 0, 11879))
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert geom.dist(a[i].pts[0], b[i].pts[0]) <= 3.0 }
+}
+
+test "gyroid repeats after one period in height" {
+    // The period is 2π * 0.39142 * 420 / 0.15 = 6886.
+    let (a, b) = (layer_of(.Gyroid, 0, 300), layer_of(.Gyroid, 0, 7186))
+    assert !same(a.view_of(), layer_of(.Gyroid, 0, 1800).view_of())
+    let (x, y) = (total(a.view_of()), total(b.view_of()))
+    if !((x - y).abs() < 0.002 * x) { let _ = dbg("$x against $y") }
+    assert (x - y).abs() < 0.002 * x
+}
+
+/// Value and slope of a surface at a point, in radians.
+priv fn surface(pattern: conf.Pattern, x: f64, y: f64, z: f64) -> f64 {
+    if pattern is .Gyroid { return std.f64.sin(x) * std.f64.cos(y) + std.f64.sin(y) * std.f64.cos(z) + std.f64.sin(z) * std.f64.cos(x) }
+    if pattern is .TpmsD {
+        return std.f64.sin(x) * std.f64.sin(y) * std.f64.sin(z) + std.f64.sin(x) * std.f64.cos(y) * std.f64.cos(z)
+            + std.f64.cos(x) * std.f64.sin(y) * std.f64.cos(z) + std.f64.cos(x) * std.f64.cos(y) * std.f64.sin(z)
+    }
+    std.f64.cos(2.0 * x) * std.f64.sin(y) * std.f64.cos(z) + std.f64.cos(2.0 * y) * std.f64.sin(z) * std.f64.cos(x)
+        + std.f64.cos(2.0 * z) * std.f64.sin(x) * std.f64.cos(y)
+}
+
+test "the chords of the minimal surfaces stay within 80 micrometres of them" {
+    let pitch = 420.0 / 0.15
+    let surfaces: [(conf.Pattern, f64); 3] = [(.Gyroid, GYROID_LENGTH), (.TpmsD, DIAMOND_LENGTH), (.TpmsFK, FISCHER_KOCH_LENGTH)]
+    for entry in surfaces {
+        let (pattern, length) = entry
+        let scale = length * pitch
+        for z in [0i64, 900, 1700, 2600, 5000] {
+            let lines = infill.fill(square(30000), infill.Spec { z, angle: 0.0, ..spec(pattern, 0.15) })
+            assert !lines.is_empty()
+            let c = z.to_f64() / scale
+            let worst: f64 = 0.0
+            for l in lines {
+                for i in 1..l.pts.len() {
+                    let (a, b) = (l.pts[i - 1], l.pts[i])
+                    let x = (a.x + b.x).to_f64() / 2.0 / scale
+                    let y = (a.y + b.y).to_f64() / 2.0 / scale
+                    let gx = (surface(pattern, x + 0.00001, y, c) - surface(pattern, x - 0.00001, y, c)) / 0.00002
+                    let gy = (surface(pattern, x, y + 0.00001, c) - surface(pattern, x, y - 0.00001, c)) / 0.00002
+                    let slope = std.f64.sqrt(gx * gx + gy * gy)
+                    // Where the surface crosses itself the slope vanishes and says nothing.
+                    if slope < 0.3 { continue }
+                    worst = worst.max(surface(pattern, x, y, c).abs() / slope * scale)
+                }
+            }
+            if !(worst < 80.0) { let _ = dbg("$pattern at z $z: $worst") }
+            assert worst < 80.0
+        }
+    }
+}
+
+test "the new patterns repeat after their period in height and change within it" {
+    // At 15% the line distance is 2800. The periods follow from it.
+    let cases: [(conf.Pattern, i64); 5] = [(.QuarterCubic, 15839), (.LateralLattice, 5600), (.LateralHoneycomb, 8400), (.TpmsD, 8529), (.TpmsFK, 11980)]
+    for entry in cases {
+        let (pattern, period) = entry
+        let start = layer_of(pattern, 0, 300)
+        assert !same(start.view_of(), layer_of(pattern, 0, 300 + period / 4).view_of())
+        // Two periods for the lateral honeycomb, whose rows alternate.
+        let again = layer_of(pattern, 0, 300 + (if pattern is .LateralHoneycomb { 2 * period } else { period }))
+        let (x, y) = (total(start.view_of()), total(again.view_of()))
+        if !((x - y).abs() < 0.002 * x) { let _ = dbg("$pattern: $x against $y") }
+        assert (x - y).abs() < 0.002 * x
+    }
+}
+
+test "lines that move apart never lie on each other" {
+    for pattern in [conf.Pattern.QuarterCubic, conf.Pattern.LateralLattice, conf.Pattern.LateralHoneycomb] {
+        for k in 0i64..60 {
+            let lines = infill.fill(square(30000), infill.Spec { angle: 0.0, z: k * 397, ..spec(pattern, 0.15) })
+            // Level lines of one direction must be at least a spacing apart.
+            let level: Vec<i64> = []
+            for l in lines { if l.pts[0].y == l.pts[1].y { level.push(l.pts[0].y) } }
+            level.sort()
+            for i in 1..level.len() { assert level[i] - level[i - 1] >= 419 }
+        }
+    }
+}
+
+test "zigzag joins a plate into one path at any density" {
+    for density in [0.1f64, 0.4, 1.0] {
+        let lines = infill.fill(square(40000), spec(.ZigZag, density))
+        assert lines.len() == 1
+    }
+    // With a hole there are two outlines, and only a few paths.
+    assert infill.fill(framed(), spec(.ZigZag, 0.15)).len() <= 4
+}
+
+test "support cubic is cubic, and honeycomb 3d turns on every other layer" {
+    assert same(layer_of(.SupportCubic, 0, 700).view_of(), layer_of(.Cubic, 0, 700).view_of())
+    assert !same(layer_of(.Honeycomb3D, 0, 700).view_of(), layer_of(.Honeycomb3D, 1, 700).view_of())
+}
+
+test "rings stay inside ragged areas without being cut to them" {
+    let seed: u64 = 0x9E3779B97F4A7C15
+    for round in 0u64..150 {
+        let area = random_area(mut seed)
+        let lines = infill.fill(area, spec(.Concentric, if round % 2 == 0 { 1.0 } else { 0.4 }))
+        if !all_inside(lines.view_of(), area) { let _ = dbg("round $round") }
+        assert all_inside(lines.view_of(), area)
+    }
+}
+
+test "a honeycomb through the corners of a tiny square stays inside it" {
+    for l in infill.fill(square(3), spec(.Honeycomb, 1.0)) { assert l.length() < 10.0 }
+}
+
+/// Whether, of two pieces that lie beside each other on neighbouring level lines, the lower one
+/// always comes first in the output.
+priv fn advances(lines: [geom.Line], pitch: f64) -> bool {
+    // Line number, lowest and highest x of every level step, in printing order.
+    let done: Vec<(i64, i64, i64)> = []
+    for l in lines {
+        for i in 1..l.pts.len() {
+            let (a, b) = (l.pts[i - 1], l.pts[i])
+            // Steps along a line, not the ways along the outline between lines.
+            if a.y != b.y { continue }
+            let row = ((a.y.to_f64() - pitch / 2.0) / pitch).round().to_i64()
+            if (a.y.to_f64() - pitch / 2.0 - row.to_f64() * pitch).abs() > 1.0 { continue }
+            let (lo, hi) = (std.num.min(a.x, b.x), std.num.max(a.x, b.x))
+            for earlier in done {
+                let (r, x0, x1) = earlier
+                if r == row + 1 && x0 < hi && lo < x1 { return false }
+            }
+            done.push((row, lo, hi))
+        }
+    }
+    true
+}
+
+/// A comb of three teeth, standing on its back.
+priv fn comb() -> geom.Polys {
+    geom.Polys { loops: [geom.Loop { pts: [geom.pt(0, 0), geom.pt(50000, 0), geom.pt(50000, 20000), geom.pt(40000, 20000),
+        geom.pt(40000, 5000), geom.pt(30000, 5000), geom.pt(30000, 20000), geom.pt(20000, 20000), geom.pt(20000, 5000),
+        geom.pt(10000, 5000), geom.pt(10000, 20000), geom.pt(0, 20000)] }] }
+}
+
+/// A plate of 90 mm with nine square holes.
+priv fn drilled() -> geom.Polys {
+    let loops: Vec<geom.Loop> = [rect(0, 0, 90000, 90000)]
+    for i in 0i64..3 {
+        for j in 0i64..3 { loops.push(hole(10000 + i * 30000, 10000 + j * 30000, 20000 + i * 30000, 20000 + j * 30000)) }
+    }
+    geom.Polys { loops }
+}
+
+test "touching lines are printed from the lower to the higher, also around holes and in a comb" {
+    for area in [framed(), comb(), drilled()] {
+        for pattern in [conf.Pattern.Monotonic, conf.Pattern.MonotonicLine, conf.Pattern.ZigZag, conf.Pattern.Rectilinear] {
+            let lines = infill.fill(area, infill.Spec { angle: 0.0, connect: true, ..spec(pattern, 1.0) })
+            assert !lines.is_empty()
+            assert advances(lines.view_of(), 420.0)
+        }
+    }
+    let joined = infill.fill(square(20000), infill.Spec { angle: 0.0, ..spec(.Monotonic, 1.0) })
+    let apart = infill.fill(square(20000), infill.Spec { angle: 0.0, ..spec(.MonotonicLine, 1.0) })
+    assert joined.len() == 1
+    assert apart.len() == 48
+}
+
+/// How many moves between paths are longer than three spacings, and their whole length.
+priv fn jumps(lines: [geom.Line]) -> (u64, f64) {
+    let (count, way): (u64, f64) = (0, 0.0)
+    for i in 1..lines.len() {
+        let d = geom.dist(lines[i - 1].pts[lines[i - 1].pts.len() - 1], lines[i].pts[0])
+        if d > 3.0 * 420.0 {
+            count += 1
+            way += d
+        }
+    }
+    (count, way)
+}
+
+test "a plate with nine holes needs few long jumps" {
+    for pattern in [conf.Pattern.Monotonic, conf.Pattern.MonotonicLine, conf.Pattern.ZigZag, conf.Pattern.Rectilinear, conf.Pattern.AlignedRectilinear] {
+        for connect in [false, true] {
+            for angle in [0.0f64, 45.0] {
+                let (count, way) = jumps(infill.fill(drilled(), infill.Spec { angle, connect, ..spec(pattern, 1.0) }).view_of())
+                if !(count <= 25) { let _ = dbg("$pattern at $angle: $count jumps, $way") }
+                assert count <= 25
+                assert way < 700000.0
+            }
+        }
+    }
+}
+
+test "monotonic finishes one island before the next" {
+    let two = geom.Polys { loops: [rect(0, 0, 10000, 10000), rect(20000, 0, 30000, 10000)] }
+    let lines = infill.fill(two, infill.Spec { angle: 0.0, ..spec(.MonotonicLine, 1.0) })
+    let changes: u64 = 0
+    for i in 1..lines.len() { if (lines[i].pts[0].x < 15000) != (lines[i - 1].pts[0].x < 15000) { changes += 1 } }
+    assert changes == 1
+}
+
+test "solid patterns leave out crumbs" {
+    // A wedge whose tip would give lines shorter than 0.3 spacing.
+    let wedge = geom.Polys { loops: [geom.Loop { pts: [geom.pt(0, 0), geom.pt(20000, 0), geom.pt(0, 3000)] }] }
+    for pattern in [conf.Pattern.Rectilinear, conf.Pattern.Monotonic, conf.Pattern.MonotonicLine] {
+        for l in infill.fill(wedge, spec(pattern, 1.0)) { assert l.length() >= 125.0 }
+    }
+}
+
+test "empty, tiny and senseless input gives no trouble" {
+    let tiny = square(3)
+    for pattern in PATTERNS {
+        assert infill.fill(geom.Polys.none(), spec(pattern, 0.2)).is_empty()
+        for l in infill.fill(tiny, spec(pattern, 1.0)) {
+            if l.length() >= 10.0 { let _ = dbg("$pattern $l") }
+            assert l.length() < 10.0
+        }
+        assert infill.fill(square(1000), spec(pattern, 0.0)).is_empty()
+        assert infill.fill(square(1000), infill.Spec { spacing: 0, ..spec(pattern, 0.5) }).is_empty()
+        let _ = infill.fill(geom.Polys { loops: [geom.Loop { pts: [geom.pt(0, 0), geom.pt(5000, 0)] }] }, spec(pattern, 0.5))
+        let _ = infill.fill(square(100), infill.Spec { spacing: 1, z: -5000, ..spec(pattern, 2.0) })
+    }
+}
+
+/// xorshift64, so that the shapes are the same on every run.
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed
+}
+
+priv fn random_area(mut seed: u64) -> geom.Polys {
+    let loops: Vec<geom.Loop> = []
+    for _ in 0..3 {
+        let pts: Vec<geom.Pt> = []
+        for _ in 0..3 + next(mut seed) % 12 {
+            // Coarse coordinates give many corners in line with each other.
+            let x = (next(mut seed) % 41).to_i64() * 420 - 8400
+            let y = (next(mut seed) % 41).to_i64() * 420 - 8400
+            pts.push(geom.pt(x, y))
+        }
+        loops.push(geom.Loop { pts })
+    }
+    geom.combine(loops.view_of(), [], .NonZero)
+}
+
+test "random polygons never trap and lines stay inside" {
+    let seed: u64 = 0x9E3779B97F4A7C15
+    for round in 0u64..12 {
+        let area = random_area(mut seed)
+        for pattern in PATTERNS {
+            let density = if round % 2 == 0 { 0.25 } else { 1.0 }
+            let s = infill.Spec { connect: true, angle: (round % 4).to_f64() * 45.0, layer: round, ..spec(pattern, density) }
+            let lines = infill.fill(area, s)
+            if !(all_inside(lines.view_of(), area)) { let _ = dbg("$pattern, round $round") }
+            assert all_inside(lines.view_of(), area)
+        }
+    }
+}
+
+test "the same input gives the same lines" {
+    for pattern in PATTERNS {
+        let s = infill.Spec { connect: true, ..spec(pattern, 0.3) }
+        assert same(infill.fill(framed(), s).view_of(), infill.fill(framed(), s).view_of())
+    }
+}

@@ -1,0 +1,276 @@
+/// Writing the moves of one layer as G-code.
+namespace gcode
+
+/// What the writer of one layer must know from outside it.
+priv struct Page {
+    index: u64
+    z: i64
+    height: i64
+    /// Fan, 0 to 100, at the end of the layer before and for this one.
+    fan_before: f64
+    fan: f64
+    fan_over: f64
+    /// Where the absolute E count stands, in hundred-thousandths of a millimetre.
+    e_start: i64
+    tool: u8
+    about: About
+    /// The plan itself set the nozzle temperature before this layer or on it.
+    heated: bool
+}
+
+/// The words of one flavour that change while printing.
+priv fn push_accel(mut out: std.bytes.Bytes, s: conf.Settings, a: i64) {
+    if s.gcode_flavor == .Klipper {
+        out.push_str("SET_VELOCITY_LIMIT ACCEL=")
+    } else {
+        out.push_str("M204 S")
+    }
+    out.push_i64(a)
+    out.push_byte('\n')
+}
+
+priv fn push_jerk(mut out: std.bytes.Bytes, s: conf.Settings) {
+    if s.default_jerk <= 0.0 { return }
+    match s.gcode_flavor {
+        .Klipper => {
+            out.push_str("SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=")
+            push_amount(mut out, s.default_jerk)
+        }
+        .RepRap => {
+            // RepRapFirmware takes this one in mm/min.
+            out.push_str("M566 X")
+            push_amount(mut out, s.default_jerk * 60.0)
+            out.push_str(" Y")
+            push_amount(mut out, s.default_jerk * 60.0)
+        }
+        .Marlin | .Bambu => {
+            out.push_str("M205 X")
+            push_amount(mut out, s.default_jerk)
+            out.push_str(" Y")
+            push_amount(mut out, s.default_jerk)
+        }
+    }
+    out.push_byte('\n')
+}
+
+priv fn push_advance(mut out: std.bytes.Bytes, s: conf.Settings, tool: u8) {
+    let k = filament(s, tool).pressure_advance
+    if k <= 0.0 { return }
+    match s.gcode_flavor {
+        .Klipper => out.push_str("SET_PRESSURE_ADVANCE ADVANCE="),
+        .RepRap => {
+            out.push_str("M572 D")
+            out.push_u64(tool.to_u64())
+            out.push_str(" S")
+        }
+        .Marlin | .Bambu => out.push_str("M900 K")
+    }
+    push_fixed(mut out, (k * 100000.0).round().to_i64(), 5)
+    out.push_byte('\n')
+}
+
+priv fn push_fan(mut out: std.bytes.Bytes, percent: f64) {
+    let level = std.num.clamp((percent * 2.55).round().to_i64(), 0, 255)
+    if level == 0 {
+        out.push_str("M107\n")
+    } else {
+        out.push_str("M106 S")
+        out.push_i64(level)
+        out.push_byte('\n')
+    }
+}
+
+priv fn push_temperature(mut out: std.bytes.Bytes, code: str, degrees: i64) {
+    out.push_str(code)
+    out.push_str(" S")
+    out.push_i64(degrees)
+    out.push_byte('\n')
+}
+
+/// Object names as the firmware takes them.
+priv fn object_name(objects: [str], k: u64) -> str {
+    let name = ""
+    for c in objects[k].chars() {
+        let ok = c < 128 && (name_byte(c.to_u8()) || c.to_u8() == '-' || c.to_u8() == '.')
+        let b = std.bytes.Bytes.new()
+        b.push_byte(if ok { c.to_u8() } else { '_' })
+        name.push(b.to_str() ?? "_")
+    }
+    "${name}_$k"
+}
+
+priv fn push_object(mut out: std.bytes.Bytes, s: conf.Settings, objects: [str], k: u64, start: bool) {
+    if s.gcode_flavor == .Klipper {
+        out.push_str(if start { "EXCLUDE_OBJECT_START NAME=" } else { "EXCLUDE_OBJECT_END NAME=" })
+        out.push_str(object_name(objects, k))
+    } else if start {
+        out.push_str("M486 S")
+        out.push_u64(k)
+    } else {
+        out.push_str("M486 S-1")
+    }
+    out.push_byte('\n')
+}
+
+/// The comments that open a layer, then what the plan and the settings want written there. `before`
+/// may change temperatures and nothing else.
+priv fn push_layer_top(mut out: std.bytes.Bytes, page: Page, before: str, s: conf.Settings, mut unknown: Vec<str>) {
+    out.push_str(";LAYER_CHANGE\n;Z:")
+    push_fixed(mut out, page.z, 3)
+    out.push_str("\n;HEIGHT:")
+    push_fixed(mut out, page.height, 3)
+    out.push_byte('\n')
+    if !before.is_empty() {
+        out.push_str(before)
+        end_line(mut out)
+    }
+    if !s.layer_change_gcode.is_empty() {
+        let vars = settings_vars(s, page.tool, page.about)
+        vars.push(var("layer_num", "${page.index}"))
+        vars.push(var("layer_z", amount_text(page.z.to_f64() / 1000.0)))
+        expand(s.layer_change_gcode, vars, mut out, mut unknown)
+        end_line(mut out)
+    }
+    if page.index == 1 {
+        let f = filament(s, page.tool)
+        let bed = before.contains("M140") || before.contains("M190")
+        let nozzle = page.heated
+        if !bed && f.hot_plate_temp != f.hot_plate_temp_initial_layer { push_temperature(mut out, "M140", f.hot_plate_temp) }
+        if !nozzle && f.nozzle_temperature != f.nozzle_temperature_initial_layer { push_temperature(mut out, "M104", f.nozzle_temperature) }
+    }
+}
+
+priv fn push_tool(mut out: std.bytes.Bytes, page: Page, s: conf.Settings, from: u8, to: u8, mut unknown: Vec<str>) {
+    if !s.change_filament_gcode.is_empty() {
+        let vars = settings_vars(s, to, page.about)
+        vars.push(var("previous_tool", "$from"))
+        vars.push(var("next_tool", "$to"))
+        vars.push(var("current_tool", "$from"))
+        vars.push(var("previous_extruder", "$from"))
+        vars.push(var("next_extruder", "$to"))
+        vars.push(var("z_after_toolchange", amount_text(page.z.to_f64() / 1000.0)))
+        let old = filament(s, from)
+        let new = filament(s, to)
+        vars.push(var("old_filament_temp", "${if page.index == 0 { old.nozzle_temperature_initial_layer } else { old.nozzle_temperature }}"))
+        vars.push(var("new_filament_temp", "${if page.index == 0 { new.nozzle_temperature_initial_layer } else { new.nozzle_temperature }}"))
+        vars.push(var("layer_num", "${page.index}"))
+        vars.push(var("layer_z", amount_text(page.z.to_f64() / 1000.0)))
+        expand(s.change_filament_gcode, vars, mut out, mut unknown)
+        end_line(mut out)
+    }
+    out.push_byte('T')
+    out.push_u64(to.to_u64())
+    out.push_byte('\n')
+    let f = filament(s, to)
+    // It waits: a nozzle that was idle, or that held another filament, may not be hot enough.
+    push_temperature(mut out, "M109", if page.index == 0 { f.nozzle_temperature_initial_layer } else { f.nozzle_temperature })
+    push_advance(mut out, s, to)
+}
+
+priv fn push_note(mut out: std.bytes.Bytes, m: Mv, s: conf.Settings) {
+    if !s.gcode_comments { return }
+    if m.kind == .Travel { out.push_str(" ; travel") }
+    if m.kind == .Wipe { out.push_str(" ; wipe and retract") }
+    if m.kind == .Filament { out.push_str(if m.e < 0.0 { " ; retract" } else { " ; unretract" }) }
+}
+
+/// The G-code of one layer.
+priv fn write_layer(moves: [Mv], page: Page, objects: [str], before: str, s: conf.Settings) -> (std.bytes.Bytes, Vec<str>) {
+    let out = std.bytes.Bytes.with_capacity(moves.len() * 40 + 256)
+    let unknown: Vec<str> = []
+    push_layer_top(mut out, page, before, s, mut unknown)
+    push_jerk(mut out, s)
+    push_advance(mut out, s, page.tool)
+    let fan = page.fan_before
+    if fan != page.fan {
+        fan = page.fan
+        push_fan(mut out, fan)
+    }
+    let tool = page.tool
+    let role: Option<path.Role> = .None
+    let width: i64 = -1
+    let height = page.height
+    let z: i64 = -1
+    let feed: i64 = -1
+    let accel: i64 = -1
+    let e_sum = 0.0
+    let e_units: i64 = 0
+    for m in moves {
+        if m.kind == .Tool {
+            push_tool(mut out, page, s, tool, m.arg.to_u8(), mut unknown)
+            tool = m.arg.to_u8()
+            continue
+        }
+        if m.kind == .ObjectStart || m.kind == .ObjectEnd {
+            push_object(mut out, s, objects, m.arg.to_u64(), m.kind == .ObjectStart)
+            continue
+        }
+        let printing = is_print(m.kind)
+        if printing {
+            if role.is_none() || (role ?? .Skirt) != m.role {
+                role = .Some(m.role)
+                out.push_str(";TYPE:")
+                out.push_str(role_name(m.role))
+                out.push_byte('\n')
+            }
+            if m.width != width {
+                width = m.width
+                out.push_str(";WIDTH:")
+                push_fixed(mut out, width, 3)
+                out.push_byte('\n')
+            }
+            if m.height != height {
+                height = m.height
+                out.push_str(";HEIGHT:")
+                push_fixed(mut out, height, 3)
+                out.push_byte('\n')
+            }
+            let want = if m.cold && page.fan_over > page.fan { page.fan_over } else { page.fan }
+            if want != fan {
+                fan = want
+                push_fan(mut out, fan)
+            }
+        }
+        if m.kind != .Filament && m.kind != .ZOnly {
+            let a = m.a.round().to_i64()
+            if a != accel {
+                accel = a
+                push_accel(mut out, s, a)
+            }
+        }
+        match m.kind {
+            .Cw => out.push_str("G2"),
+            .Ccw | .Lift => out.push_str("G3"),
+            _ => out.push_str("G1")
+        }
+        if m.kind != .Filament && m.kind != .ZOnly {
+            push_word(mut out, 'X', m.x, 3)
+            push_word(mut out, 'Y', m.y, 3)
+        }
+        if m.z >= 0 && (m.z != z || m.kind == .ZOnly || m.kind == .Lift) {
+            push_word(mut out, 'Z', m.z, 3)
+            z = m.z
+        }
+        if m.kind == .Cw || m.kind == .Ccw || m.kind == .Lift {
+            push_word(mut out, 'I', m.i, 3)
+            push_word(mut out, 'J', m.j, 3)
+        }
+        if m.e != 0.0 {
+            // Rounding the running sum keeps the written total right over many short lines.
+            e_sum += m.e
+            let units = (e_sum * 100000.0).round().to_i64()
+            let word = if s.use_relative_e_distances { units - e_units } else { page.e_start + units }
+            e_units = units
+            push_word(mut out, 'E', word, 5)
+        }
+        let f = (m.v * 60.0).round().to_i64()
+        if f != feed {
+            feed = f
+            push_word(mut out, 'F', f, 0)
+        }
+        push_note(mut out, m, s)
+        out.push_byte('\n')
+    }
+    if fan != page.fan { push_fan(mut out, page.fan) }
+    (out, unknown)
+}

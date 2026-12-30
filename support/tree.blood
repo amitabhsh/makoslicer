@@ -1,0 +1,446 @@
+/// Tree supports: tips under the overhangs, joined into branches on the way down.
+namespace support
+
+/// How much a young branch widens for each micrometre below its tip: 2 mm across 5 mm down.
+priv const YOUNG_FLARE: f64 = 0.12
+/// How much a tall trunk widens for each micrometre of height: 5 degrees a side.
+priv const OLD_FLARE: f64 = 0.0875
+/// Below this height under its tip a trunk starts to widen again.
+priv const OLD_AGE: i64 = 10_000
+/// Branches farther apart than this do not lean towards each other.
+priv const REACH: i64 = 12_000
+/// The farthest apart two tips are along a line of the roof.
+priv const TIP_SPACING: i64 = 2_800
+/// How much wider a trunk is where it stands on the plate.
+priv const FOOT: i64 = 1_500
+
+/// One branch where it crosses one layer. `down` is its place in the layer below, or -1.
+@derive(Copy)
+priv struct Node { at: geom.Pt, load: u64, age: i64, depth: u64, down: i64 }
+
+/// The area that the centre of a branch of one radius must keep out of, on one layer. `avoid` is
+/// all from where the plate cannot be reached.
+priv struct Zone { hit: geom.Polys, hit_at: geom.Strips, avoid: geom.Polys, avoid_at: geom.Strips }
+
+/// What stays the same while the tree grows.
+priv struct Grove {
+    tip: i64
+    thick: i64
+    levels: Vec<i64>
+    zones: Vec<Vec<Zone>>
+    steps: Vec<i64>
+    solid: Vec<geom.Strips>
+    /// The width and the distance of the roof's lines.
+    width: i64
+    pitch: i64
+    /// The distance of tips along a line.
+    spacing: i64
+    /// How many solid layers lie between the tips and the overhang.
+    roof: u64
+}
+
+/// The radius of a branch that holds up `load` tips, `age` below the highest of them: the
+/// cross-sections add up until the branch is as thick as the setting allows twice over.
+priv fn radius_of(g: Grove, load: u64, age: i64) -> i64 {
+    let single = std.num.min(g.tip + (age.to_f64() * YOUNG_FLARE).round().to_i64(), g.thick)
+    let joined = std.num.min((single.to_f64() * load.to_f64().sqrt()).round().to_i64(), g.thick * 2)
+    let old = (std.num.max(age - OLD_AGE, 0).to_f64() * OLD_FLARE).round().to_i64()
+    std.num.min(joined + if load > 1 { old } else { 0 }, g.thick * 4)
+}
+
+/// Which precomputed radius covers `r`.
+priv fn level_of(g: Grove, r: i64) -> u64 {
+    for k in 0..g.levels.len() { if r <= g.levels[k] { return k } }
+    g.levels.len() - 1
+}
+
+/// `coarse` is the model, thinned by up to 80 µm: branches are trimmed against the exact one later.
+priv fn zones_for(coarse: [geom.Polys], far: i64, steps: [i64]) -> Vec<Zone> {
+    let out: Vec<Zone> = Vec.with_capacity(coarse.len())
+    let hit = geom.Polys.none()
+    let avoid = geom.Polys.none()
+    for j in 0..coarse.len() {
+        // Upright walls repeat their outline, and then nothing has to be worked out again.
+        let same = j > 0 && coarse[j] == coarse[j - 1]
+        let settled = same && avoid == hit
+        if !same { hit = geom.offset(coarse[j], far + 80, geom.MITER).simplified(10.0) }
+        if !settled {
+            // A branch can move this far sideways while it comes down one layer.
+            let slack = std.num.max(steps[j] - 40, 0)
+            avoid = geom.union(geom.offset(avoid, -slack, geom.MITER), hit).simplified(10.0)
+        }
+        let hit_at = geom.Strips.new(hit)
+        let avoid_at = geom.Strips.new(avoid)
+        out.push(Zone { hit: hit.clone(), hit_at, avoid: avoid.clone(), avoid_at })
+    }
+    out
+}
+
+priv fn plant(m: Model, slabs: [path.Slab], s: conf.Settings) -> Grove needs { std.tasks.Tasks } {
+    let thick = std.num.max(conf.um(s.tree_support_branch_diameter) / 2, 400)
+    let tip: i64 = 400
+    let levels: Vec<i64> = [tip, thick, thick * 2, thick * 4]
+    let angle = std.num.clamp(s.tree_support_branch_angle, 0.0, 80.0) * 0.017453292519943295
+    let lean = std.f64.tan(angle)
+    let steps = [(p.height().to_f64() * lean).round().to_i64() for p in slabs]
+    let layers = indices(m.outlines.len())
+    let coarse: Vec<geom.Polys> = std.tasks.par_map_dynamic(layers, 4, { j => m.outlines[j].simplified(80.0) })
+    let solid: Vec<geom.Strips> = std.tasks.par_map_dynamic(layers, 4, { j => geom.Strips.new(m.outlines[j]) })
+    let all = indices(levels.len())
+    let zones: Vec<Vec<Zone>> = std.tasks.par_map_dynamic(all, 1, { k => zones_for(coarse, m.xy + levels[k], steps) })
+    let width = std.num.max(conf.um(s.support_line_width), 100)
+    let pitch = width + std.num.max(conf.um(s.support_interface_spacing), 0)
+    let spacing = std.num.clamp(conf.um(s.tree_support_branch_distance), 1000, TIP_SPACING)
+    Grove { tip, thick, levels, zones, steps, solid, width, pitch, spacing, roof: s.support_interface_top_layers }
+}
+
+/// The nearest point outside `area`, when `p` is inside it.
+priv fn way_out(area: geom.Polys, p: geom.Pt) -> Option<geom.Pt> {
+    let best: Option<geom.Pt> = .None
+    let near = std.f64.MAX
+    for l in area.loops {
+        let n = l.pts.len()
+        let a = l.pts[n - 1]
+        for b in l.pts {
+            let q = geom.nearest_on(a, b, p)
+            let d = geom.dist(p, q)
+            if d < near {
+                near = d
+                // Outlines run with the area at their left, so outside is at the right.
+                let len = geom.dist(a, b)
+                if len > 0.0 {
+                    let x = (b.y - a.y).to_f64() / len * 8.0
+                    let y = (a.x - b.x).to_f64() / len * 8.0
+                    best = .Some(geom.pt(q.x + x.round().to_i64(), q.y + y.round().to_i64()))
+                }
+            }
+            a = b
+        }
+    }
+    best
+}
+
+priv fn close_to_all(from: [geom.Pt], q: geom.Pt, step: i64) -> bool {
+    for p in from { if geom.dist(p, q) > step.to_f64() { return false } }
+    true
+}
+
+/// A free point for a branch on the next layer down that every one of `from` can reach, as close
+/// to `want` as it gets.
+priv fn settle(area: geom.Polys, at: geom.Strips, want: geom.Pt, from: [geom.Pt], step: i64) -> Option<geom.Pt> {
+    for k in 0..=from.len() {
+        let c = if k == 0 { want } else { from[k - 1] }
+        if !at.contains(c) {
+            if close_to_all(from, c, step) { return .Some(c) }
+            continue
+        }
+        if way_out(area, c) is .Some(q) {
+            if !at.contains(q) && close_to_all(from, q, step) { return .Some(q) }
+        }
+    }
+    .None
+}
+
+/// Where the branches `from` go on layer `k`: towards the plate if they still can, else anywhere
+/// beside the model. A branch that has grown too thick for the room it is in takes the room of a
+/// thinner one and works its way out; what comes too close to the model is trimmed later.
+priv fn lower(g: Grove, level: u64, k: u64, want: geom.Pt, from: [geom.Pt], step: i64) -> Option<geom.Pt> {
+    let room = level + 1
+    while room > 0 {
+        room -= 1
+        let above = g.zones[room][k + 1]
+        let z = g.zones[room][k]
+        let aim = if z.hit_at.contains(want) { toward(want, way_out(z.hit, want) ?? want, step.to_f64() / 2.0) } else { want }
+        let to_plate = true
+        for p in from { if above.avoid_at.contains(p) { to_plate = false } }
+        if to_plate {
+            if settle(z.avoid, z.avoid_at, aim, from, step) is .Some(q) { return .Some(q) }
+        }
+        if settle(z.hit, z.hit_at, aim, from, step) is .Some(q) { return .Some(q) }
+    }
+    // Still within reach of the model's gap: edge out of it.
+    let near = g.zones[0][k]
+    if from.len() == 1 && near.hit_at.contains(from[0]) && !g.solid[k].contains(from[0]) {
+        return .Some(toward(from[0], way_out(near.hit, from[0]) ?? from[0], step.to_f64() - 2.0))
+    }
+    .None
+}
+
+priv fn toward(a: geom.Pt, b: geom.Pt, by: f64) -> geom.Pt {
+    let d = geom.dist(a, b)
+    if d <= by || d == 0.0 { return b }
+    let t = by / d
+    geom.pt(a.x + ((b.x - a.x).to_f64() * t).round().to_i64(), a.y + ((b.y - a.y).to_f64() * t).round().to_i64())
+}
+
+/// Pairs each branch with the nearest one that is still alone, so that both lean at the other.
+priv fn pairs(g: Grove, k: u64, above: [Node]) -> Vec<i64> {
+    let order = indices(above.len())
+    order.sort_by { a, b => if above[a].at.x != above[b].at.x { above[a].at.x.cmp(above[b].at.x) } else { a.cmp(b) } }
+    let partner: Vec<i64> = Vec.filled(above.len(), -1)
+    for rank in 0..order.len() {
+        let a = order[rank]
+        if partner[a] >= 0 { continue }
+        let at = above[a].at
+        let walls = g.zones[0][k].hit_at
+        let best: Option<u64> = .None
+        let near = REACH * REACH
+        for i in rank + 1..order.len() {
+            let b = order[i]
+            let dx = above[b].at.x - at.x
+            if dx * dx > near { break }
+            if partner[b] >= 0 { continue }
+            let d = geom.dist2(at, above[b].at)
+            if d < near && !walls.crosses(at, above[b].at) {
+                near = d
+                best = .Some(b)
+            }
+        }
+        if best is .Some(b) {
+            partner[a] = b.to_i64()
+            partner[b] = a.to_i64()
+        }
+    }
+    partner
+}
+
+/// Moves every branch of layer `k + 1` down to layer `k`, merging those that can meet.
+priv fn descend(g: Grove, k: u64, height: i64, mut above: Vec<Node>, mut here: Vec<Node>) {
+    let step = g.steps[k + 1]
+    let reach = (step.to_f64() - 2.0).max(0.0)
+    let partner = pairs(g, k, above)
+    let done: Vec<bool> = Vec.filled(above.len(), false)
+    for a in 0..above.len() {
+        if done[a] { continue }
+        done[a] = true
+        let n = above[a]
+        let want = if partner[a] >= 0 {
+            let b = partner[a].to_u64()
+            let m = above[b]
+            let d = geom.dist(n.at, m.at)
+            if d <= 1.9 * step.to_f64() && !done[b] {
+                let load = n.load + m.load
+                let age = std.num.max(n.age, m.age) + height
+                // Meet nearer to the heavier one, but within a step of both.
+                let by = std.num.clamp(d * m.load.to_f64() / load.to_f64(), (d - reach).max(0.0), reach)
+                let level = level_of(g, radius_of(g, load, age))
+                if lower(g, level, k, toward(n.at, m.at, by), [n.at, m.at], step) is .Some(q) {
+                    done[b] = true
+                    above[a].down = here.len().to_i64()
+                    above[b].down = here.len().to_i64()
+                    here.push(Node { at: q, load, age, depth: std.num.min(n.depth, m.depth) + 1, down: -1 })
+                    continue
+                }
+            }
+            toward(n.at, m.at, reach.min(d / 2.0))
+        } else {
+            n.at
+        }
+        let level = level_of(g, radius_of(g, n.load, n.age + height))
+        // A branch with no way aside and no model under it goes straight down, to be trimmed.
+        let next = lower(g, level, k, want, [n.at], step) ?? n.at
+        let lands = next == n.at && g.solid[k].contains(n.at)
+        if !lands {
+            above[a].down = here.len().to_i64()
+            here.push(Node { at: next, load: n.load, age: n.age + height, depth: n.depth + 1, down: -1 })
+        }
+    }
+}
+
+/// The tips there are, by the roof line they stand under.
+priv struct Tips { rows: Map<i64, Vec<Planted>> }
+
+@derive(Copy)
+priv struct Planted { at: geom.Pt, layer: u64 }
+
+/// The first tip after `from` and no farther than a spacing that holds the line at `x`, on a
+/// layer near `j`.
+priv fn next_tip(g: Grove, tips: Tips, x: i64, from: i64, j: u64) -> Option<i64> {
+    let best: Option<i64> = .None
+    let row = floor_div(x, g.pitch)
+    for r in row - 2..row + 3 {
+        if tips.rows.get_view(r) is .Some(list) {
+            for t in list {
+                if t.layer > j + 10 || (t.at.x - x).abs() > g.pitch + 50 { continue }
+                if t.at.y <= from || t.at.y > from + g.spacing { continue }
+                if t.at.y > (best ?? std.i64.MIN) { best = .Some(t.at.y) }
+            }
+        }
+    }
+    best
+}
+
+priv fn record(g: Grove, mut tips: Tips, t: Planted) {
+    let row = floor_div(t.at.x, g.pitch)
+    let list = tips.rows.remove(row) ?? []
+    list.push(t)
+    tips.rows.insert(row, move list)
+}
+
+/// Starts a tip on layer `j` at `p`, or beside it where the model is in the way.
+priv fn plant_tip(g: Grove, p: geom.Pt, j: u64, mut tips: Tips, mut here: Vec<Node>) {
+    let z = g.zones[0][j]
+    let q = if z.hit_at.contains(p) { way_out(z.hit, p) ?? p } else { p }
+    if z.hit_at.contains(q) || geom.dist(p, q) > 2000.0 { return }
+    record(g, mut tips, Planted { at: q, layer: j })
+    here.push(Node { at: q, load: 1, age: 0, depth: 0, down: -1 })
+}
+
+/// Starts tips on layer `j` until every line of the roof over `area` is held often enough.
+priv fn sprout(g: Grove, area: geom.Polys, j: u64, mut tips: Tips, mut here: Vec<Node>) {
+    for island in geom.islands(area) {
+        let inner = geom.offset(island, -(g.width / 2), geom.MITER)
+        let lines = transposed(if inner.is_empty() { island.clone() } else { inner })
+        let inside = geom.Strips.new(lines)
+        let spans = scan(lines, g.pitch)
+        // An island between two lines still gets a tip.
+        if spans.is_empty() {
+            let b = geom.bounds(island)
+            plant_tip(g, geom.pt((b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2), j, mut tips, mut here)
+        }
+        for sp in spans {
+            // Along the line `x = sp.y`, from `y = sp.x0` to `sp.x1`.
+            let held = sp.x0 - g.spacing / 2
+            while sp.x1 - held > g.spacing / 2 {
+                if next_tip(g, tips, sp.y, held, j) is .Some(y) {
+                    held = y
+                    continue
+                }
+                let y = std.num.min(held + g.spacing, sp.x1)
+                // Under the next line, the tip holds this one and the two after it.
+                let over = if inside.contains(geom.pt(y, sp.y + g.pitch)) { sp.y + g.pitch } else { sp.y }
+                plant_tip(g, geom.pt(over, y), j, mut tips, mut here)
+                held = y
+            }
+        }
+    }
+}
+
+/// Grows the whole tree from the top down: the branches of every layer.
+priv fn grow(g: Grove, contacts: [geom.Polys], slabs: [path.Slab]) -> Vec<Vec<Node>> {
+    let n = contacts.len()
+    let layers: Vec<Vec<Node>> = [[] for _ in 0..n]
+    let tips = Tips { rows: Map.new() }
+    let j = n
+    while j > 0 {
+        j -= 1
+        if j + 1 < n && !layers[j + 1].is_empty() {
+            let above = std.mem.take(mut layers[j + 1])
+            let here: Vec<Node> = []
+            descend(g, j, slabs[j].height(), mut above, mut here)
+            layers[j + 1] = move above
+            layers[j] = move here
+        }
+        // The roof lies between the tips and the overhang.
+        if j + g.roof < n && !contacts[j + g.roof].is_empty() { sprout(g, contacts[j + g.roof], j, mut tips, mut layers[j]) }
+    }
+    layers
+}
+
+/// Drops the branches that do not come down to the plate.
+priv fn keep_grounded(mut layers: Vec<Vec<Node>>) {
+    let below: Vec<i64> = []
+    for j in 0..layers.len() {
+        let place: Vec<i64> = []
+        let kept: Vec<Node> = []
+        for node in layers[j] {
+            let down = if node.down >= 0 && j > 0 { below[node.down.to_u64()] } else { -1 }
+            if j > 0 && down < 0 {
+                place.push(-1)
+                continue
+            }
+            place.push(kept.len().to_i64())
+            let k = node
+            k.down = down
+            kept.push(k)
+        }
+        layers[j] = move kept
+        below = move place
+    }
+}
+
+/// A round outline with 12 to 24 corners.
+priv fn circle(c: geom.Pt, r: i64) -> geom.Loop {
+    let n = std.num.clamp(r / 60, 12, 24)
+    let pts: Vec<geom.Pt> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        let (sin, cos) = std.f64.sin_cos(i.to_f64() / n.to_f64() * 6.283185307179586)
+        pts.push(geom.pt(c.x + (r.to_f64() * cos).round().to_i64(), c.y + (r.to_f64() * sin).round().to_i64()))
+    }
+    geom.Loop { pts }
+}
+
+/// A bar with round ends, `half` to either side of `c` along `x`.
+priv fn bar(c: geom.Pt, half: i64, r: i64) -> geom.Loop {
+    let pts: Vec<geom.Pt> = []
+    for i in 0..14 {
+        let side: i64 = if i < 7 { half } else { -half }
+        let turn = (if i < 7 { i } else { i - 1 }).to_f64() / 12.0 * 6.283185307179586 - 1.5707963267948966
+        let (sin, cos) = std.f64.sin_cos(turn)
+        pts.push(geom.pt(c.x + side + (r.to_f64() * cos).round().to_i64(), c.y + (r.to_f64() * sin).round().to_i64()))
+    }
+    geom.Loop { pts }
+}
+
+/// The outline of a branch on layer `j`. The two layers of a tip spread across the lines of the
+/// roof; on the plate the foot is wider.
+priv fn outline_of(g: Grove, n: Node, j: u64) -> geom.Loop {
+    let r = radius_of(g, n.load, n.age) + if j == 0 { FOOT } else if j == 1 { FOOT / 2 } else { 0 }
+    if n.load > 1 || n.depth >= 2 || j < 2 { return circle(n.at, r) }
+    let half = std.num.max(g.pitch - 200, 0) * (2 - n.depth).to_i64() / 2
+    bar(n.at, half, r)
+}
+
+priv fn discs(g: Grove, nodes: [Node], j: u64) -> geom.Polys {
+    if nodes.is_empty() { return geom.Polys.none() }
+    joined([outline_of(g, n, j) for n in nodes])
+}
+
+/// The union of counterclockwise outlines. Those whose boxes meet no other stay as they are,
+/// which saves most of the work: branches rarely touch.
+priv fn joined(move loops: Vec<geom.Loop>) -> geom.Polys {
+    let boxes = [box_of(l) for l in loops]
+    let order = indices(loops.len())
+    order.sort_by { a, b => if boxes[a].min.x != boxes[b].min.x { boxes[a].min.x.cmp(boxes[b].min.x) } else { a.cmp(b) } }
+    let touching: Vec<bool> = Vec.filled(loops.len(), false)
+    for i in 0..order.len() {
+        let a = order[i]
+        for k in i + 1..order.len() {
+            let b = order[k]
+            if boxes[b].min.x > boxes[a].max.x { break }
+            if boxes[a].meets(boxes[b]) {
+                touching[a] = true
+                touching[b] = true
+            }
+        }
+    }
+    let apart: Vec<geom.Loop> = []
+    let close: Vec<geom.Loop> = []
+    for i in 0..loops.len() { if touching[i] { close.push(loops[i].clone()) } else { apart.push(loops[i].clone()) } }
+    if !close.is_empty() {
+        for l in geom.combine(close, [], .Union).loops { apart.push(l.clone()) }
+    }
+    geom.Polys { loops: apart }
+}
+
+priv fn tree_areas(m: Model, contacts: [geom.Polys], slabs: [path.Slab], s: conf.Settings) -> Vec<support.Areas> needs { std.tasks.Tasks } {
+    let g = plant(m, slabs, s)
+    let layers = grow(g, contacts, slabs)
+    let blocked = if s.support_on_build_plate_only {
+        keep_grounded(mut layers)
+        shadowed(m)
+    } else {
+        []
+    }
+    let all = indices(contacts.len())
+    std.tasks.par_map_dynamic(all, 1, { j =>
+        let up = gap_layers(slabs, j, s.support_top_z_distance)
+        let down = gap_layers(slabs, j, s.support_bottom_z_distance)
+        let over = union_range(contacts, j, j + g.roof)
+        let free = if blocked.is_empty() || over.is_empty() { over } else { geom.diff(over, blocked[j]) }
+        let roof = trimmed(free, m, j, up, down)
+        let wood = trimmed(discs(g, layers[j], j), m, j, up, down)
+        let body = if roof.is_empty() { wood } else { geom.diff(wood, roof).without_small(SPECK_MM2) }
+        support.Areas { body, interface: roof }
+    })
+}

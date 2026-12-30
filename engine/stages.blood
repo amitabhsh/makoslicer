@@ -1,0 +1,64 @@
+/// Which settings matter to which stage, so that a change repeats only what depends on it.
+namespace engine
+
+/// In the order of the work. Each stage needs the ones before it, except that `Support` needs
+/// only `Cut`.
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub enum engine.Stage { Cut, Walls, Surfaces, Infill, Support, Order, Write }
+
+priv fn in_list(key: str, keys: [str]) -> bool {
+    for k in keys { if k == key { return true } }
+    false
+}
+
+/// The first stage that has to be repeated when `key` changes. A key that isn't known here
+/// repeats everything, so that a forgotten one costs time but is never wrong.
+pub fn engine.stage_of(key: str) -> engine.Stage {
+    if in_list(key, WRITE) { return .Write }
+    if in_list(key, ORDER) { return .Order }
+    if key.starts_with("support_") || key.starts_with("tree_support_") || key.starts_with("raft_") || key == "enable_support" || key == "bridge_no_support" { return .Support }
+    if in_list(key, INFILL) { return .Infill }
+    if in_list(key, SURFACES) { return .Surfaces }
+    if in_list(key, WALLS) { return .Walls }
+    .Cut
+}
+
+priv const WALLS: [str; 19] = [
+    "line_width", "initial_layer_line_width", "outer_wall_line_width", "inner_wall_line_width", "wall_loops", "wall_generator", "wall_sequence",
+    "detect_thin_wall", "detect_overhang_wall", "alternate_extra_wall", "precise_outer_wall", "only_one_wall_top",
+    "fuzzy_skin", "fuzzy_skin_thickness", "fuzzy_skin_point_distance", "spiral_mode", "min_feature_size", "min_bead_width", "wall_transition_length",
+]
+
+priv const SURFACES: [str; 7] = [
+    "top_shell_layers", "bottom_shell_layers", "top_shell_thickness", "bottom_shell_thickness", "minimum_sparse_infill_area", "bridge_angle",
+    "internal_solid_infill_line_width",
+]
+
+priv const INFILL: [str; 16] = [
+    "sparse_infill_pattern", "sparse_infill_line_width", "top_surface_line_width", "top_surface_pattern", "bottom_surface_pattern",
+    "internal_solid_infill_pattern", "infill_direction", "infill_wall_overlap", "infill_combination", "bridge_flow", "ironing_type",
+    "ironing_flow", "ironing_spacing", "ironing_speed", "sparse_infill_filament", "solid_infill_filament",
+]
+
+priv const ORDER: [str; 14] = [
+    "seam_position", "reduce_crossing_wall", "skirt_loops", "skirt_distance", "skirt_height", "brim_type", "brim_width", "brim_object_gap",
+    "enable_prime_tower", "wall_filament", "prime_tower_width", "prime_volume", "wipe_tower_x", "wipe_tower_y",
+]
+
+priv const WRITE: [str; 83] = [
+    "single_extruder_multi_material",
+    "printer_model", "gcode_flavor", "machine_max_speed_x", "machine_max_speed_y", "machine_max_speed_z", "machine_max_speed_e",
+    "machine_max_acceleration_x", "machine_max_acceleration_y", "machine_max_acceleration_z", "machine_max_acceleration_e", "machine_max_jerk_x",
+    "machine_max_jerk_y", "machine_start_gcode", "machine_end_gcode", "layer_change_gcode",
+    "change_filament_gcode", "use_relative_e_distances", "retraction_length", "retraction_speed", "deretraction_speed", "retraction_minimum_travel",
+    "retract_restart_extra", "z_hop", "z_hop_types", "wipe", "wipe_distance", "seam_gap", "seam_slope_type", "seam_slope_start_height", "seam_slope_min_length", "seam_slope_steps", "enable_arc_fitting", "print_flow_ratio",
+    "initial_layer_speed", "initial_layer_infill_speed", "outer_wall_speed", "inner_wall_speed", "small_perimeter_speed", "small_perimeter_threshold",
+    "sparse_infill_speed", "internal_solid_infill_speed", "top_surface_speed", "gap_infill_speed", "support_speed", "support_interface_speed",
+    "bridge_speed", "internal_bridge_speed", "enable_overhang_speed", "overhang_1_4_speed", "overhang_2_4_speed", "overhang_3_4_speed",
+    "overhang_4_4_speed", "travel_speed", "default_acceleration", "outer_wall_acceleration", "inner_wall_acceleration", "top_surface_acceleration",
+    "initial_layer_acceleration", "travel_acceleration", "default_jerk", "reduce_infill_retraction", "exclude_object", "gcode_comments",
+    "filament_type", "filament_diameter", "filament_density", "filament_cost", "filament_colour", "filament_flow_ratio",
+    "filament_max_volumetric_speed", "nozzle_temperature", "nozzle_temperature_initial_layer", "hot_plate_temp", "hot_plate_temp_initial_layer",
+    "pressure_advance", "fan_min_speed", "fan_max_speed", "overhang_fan_speed", "close_fan_the_first_x_layers", "fan_cooling_layer_time",
+    "slow_down_layer_time", "slow_down_min_speed",
+]

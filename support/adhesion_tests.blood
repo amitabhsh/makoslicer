@@ -1,0 +1,118 @@
+/// Brim, skirt and raft, measured.
+namespace support
+
+/// How near and how far the points and middles of `paths` come to `area`, in micrometres.
+priv fn reach(paths: [path.Path], area: geom.Polys) -> (f64, f64) {
+    let (near, far): (f64, f64) = (std.f64.MAX, 0.0)
+    for p in paths {
+        for i in 0..p.pts.len() {
+            let (a, b) = (p.pts[i], p.pts[(i + 1) % p.pts.len()])
+            for at in [a, geom.pt((a.x + b.x) / 2, (a.y + b.y) / 2)] {
+                let d = std.f64.MAX
+                for l in area.loops {
+                    for k in 0..l.pts.len() { d = d.min(geom.dist_to(l.pts[k], l.pts[(k + 1) % l.pts.len()], at)) }
+                }
+                near = near.min(d)
+                far = far.max(d)
+            }
+        }
+    }
+    (near, far)
+}
+
+priv fn brimmed(kind: conf.Brim) -> conf.Settings {
+    let s = conf.Settings.default()
+    s.brim_type = kind
+    s
+}
+
+test "a brim has its width and keeps its gap" {
+    let part = rect(0.0, 0.0, 10.0, 10.0)
+    let s = brimmed(.Outer)
+    let loops = support.brim(part, s)
+    // 5 mm in lines that are 457 µm apart.
+    assert loops.len() == 11
+    let (near, far) = reach(loops, part)
+    assert near > 340.0 && near < 360.0
+    assert (far + 250.0 - 100.0 - 5000.0).abs() < 100.0
+    assert loops[0].length() > loops[10].length()
+    for p in loops { assert p.role == .Brim && p.closed }
+}
+
+test "inner brim goes into holes and outer brim stays out" {
+    let ring = geom.diff(rect(0.0, 0.0, 30.0, 30.0), rect(5.0, 5.0, 25.0, 25.0))
+    let outer = support.brim(ring, brimmed(.Outer))
+    let inner = support.brim(ring, brimmed(.Inner))
+    let both = support.brim(ring, brimmed(.OuterAndInner))
+    assert outer.len() == 11 && inner.len() == 11 && both.len() == 22
+    for p in inner { for q in p.pts { assert q.x > 5000 && q.x < 25000 && q.y > 5000 && q.y < 25000 } }
+    for p in outer { for q in p.pts { assert q.x < 0 || q.x > 30000 || q.y < 0 || q.y > 30000 } }
+    assert inner[0].length() < inner[10].length()
+}
+
+test "ears sit on sharp corners only" {
+    let part = rect(0.0, 0.0, 20.0, 20.0)
+    let s = brimmed(.Ears)
+    let loops = support.brim(part, s)
+    assert !loops.is_empty()
+    let (near, far) = reach(loops, part)
+    assert near > 300.0 && far < 5000.0
+    for p in loops { for q in p.pts { assert (q.x < 6000 || q.x > 14000) && (q.y < 6000 || q.y > 14000) } }
+    assert support.brim(round_area(10.0), s).is_empty()
+}
+
+test "an automatic brim is for small or thin parts" {
+    let s = brimmed(.Auto)
+    assert support.brim(rect(0.0, 0.0, 60.0, 60.0), s).is_empty()
+    assert support.brim(rect(0.0, 0.0, 8.0, 8.0), s).len() == 11
+    assert support.brim(rect(0.0, 0.0, 80.0, 3.0), s).len() == 11
+    // Next to a large part, the brim of a small one stops short of it.
+    let both = geom.union(rect(0.0, 0.0, 8.0, 8.0), rect(10.0, -20.0, 60.0, 30.0))
+    let cut = support.brim(both, s)
+    assert !cut.is_empty()
+    for p in cut { for q in p.pts { assert q.x <= 9910 } }
+}
+
+test "no brim and no skirt unless asked" {
+    let part = rect(0.0, 0.0, 10.0, 10.0)
+    let s = conf.Settings.default()
+    assert support.brim(part, brimmed(.None)).is_empty()
+    assert support.skirt(part, s).is_empty()
+    assert support.raft(part, s).is_empty()
+    assert support.brim(geom.Polys.none(), brimmed(.Outer)).is_empty()
+}
+
+test "the skirt loops go around everything at its distance" {
+    let parts = geom.union(rect(0.0, 0.0, 10.0, 10.0), rect(30.0, 0.0, 40.0, 10.0))
+    let s = conf.Settings.default()
+    s.skirt_loops = 3
+    let loops = support.skirt(parts, s)
+    assert loops.len() == 3
+    for p in loops { assert p.role == .Skirt && p.closed }
+    let around = rect(0.0, 0.0, 40.0, 10.0)
+    let (near, far) = reach([loops[2].clone()], around)
+    assert near > 2240.0 && far < 2260.0
+    assert loops[0].length() > loops[2].length()
+}
+
+test "a raft is a coarse base and denser layers, wider than the part" {
+    let part = rect(0.0, 0.0, 10.0, 10.0)
+    let s = conf.Settings.default()
+    s.raft_layers = 3
+    let layers = support.raft(part, s)
+    assert layers.len() == 3
+    assert layers[0].slab.bottom == 0 && layers[2].slab.top == 600
+    assert layers[1].slab.bottom == layers[0].slab.top
+    let (coarse, fine): (f64, f64) = (0.0, 0.0)
+    for p in layers[0].paths { coarse += p.length() }
+    for p in layers[1].paths { fine += p.length() }
+    assert fine > coarse * 1.5
+    // 1.5 mm wider on every side, with round corners.
+    assert layers[2].outline.area_mm2() > 166.0 && layers[2].outline.area_mm2() < 168.0
+    for l in layers {
+        for p in l.paths {
+            assert p.role == .Raft
+            for q in p.pts { assert q.x >= -1500 && q.x <= 11500 && q.y >= -1500 && q.y <= 11500 }
+        }
+    }
+}

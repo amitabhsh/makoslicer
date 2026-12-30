@@ -1,0 +1,165 @@
+/// Patterns made of curves or bent lines, and rings.
+namespace infill
+
+/// How far, in micrometres, a chord may lie from the curve that it stands for.
+priv const CHORD: f64 = 50.0
+
+/// The box of the area in the turned frame: lowest and highest `u`, then `v`.
+priv fn turned_box(area: geom.Polys, f: Frame) -> (f64, f64, f64, f64) {
+    let (u0, u1, v0, v1) = (std.f64.MAX, -std.f64.MAX, std.f64.MAX, -std.f64.MAX)
+    for l in area.loops {
+        for p in l.pts {
+            let (u, v) = (along(f, p), across(f, p))
+            u0 = u0.min(u)
+            u1 = u1.max(u)
+            v0 = v0.min(v)
+            v1 = v1.max(v)
+        }
+    }
+    (u0, u1, v0, v1)
+}
+
+/// Zigzag lines that make hexagons: flat for one side, up, flat, down. Neighbouring lines mirror
+/// each other and their flat sides touch.
+priv fn honeycomb_fill(area: geom.Polys, angle: f64, spacing: f64, pitch: f64) -> Vec<geom.Line> {
+    // A line is 4/3 as long as its way, and there is one line in every `rise + spacing`.
+    let rise = 4.0 / 3.0 * pitch - spacing
+    let side = 2.0 * rise / std.f64.sqrt(3.0)
+    let period = 3.0 * side
+    let step = rise + spacing
+    let f = frame(angle)
+    let (u0, u1, v0, v1) = turned_box(area, f)
+    let clip = clipper(area)
+    let out: Vec<geom.Line> = []
+    let pts: Vec<geom.Pt> = []
+    for k in (v0 / step).floor().to_i64() - 1..=(v1 / step).ceil().to_i64() {
+        let base = k.to_f64() * step
+        let (low, high) = if k % 2 == 0 { (base, base + rise) } else { (base + rise, base) }
+        for j in (u0 / period).floor().to_i64() - 1..=(u1 / period).ceil().to_i64() {
+            let u = j.to_f64() * period
+            pts.push(unturn(f, u, low))
+            pts.push(unturn(f, u + side, low))
+            pts.push(unturn(f, u + 1.5 * side, high))
+            pts.push(unturn(f, u + 2.5 * side, high))
+        }
+        clip_path(clip, mut pts, mut out)
+    }
+    out
+}
+
+/// Blocks of layers with lines one way, then blocks with lines the other way. Near the change the
+/// lines bend into zigzags that fit both ways, so that each block rests on the one below.
+priv fn crosshatch_fill(area: geom.Polys, z: i64, angle: f64, pitch: f64) -> Vec<geom.Line> {
+    // Two blocks make a period in height, each as high as two line distances.
+    let at = z.to_f64() / (4.0 * pitch)
+    let blocks = 2.0 * (at - at.floor())
+    let in_block = blocks - blocks.floor()
+    let slope = (1.0 - in_block.min(1.0 - in_block) / 0.2).max(0.0)
+    // Bent lines are longer, so they lie farther apart.
+    let gap = pitch * std.f64.sqrt(1.0 + slope * slope)
+    let swing = slope * gap / 2.0
+    let f = frame(if blocks < 1.0 { angle } else { angle + std.f64.PI / 2.0 })
+    let (u0, u1, v0, v1) = turned_box(area, f)
+    let clip = clipper(area)
+    let out: Vec<geom.Line> = []
+    let pts: Vec<geom.Pt> = []
+    for k in (v0 / gap).floor().to_i64() - 1..=(v1 / gap).ceil().to_i64() {
+        let base = (k.to_f64() + 0.5) * gap
+        let flip = if k % 2 == 0 { swing } else { -swing }
+        let (first, last) = ((u0 / gap).floor().to_i64() - 1, (u1 / gap).ceil().to_i64() + 1)
+        if swing < 1.0 {
+            pts.push(unturn(f, first.to_f64() * gap, base))
+            pts.push(unturn(f, last.to_f64() * gap, base))
+        } else {
+            for j in first..=last { pts.push(unturn(f, j.to_f64() * gap, if j % 2 == 0 { base - flip } else { base + flip })) }
+        }
+        clip_path(clip, mut pts, mut out)
+    }
+    out
+}
+
+/// A walk along the Hilbert curve that skips the squares away from the area.
+priv struct Walk { pitch: f64, box: geom.Box, clip: Clipper, pts: Vec<geom.Pt>, out: Vec<geom.Line> }
+
+/// Visits the square of cells with corner (`x`, `y`) whose sides are (`ax`, `ay`) and (`bx`, `by`).
+priv fn visit(mut w: Walk, x: i64, y: i64, ax: i64, ay: i64, bx: i64, by: i64) {
+    let (x0, x1) = (x + std.num.min(ax, 0) + std.num.min(bx, 0), x + std.num.max(ax, 0) + std.num.max(bx, 0))
+    let (y0, y1) = (y + std.num.min(ay, 0) + std.num.min(by, 0), y + std.num.max(ay, 0) + std.num.max(by, 0))
+    // Keep two cells around the box, so that every piece starts outside the area.
+    let margin = 2.0 * w.pitch
+    if x1.to_f64() * w.pitch < w.box.min.x.to_f64() - margin || x0.to_f64() * w.pitch > w.box.max.x.to_f64() + margin
+        || y1.to_f64() * w.pitch < w.box.min.y.to_f64() - margin || y0.to_f64() * w.pitch > w.box.max.y.to_f64() + margin {
+        clip_path(w.clip, mut w.pts, mut w.out)
+        return
+    }
+    let size = (ax + ay).abs()
+    if size == 1 {
+        let cx = (2 * x + ax + bx).to_f64() / 2.0
+        let cy = (2 * y + ay + by).to_f64() / 2.0
+        w.pts.push(geom.pt((cx * w.pitch).round().to_i64(), (cy * w.pitch).round().to_i64()))
+        return
+    }
+    let (hax, hay, hbx, hby) = (ax / 2, ay / 2, bx / 2, by / 2)
+    visit(mut w, x, y, hbx, hby, hax, hay)
+    visit(mut w, x + hax, y + hay, hax, hay, hbx, hby)
+    visit(mut w, x + hax + hbx, y + hay + hby, hax, hay, hbx, hby)
+    visit(mut w, x + hax + bx, y + hay + by, -hbx, -hby, -hax, -hay)
+}
+
+/// A Hilbert curve whose cells are one line distance wide. The curve covers a fixed square around
+/// the origin, so it is the same on every layer.
+priv fn hilbert_fill(area: geom.Polys, pitch: f64) -> Vec<geom.Line> {
+    let box = geom.bounds(area)
+    let far = std.num.max(std.num.max(box.min.x.abs(), box.max.x.abs()), std.num.max(box.min.y.abs(), box.max.y.abs()))
+    let half: i64 = 1
+    while half.to_f64() * pitch <= far.to_f64() + 2.0 * pitch { half *= 2 }
+    let w = Walk { pitch, box, clip: clipper(area), pts: [], out: [] }
+    visit(mut w, -half, -half, 2 * half, 0, 0, 2 * half)
+    clip_path(w.clip, mut w.pts, mut w.out)
+    w.out.clone()
+}
+
+/// A spiral around the origin whose turns are `pitch` apart.
+priv fn spiral_fill(area: geom.Polys, pitch: f64) -> Vec<geom.Line> {
+    let box = geom.bounds(area)
+    let near_x = std.num.max(std.num.max(box.min.x, -box.max.x), 0).to_f64()
+    let near_y = std.num.max(std.num.max(box.min.y, -box.max.y), 0).to_f64()
+    let far_x = std.num.max(box.min.x.abs(), box.max.x.abs()).to_f64()
+    let far_y = std.num.max(box.min.y.abs(), box.max.y.abs()).to_f64()
+    let near = std.f64.sqrt(near_x * near_x + near_y * near_y)
+    let far = std.f64.sqrt(far_x * far_x + far_y * far_y)
+    let turn = 2.0 * std.f64.PI
+    let grow = pitch / turn
+    let angle = turn * (near / pitch - 1.0).floor().max(0.0)
+    let pts: Vec<geom.Pt> = []
+    while grow * angle <= far + pitch {
+        let r = grow * angle
+        let (s, c) = std.f64.sin_cos(angle)
+        pts.push(geom.pt((r * c).round().to_i64(), (r * s).round().to_i64()))
+        let step = if r > CHORD { 2.0 * std.f64.acos(1.0 - CHORD / r) } else { 0.5 }
+        angle += step.min(0.5)
+    }
+    let out: Vec<geom.Line> = []
+    clip_path(clipper(area), mut pts, mut out)
+    out
+}
+
+/// Rings that follow the outlines, the first half a line distance inside, then inward.
+priv fn concentric_fill(area: geom.Polys, pitch: f64) -> Vec<geom.Line> {
+    let out: Vec<geom.Line> = []
+    let step = std.num.max(pitch.round().to_i64(), 1)
+    let cur = geom.offset(area, -std.num.max(step / 2, 1), geom.MITER)
+    // Every turn shrinks the area, so this ends; the count bounds it in any case.
+    let box = geom.bounds(area)
+    let most = (std.num.min(box.max.x - box.min.x, box.max.y - box.min.y) / step).to_u64() + 2
+    for _ in 0..most {
+        if cur.is_empty() { break }
+        for l in cur.loops {
+            let pts = l.pts.clone()
+            pts.push(l.pts[0])
+            out.push(geom.Line { pts })
+        }
+        cur = geom.offset(cur, -step, geom.MITER)
+    }
+    out
+}

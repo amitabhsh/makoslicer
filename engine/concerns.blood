@@ -1,0 +1,33 @@
+/// What may go wrong with a print, in plain words.
+namespace engine
+
+pub fn engine.concerns(e: engine.Session, s: conf.Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in e.repaired { out.push("$name was not a closed shape and has been repaired. Look at its layers before you print.") }
+    if !s.enable_support && s.raft_layers == 0 {
+        if first_in_the_air(e.plate) is .Some(i) { out.push("Something starts in the air ${mm(e.slabs[i].bottom)} mm above the bed. Turn on supports or turn the model.") }
+    }
+    if e.no_skirt { out.push("The skirt was left out, because it does not fit on the bed.") }
+    let foot = e.plate[0].area_mm2()
+    let tall = e.slabs[e.slabs.len() - 1].top.to_f64() / 1000.0
+    if foot < 100.0 && tall > 20.0 && s.brim_type is .None && s.raft_layers == 0 { out.push("Only ${foot.round().to_u64()} mm² touch the bed under ${tall.round().to_u64()} mm of height. A brim will help it stay.") }
+    out
+}
+
+/// Whole and tenths of a millimetre.
+priv fn mm(um: i64) -> str { "${um / 1000}.${um % 1000 / 100}" }
+
+/// The first layer with a part that has nothing below it.
+priv fn first_in_the_air(plate: [geom.Polys]) -> Option<u64> {
+    for i in 1..plate.len() {
+        if plate[i] == plate[i - 1] || plate[i].is_empty() { continue }
+        let below = geom.Strips.new(plate[i - 1])
+        for l in plate[i].loops {
+            if l.area2() <= 0 { continue }
+            let held = for p in l.pts { if below.contains(p) { break true } } else { false }
+            // A part may also stand on something smaller than itself.
+            if !held && geom.intersect(geom.Polys { loops: [l.clone()] }, plate[i - 1]).is_empty() { return .Some(i) }
+        }
+    }
+    .None
+}

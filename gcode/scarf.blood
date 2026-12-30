@@ -1,0 +1,91 @@
+/// Scarf seams: a loop starts as a ramp and ends on top of that ramp, so that no step shows.
+namespace gcode
+
+/// The line that a path is really printed along.
+priv struct Line {
+    pts: Vec<geom.Pt>
+    widths: Vec<i64>
+    /// Height of each point as a share of the layer, from its bottom. Empty when all are at the top.
+    rise: Vec<f64>
+    /// How much each segment extrudes against a normal one. Empty when all are normal.
+    share: Vec<f64>
+}
+
+priv fn scarfed(l: path.Layer, i: u64, p: path.Path, s: conf.Settings) -> bool {
+    if s.seam_slope_type == .None || s.spiral_mode || i == 0 || !is_loop(p) || p.overhang > 0.0 { return false }
+    if p.role != .OuterWall && !(p.role == .InnerWall && s.seam_slope_type == .All) { return false }
+    let ramp = s.seam_slope_min_length
+    ramp > 0.0 && s.seam_slope_start_height < 1.0 && p.length() >= 2000.0 * ramp
+}
+
+/// The line of path `p` on layer `i`: with a scarf, or else as `tool_line` gives it.
+priv fn line_of(l: path.Layer, i: u64, p: path.Path, s: conf.Settings) -> Line {
+    if scarfed(l, i, p, s) { return scarf_line(p, s) }
+    let (pts, widths) = tool_line(p, if is_vase(l, i, s) { 0.0 } else { seam_gap_of(s) })
+    Line { pts, widths, rise: [], share: [] }
+}
+
+/// A point of a loop and how far along the loop it is, in micrometres.
+@derive(Copy)
+priv struct Along { at: geom.Pt, far: f64, width: i64 }
+
+/// The loop from its start back to its start, with points added where the ramp is divided into
+/// steps and where it ends.
+priv fn divided(p: path.Path, ramp: f64, steps: u64) -> Vec<Along> {
+    let n = p.pts.len()
+    let step = ramp / steps.to_f64()
+    let even = p.widths.len() != n
+    let out: Vec<Along> = [Along { at: p.pts[0], far: 0.0, width: if even { p.width } else { p.widths[0] } }]
+    let done = 0.0
+    let next: u64 = 1
+    for k in 0..n {
+        let (a, b) = (p.pts[k], p.pts[(k + 1) % n])
+        let d = geom.dist(a, b)
+        if d <= 0.0 { continue }
+        let (wa, wb) = if even { (p.width, p.width) } else { (p.widths[k], p.widths[(k + 1) % n]) }
+        while next <= steps && step * next.to_f64() < done + d - 1.0 {
+            let t = ((step * next.to_f64() - done) / d).max(0.0)
+            let q = geom.pt(a.x + ((b.x - a.x).to_f64() * t).round().to_i64(), a.y + ((b.y - a.y).to_f64() * t).round().to_i64())
+            out.push(Along { at: q, far: step * next.to_f64(), width: wa + ((wb - wa).to_f64() * t).round().to_i64() })
+            next += 1
+        }
+        done += d
+        out.push(Along { at: b, far: done, width: wb })
+        // A corner can fall right on the end of a step.
+        while next <= steps && step * next.to_f64() <= done + 1.0 { next += 1 }
+    }
+    out
+}
+
+/// The height, as a share of the layer, a share `t` of the way along a ramp that starts at `low`.
+priv fn height_at(low: f64, t: f64) -> f64 { low + (1.0 - low) * t.max(0.0).min(1.0) }
+
+/// Ramp up over the first stretch, the rest of the loop, then the first stretch again with the
+/// flow fading out. Where the two meet they add up to one normal line.
+priv fn scarf_line(p: path.Path, s: conf.Settings) -> Line {
+    let ramp = s.seam_slope_min_length * 1000.0
+    let low = s.seam_slope_start_height.max(0.0)
+    let steps = std.num.clamp(s.seam_slope_steps, 1, 1000)
+    let loop_pts = divided(p, ramp, steps)
+    let line = Line { pts: [], widths: [], rise: [], share: [] }
+    for k in 0..loop_pts.len() {
+        let q = loop_pts[k]
+        line.pts.push(q.at)
+        line.widths.push(q.width)
+        line.rise.push(height_at(low, q.far / ramp))
+        if k > 0 {
+            let mid = (loop_pts[k - 1].far + q.far) / 2.0
+            line.share.push(if mid < ramp { height_at(low, mid / ramp) } else { 1.0 })
+        }
+    }
+    for k in 1..loop_pts.len() {
+        let q = loop_pts[k]
+        let mid = (loop_pts[k - 1].far + q.far) / 2.0
+        if mid >= ramp { break }
+        line.pts.push(q.at)
+        line.widths.push(q.width)
+        line.rise.push(1.0)
+        line.share.push(1.0 - height_at(low, mid / ramp))
+    }
+    line
+}

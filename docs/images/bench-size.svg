@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="530" viewBox="0 0 820 530" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title id="title">Time as the model grows</title>
+<desc id="desc">MakoSlicer against OrcaSlicer 2.5.5 on the same bumpy ball, both axes logarithmic. 10200 triangles 0.144 s against 3.41 s; 30276 triangles 0.144 s against 2.43 s; 100488 triangles 0.164 s against 2.81 s; 301400 triangles 0.185 s against 3.10 s; 1002000 triangles 0.332 s against 5.23 s; 3003288 triangles 0.856 s against 18.9 s.</desc>
+<rect x="0.5" y="0.5" width="819" height="529" rx="10" fill="#ffffff" stroke="#d0d0d0"/>
+<text x="24" y="34" font-size="18" fill="#191919" text-anchor="start" font-weight="600">Time as the model grows</text>
+<text x="24" y="56" font-size="13" fill="#555555" text-anchor="start" font-weight="400">The same bumpy ball with more and more triangles. Lower is better.</text>
+<rect x="24" y="75" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="42" y="86" font-size="13" fill="#191919" text-anchor="start" font-weight="400">MakoSlicer</text>
+<rect x="140" y="75" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="158" y="86" font-size="13" fill="#191919" text-anchor="start" font-weight="400">OrcaSlicer 2.5.5</text>
+<line x1="88" y1="406.86" x2="768" y2="406.86" stroke="#e7e7e7"/>
+<text x="78" y="410.86" font-size="12" fill="#555555" text-anchor="end" font-weight="400">0.1 s</text>
+<line x1="88" y1="352.79" x2="768" y2="352.79" stroke="#e7e7e7"/>
+<text x="78" y="356.79" font-size="12" fill="#555555" text-anchor="end" font-weight="400">0.3 s</text>
+<line x1="88" y1="293.54" x2="768" y2="293.54" stroke="#e7e7e7"/>
+<text x="78" y="297.54" font-size="12" fill="#555555" text-anchor="end" font-weight="400">1 s</text>
+<line x1="88" y1="239.48" x2="768" y2="239.48" stroke="#e7e7e7"/>
+<text x="78" y="243.48" font-size="12" fill="#555555" text-anchor="end" font-weight="400">3 s</text>
+<line x1="88" y1="180.22" x2="768" y2="180.22" stroke="#e7e7e7"/>
+<text x="78" y="184.22" font-size="12" fill="#555555" text-anchor="end" font-weight="400">10 s</text>
+<line x1="88" y1="126.16" x2="768" y2="126.16" stroke="#e7e7e7"/>
+<text x="78" y="130.16" font-size="12" fill="#555555" text-anchor="end" font-weight="400">30 s</text>
+<line x1="112.42" y1="432" x2="112.42" y2="437" stroke="#999999"/>
+<text x="112.42" y="452" font-size="12" fill="#555555" text-anchor="middle" font-weight="400">10k</text>
+<line x1="232.63" y1="432" x2="232.63" y2="437" stroke="#999999"/>
+<text x="232.63" y="452" font-size="12" fill="#555555" text-anchor="middle" font-weight="400">30k</text>
+<line x1="364.36" y1="432" x2="364.36" y2="437" stroke="#999999"/>
+<text x="364.36" y="452" font-size="12" fill="#555555" text-anchor="middle" font-weight="400">100k</text>
+<line x1="484.57" y1="432" x2="484.57" y2="437" stroke="#999999"/>
+<text x="484.57" y="452" font-size="12" fill="#555555" text-anchor="middle" font-weight="400">300k</text>
+<line x1="616.31" y1="432" x2="616.31" y2="437" stroke="#999999"/>
+<text x="616.31" y="452" font-size="12" fill="#555555" text-anchor="middle" font-weight="400">1M</text>
+<line x1="736.52" y1="432" x2="736.52" y2="437" stroke="#999999"/>
+<text x="736.52" y="452" font-size="12" fill="#555555" text-anchor="middle" font-weight="400">3M</text>
+<line x1="88" y1="432" x2="768" y2="432" stroke="#999999"/>
+<text x="428" y="472" font-size="12" fill="#555555" text-anchor="middle" font-weight="400">Triangles in the model (log scale)</text>
+<text transform="translate(26 272) rotate(-90)" font-size="12" fill="#555555" text-anchor="middle">Seconds to G-code (log scale)</text>
+<polyline points="114.58,233.22 233.63,249.89 364.90,242.71 485.08,237.85 616.53,212.17 736.64,148.93" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="114.58" cy="233.22" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="114.58" y="222.22" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">3.41 s</text>
+<circle cx="233.63" cy="249.89" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="233.63" y="238.89" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">2.43 s</text>
+<circle cx="364.90" cy="242.71" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="364.9" y="231.71" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">2.81 s</text>
+<circle cx="485.08" cy="237.85" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="485.08" y="226.85" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">3.10 s</text>
+<circle cx="616.53" cy="212.17" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="616.53" y="201.17" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">5.23 s</text>
+<circle cx="736.64" cy="148.93" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="736.64" y="137.93" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">18.9 s</text>
+<polyline points="114.58,389.01 233.63,389.05 364.90,382.58 485.08,376.72 616.53,347.84 736.64,301.20" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="114.58" cy="389.01" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="114.58" y="410.01" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">0.144 s</text>
+<circle cx="233.63" cy="389.05" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="233.63" y="410.05" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">0.144 s</text>
+<circle cx="364.90" cy="382.58" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="364.9" y="403.58" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">0.164 s</text>
+<circle cx="485.08" cy="376.72" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="485.08" y="397.72" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">0.185 s</text>
+<circle cx="616.53" cy="347.84" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="616.53" y="368.84" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">0.332 s</text>
+<circle cx="736.64" cy="301.20" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="736.64" y="322.2" font-size="12" fill="#191919" text-anchor="middle" font-weight="400">0.856 s</text>
+<text x="24" y="498" font-size="12" fill="#555555" text-anchor="start" font-weight="400">Median of 5 runs; the largest ball has 2. Whole run, from program start to finished G-code.</text>
+<text x="24" y="516" font-size="12" fill="#555555" text-anchor="start" font-weight="400">Linux VM (arm64, 4 cores, 4 GB) on an Apple silicon Mac. OrcaSlicer 2.5.5. 29 December 2026.</text>
+</svg>

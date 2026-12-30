@@ -1,0 +1,455 @@
+/// Turning the paths of one layer into moves: travel, retraction and extrusion.
+namespace gcode
+
+/// What a layer starts from, known without emitting the layers before it.
+priv struct Before {
+    /// The last printed layer and path, when something was printed.
+    layer: u64
+    path: u64
+    some: bool
+    /// Millimetres that each tool has pulled back: what it was left with when another took over.
+    held: Vec<f64>
+}
+
+/// The nozzle and what has been done to the filament while a layer is emitted.
+priv struct Head {
+    x: i64
+    y: i64
+    z: i64
+    tool: u8
+    /// The way back along the line just printed, starting at the nozzle. Empty when none.
+    trail: Vec<geom.Pt>
+    /// Millimetres that each tool has pulled back and not yet pushed out again.
+    held: Vec<f64>
+    object: u32
+    in_object: bool
+    moves: Vec<Mv>
+}
+
+priv fn printable(l: path.Layer, p: path.Path) -> bool {
+    let height = if p.height > 0 { p.height } else { l.slab.height() }
+    if p.pts.len() < 2 || p.width <= 0 || height <= 0 { return false }
+    for i in 1..p.pts.len() { if p.pts[i] != p.pts[0] { return true } }
+    false
+}
+
+/// How far layer `l` pulls the filament back.
+priv fn retraction_of(l: path.Layer, s: conf.Settings) -> f64 {
+    if l.retraction >= 0.0 { l.retraction } else { s.retraction_length }
+}
+
+priv fn is_loop(p: path.Path) -> bool { p.closed && p.pts.len() > 2 }
+
+/// The line that is really extruded: a loop goes back to its start, less the seam gap. Gives the
+/// points and, when the path has them, their widths.
+priv fn tool_line(p: path.Path, gap: f64) -> (Vec<geom.Pt>, Vec<i64>) {
+    let pts = p.pts.clone()
+    let widths: Vec<i64> = if p.widths.len() == p.pts.len() { p.widths.clone() } else { [] }
+    if !is_loop(p) { return (pts, widths) }
+    pts.push(p.pts[0])
+    if !widths.is_empty() { widths.push(p.widths[0]) }
+    let left = gap * 1000.0
+    while left > 0.0 && pts.len() > 2 {
+        let n = pts.len()
+        let (a, b) = (pts[n - 2], pts[n - 1])
+        let d = geom.dist(a, b)
+        if d <= left {
+            left -= d
+            pts.truncate(n - 1)
+            if !widths.is_empty() { widths.truncate(n - 1) }
+        } else {
+            let t = (d - left) / d
+            pts[n - 1] = geom.pt(a.x + ((b.x - a.x).to_f64() * t).round().to_i64(), a.y + ((b.y - a.y).to_f64() * t).round().to_i64())
+            left = 0.0
+        }
+    }
+    (pts, widths)
+}
+
+priv fn seam_gap_of(s: conf.Settings) -> f64 { if s.spiral_mode { 0.0 } else { s.seam_gap.max(0.0) } }
+
+/// What layer `i` of the plan needs that does not change while it is emitted.
+priv struct Room {
+    index: u64
+    top: i64
+    height: i64
+    /// Every move rises along one wall (vase printing).
+    spiral: bool
+    retraction: f64
+    inside: geom.Strips
+    has_outline: bool
+    comb: geom.Polys
+    comb_strips: geom.Strips
+}
+
+/// Whether layer `i` is printed as a vase: above the bottom shells, with one wall and nothing else.
+priv fn is_vase(l: path.Layer, i: u64, s: conf.Settings) -> bool {
+    if !s.spiral_mode || i < s.bottom_shell_layers { return false }
+    let walls: u64 = 0
+    let others = false
+    for p in l.paths {
+        if !printable(l, p) { continue }
+        if is_loop(p) && p.role == .OuterWall { walls += 1 } else { others = true }
+    }
+    walls == 1 && !others
+}
+
+priv fn room_of(l: path.Layer, i: u64, s: conf.Settings) -> Room {
+    let comb = if s.reduce_crossing_wall {
+        geom.offset(l.outline, 0 - conf.um(s.nozzle_diameter * 0.25), geom.MITER)
+    } else {
+        geom.Polys.none()
+    }
+    Room {
+        index: i, top: l.slab.top, height: l.slab.height(),
+        spiral: is_vase(l, i, s), retraction: retraction_of(l, s),
+        inside: geom.Strips.new(l.outline), has_outline: !l.outline.is_empty(),
+        comb_strips: geom.Strips.new(comb), comb
+    }
+}
+
+priv fn is_infill(r: path.Role) -> bool {
+    r == .SparseFill || r == .SolidFill || r == .TopSurface || r == .BottomSurface || r == .Ironing
+}
+
+priv fn unit(dx: f64, dy: f64) -> (f64, f64) {
+    let d = (dx * dx + dy * dy).sqrt()
+    if d == 0.0 { (0.0, 0.0) } else { (dx / d, dy / d) }
+}
+
+/// A straight move in the plane, possibly changing height, filled in with length and direction.
+priv fn line_move(h: Head, kind: Kind, to: geom.Pt, z: i64, v: f64, a: f64) -> Mv {
+    let (dx, dy) = ((to.x - h.x).to_f64(), (to.y - h.y).to_f64())
+    let dz = if z >= 0 && h.z >= 0 { (z - h.z).to_f64() } else { 0.0 }
+    let flat = (dx * dx + dy * dy).sqrt()
+    let by = if flat > 0.0 { 1.0 / flat } else { 0.0 }
+    let (ux, uy) = (dx * by, dy * by)
+    let len = if dz == 0.0 { flat / 1000.0 } else { (flat * flat + dz * dz).sqrt() / 1000.0 }
+    Mv { kind, x: to.x, y: to.y, z, len, ux, uy, wx: ux, wy: uy, v, a }
+}
+
+priv fn go(mut h: Head, move m: Mv) {
+    h.x = m.x
+    h.y = m.y
+    if m.z >= 0 { h.z = m.z }
+    h.moves.push(m)
+}
+
+priv fn go_z(mut h: Head, z: i64, s: conf.Settings) {
+    if z == h.z { return }
+    let len = if h.z >= 0 { std.num.max(z - h.z, h.z - z).to_f64() / 1000.0 } else { z.to_f64() / 1000.0 }
+    let v = s.travel_speed.min(s.machine_max_speed_z).max(1.0)
+    h.moves.push(Mv { kind: .ZOnly, x: h.x, y: h.y, z, len, v, a: s.machine_max_acceleration_z.max(1.0) })
+    h.z = z
+}
+
+priv fn move_filament(mut h: Head, e: f64, speed: f64, s: conf.Settings) {
+    let v = speed.min(s.machine_max_speed_e).max(1.0)
+    h.moves.push(Mv { kind: .Filament, x: h.x, y: h.y, e, len: e.abs(), v, a: s.machine_max_acceleration_e.max(1.0) })
+}
+
+/// Pulls the filament back, part of it while wiping back over the line just printed.
+priv fn retract(mut h: Head, total: f64, s: conf.Settings) {
+    let tool = h.tool.to_u64()
+    if h.held[tool] > 0.0 || total <= 0.0 { return }
+    h.held[tool] = total
+    let left = total
+    if s.wipe && s.wipe_distance > 0.0 && h.trail.len() >= 2 {
+        // Slow enough that the filament does not have to move faster than it may.
+        let v = (s.retraction_speed * s.wipe_distance / total).min(s.travel_speed).max(1.0)
+        let room = s.wipe_distance * 1000.0
+        for k in 1..h.trail.len() {
+            let from = h.trail[k - 1]
+            let to = h.trail[k]
+            let d = geom.dist(from, to)
+            if d <= 0.0 { continue }
+            let t = (room / d).min(1.0)
+            let q = geom.pt(from.x + ((to.x - from.x).to_f64() * t).round().to_i64(), from.y + ((to.y - from.y).to_f64() * t).round().to_i64())
+            let part = (total * d * t / (s.wipe_distance * 1000.0)).min(left)
+            let m = line_move(h, .Wipe, q, -1, v, limited_accel(s, s.default_acceleration))
+            go(mut h, move Mv { e: 0.0 - part, ..m })
+            left -= part
+            room -= d * t
+            if room <= 0.5 { break }
+        }
+        h.trail.clear()
+    }
+    if left > 0.000001 { move_filament(mut h, 0.0 - left, s.retraction_speed, s) }
+}
+
+priv fn unretract(mut h: Head, s: conf.Settings) {
+    let tool = h.tool.to_u64()
+    let held = h.held[tool]
+    if held <= 0.0 { return }
+    h.held[tool] = 0.0
+    move_filament(mut h, held + s.retract_restart_extra, s.deretraction_speed, s)
+}
+
+priv fn travel_to(mut h: Head, q: geom.Pt, z: i64, s: conf.Settings) {
+    let m = line_move(h, .Travel, q, z, s.travel_speed.max(1.0), limited_accel(s, s.travel_acceleration))
+    go(mut h, move m)
+}
+
+/// Goes up by the z hop on the way of a travel, in the chosen manner. Gives the height travelled at.
+priv fn lift(mut h: Head, to: geom.Pt, z: i64, s: conf.Settings) -> i64 {
+    let hop = conf.um(s.z_hop)
+    let high = std.num.max(h.z, z) + hop
+    let here = geom.pt(h.x, h.y)
+    match s.z_hop_types {
+        .Normal => go_z(mut h, high, s),
+        .Slope => {
+            // Rises over ten times its height, or the whole way when that is shorter.
+            let d = geom.dist(here, to)
+            let t = if d > 0.0 { (hop.to_f64() * 10.0 / d).min(1.0) } else { 0.0 }
+            if t > 0.0 {
+                let p = geom.pt(here.x + ((to.x - here.x).to_f64() * t).round().to_i64(), here.y + ((to.y - here.y).to_f64() * t).round().to_i64())
+                travel_to(mut h, p, high, s)
+            } else {
+                go_z(mut h, high, s)
+            }
+        }
+        .Spiral => {
+            // One turn that climbs at about 3 degrees, towards the target side.
+            let r = std.num.clamp((hop.to_f64() * 3.0).round().to_i64(), 200, 2000)
+            let (dx, dy) = unit((to.x - here.x).to_f64(), (to.y - here.y).to_f64())
+            let (i, j) = if dx == 0.0 && dy == 0.0 {
+                (r, r - r)
+            } else {
+                ((0.0 - dy * r.to_f64()).round().to_i64(), (dx * r.to_f64()).round().to_i64())
+            }
+            let len = 6.283185307179586 * r.to_f64() / 1000.0
+            let v = s.travel_speed.min(s.machine_max_speed_z * 20.0).max(1.0)
+            h.moves.push(Mv { kind: .Lift, x: h.x, y: h.y, z: high, i, j, len, v, a: limited_accel(s, s.travel_acceleration) })
+            h.z = high
+        }
+    }
+    high
+}
+
+/// Travel up to this long inside one part of the model needs no retraction, unless a line that
+/// shows comes next.
+const SHORT_TRAVEL: f64 = 10000.0
+
+priv fn shows(r: path.Role) -> bool { r == .OuterWall || r == .OverhangWall || r == .TopSurface }
+
+/// Gets the nozzle from where it is to the start of the next line. `must` asks for a retraction
+/// and z hop whatever the distance; after a tool change the filament stays as it is.
+priv fn travel(mut h: Head, room: Room, q: geom.Pt, z: i64, role: path.Role, must: bool, swapped: bool, s: conf.Settings) {
+    let here = geom.pt(h.x, h.y)
+    if h.z < 0 {
+        travel_to(mut h, q, -1, s)
+        go_z(mut h, z, s)
+        return
+    }
+    if here == q && !must {
+        go_z(mut h, z, s)
+        return
+    }
+    let d = geom.dist(here, q)
+    let far = d >= s.retraction_minimum_travel * 1000.0
+    let hidden = s.reduce_infill_retraction && is_infill(role)
+    let short = d < SHORT_TRAVEL && !shows(role)
+    let inside = false
+    let via: Vec<geom.Pt> = []
+    if room.has_outline && (!room.comb.is_empty() || (far && !must && (hidden || short))) {
+        let mid = geom.pt((here.x + q.x) / 2, (here.y + q.y) / 2)
+        inside = room.inside.contains(mid) && !room.inside.crosses(here, q)
+        if !inside && !room.comb.is_empty() && room.comb_strips.crosses(here, q) {
+            via = comb_route(room.comb, here, q)
+            inside = !via.is_empty()
+        }
+    }
+    let needs_retract = must || (far && !(inside && (hidden || (short && via.is_empty()))))
+    if needs_retract && !swapped { retract(mut h, room.retraction, s) }
+    let level = z
+    if needs_retract && s.z_hop > 0.0 {
+        level = lift(mut h, if via.is_empty() { q } else { via[0] }, z, s)
+    } else if z > h.z {
+        go_z(mut h, z, s)
+    } else {
+        level = h.z
+    }
+    for p in via { travel_to(mut h, p, level, s) }
+    if h.x != q.x || h.y != q.y { travel_to(mut h, q, level, s) }
+    go_z(mut h, z, s)
+}
+
+/// Extrudes along the line of path `p`.
+priv fn print_path(mut h: Head, room: Room, p: path.Path, line: Line, s: conf.Settings) {
+    let pts = line.pts.view_of()
+    let widths = line.widths.view_of()
+    let fil = filament(s, p.tool)
+    let first = room.index == 0
+    let height = if p.height > 0 { p.height } else { room.height }
+    let flow = p.flow * fil.filament_flow_ratio * s.print_flow_ratio * (if p.role == .Bridge || p.role == .InternalBridge { s.bridge_flow } else { 1.0 })
+    let area = 0.7853981633974483 * fil.filament_diameter * fil.filament_diameter
+    let per_area = if area > 0.0 { flow.max(0.0) / area } else { 0.0 }
+    let length = p.length()
+    let speed = path_speed(s, p, length, first)
+    let accel = path_accel(s, p.role, first)
+    let cold = p.role == .Bridge || p.role == .OverhangWall || (is_wall(p.role) && p.overhang >= 0.5)
+    let melt = fil.filament_max_volumetric_speed
+    let whole = 0.0
+    if room.spiral { for i in 1..pts.len() { whole += geom.dist(pts[i - 1], pts[i]) } }
+    let base_z = room.top - room.height
+    let done = 0.0
+    let tol = s.resolution * 1000.0
+    let arcs = s.enable_arc_fitting && !room.spiral && line.rise.is_empty()
+    let seg_width: i64 = -1
+    let section = 0.0
+    let v = speed
+    loop (i: u64 = 0) {
+        if i + 1 >= pts.len() { break }
+        let found: Option<Arc> = if arcs { find_arc(pts, widths, i, tol) } else { .None }
+        let j = if found is .Some(a) { a.to } else { i + 1 }
+        let straight = 0.0
+        let volume = 0.0
+        let width = p.width
+        for k in i..j {
+            width = if widths.is_empty() { p.width } else { std.num.max((widths[k] + widths[k + 1]) / 2, 0) }
+            if width != seg_width {
+                seg_width = width
+                section = path.section(width, height)
+                v = if melt > 0.0 && section * flow > 0.0 { speed.min(melt / (section * flow)).max(0.1) } else { speed }
+            }
+            let d = geom.dist(pts[k], pts[k + 1])
+            straight += d
+            volume += section * d / 1000.0 * (if line.share.is_empty() { 1.0 } else { line.share[k] })
+        }
+        let to = pts[j]
+        if to.x == h.x && to.y == h.y {
+            continue(j)
+        }
+        done += straight
+        let z = if !line.rise.is_empty() {
+            base_z + (room.height.to_f64() * line.rise[j]).round().to_i64()
+        } else if room.spiral && whole > 0.0 {
+            base_z + (room.height.to_f64() * done / whole).round().to_i64()
+        } else {
+            -1
+        }
+        let m = line_move(h, .Extrude, to, z, v, accel)
+        let shaped = if found is .Some(a) {
+            let (px, py) = (a.cx - h.x.to_f64(), a.cy - h.y.to_f64())
+            let (qx, qy) = (a.cx - to.x.to_f64(), a.cy - to.y.to_f64())
+            let (ux, uy) = if a.ccw { unit(py, 0.0 - px) } else { unit(0.0 - py, px) }
+            let (wx, wy) = if a.ccw { unit(qy, 0.0 - qx) } else { unit(0.0 - qy, qx) }
+            Mv { kind: if a.ccw { .Ccw } else { .Cw }, i: px.round().to_i64(), j: py.round().to_i64(), len: a.len, ux, uy, wx, wy, ..m }
+        } else {
+            m
+        }
+        go(mut h, move Mv { e: volume * per_area, role: p.role, width, height, cold, ..shaped })
+        continue(j)
+    }
+}
+
+/// The way back from the end of a printed line, no longer than needed for wiping.
+priv fn trail_of(pts: [geom.Pt], wipe: f64) -> Vec<geom.Pt> {
+    let out: Vec<geom.Pt> = []
+    let n = pts.len()
+    let sum = 0.0
+    for k in 0..n {
+        let q = pts[n - 1 - k]
+        if k > 0 { sum += geom.dist(pts[n - k], q) }
+        out.push(q)
+        if sum >= wipe * 1000.0 { break }
+    }
+    out
+}
+
+/// Where the print stands when layer `i` begins.
+priv fn head_at(plan: path.Plan, before: Before, first_tool: u8, s: conf.Settings) -> Head {
+    let h = Head { x: 0, y: 0, z: -1, tool: first_tool, trail: [], held: before.held.clone(), object: 0, in_object: false, moves: [] }
+    if !before.some { return h }
+    let l = plan.layers[before.layer]
+    let p = l.paths[before.path]
+    h.trail = trail_of(line_of(l, before.layer, p, s).pts, s.wipe_distance)
+    h.x = h.trail[0].x
+    h.y = h.trail[0].y
+    h.z = l.slab.top
+    h.tool = p.tool
+    h
+}
+
+priv fn close_object(mut h: Head) {
+    if h.in_object { h.moves.push(Mv { kind: .ObjectEnd, arg: h.object }) }
+    h.in_object = false
+}
+
+/// The moves of layer `i`.
+priv fn emit_layer(plan: path.Plan, i: u64, before: Before, first_tool: u8, s: conf.Settings) -> Vec<Mv> {
+    let l = plan.layers[i]
+    let room = room_of(l, i, s)
+    let h = head_at(plan, before, first_tool, s)
+    let owned = s.exclude_object && !plan.objects.is_empty() && l.object.len() == l.paths.len()
+    let changing = before.some
+    let points: u64 = 0
+    for p in l.paths { points += p.pts.len() + 8 }
+    h.moves = Vec.with_capacity(points)
+    for k in 0..l.paths.len() {
+        let p = l.paths[k]
+        if !printable(l, p) { continue }
+        let line = line_of(l, i, p, s)
+        if line.pts.len() < 2 { continue }
+        let start = line.pts[0]
+        let new_object = owned && (!h.in_object || h.object != l.object[k])
+        if new_object { close_object(mut h) }
+        let swap = p.tool != h.tool
+        if swap {
+            retract(mut h, room.retraction, s)
+            h.moves.push(Mv { kind: .Tool, arg: p.tool.to_u32() })
+            h.tool = p.tool
+            h.trail.clear()
+        }
+        if new_object && l.object[k].to_u64() < plan.objects.len() {
+            h.object = l.object[k]
+            h.in_object = true
+            h.moves.push(Mv { kind: .ObjectStart, arg: h.object })
+        }
+        // A vase goes on from one layer to the next without stopping.
+        let carry_on = room.spiral && changing && geom.dist(geom.pt(h.x, h.y), start) < 2000.0
+        let z = if room.spiral {
+            room.top - room.height
+        } else if line.rise.is_empty() {
+            room.top
+        } else {
+            room.top - room.height + (room.height.to_f64() * line.rise[0]).round().to_i64()
+        }
+        if carry_on {
+            if h.x != start.x || h.y != start.y { travel_to(mut h, start, -1, s) }
+        } else {
+            travel(mut h, room, start, z, p.role, changing || swap, swap, s)
+        }
+        changing = false
+        unretract(mut h, s)
+        print_path(mut h, room, p, line, s)
+        h.trail = trail_of(line.pts, s.wipe_distance)
+    }
+    close_object(mut h)
+    h.moves
+}
+
+/// For every layer, what was printed last before it and what the tools hold pulled back.
+priv fn befores(plan: path.Plan, tools: u64, s: conf.Settings) -> Vec<Before> {
+    let out: Vec<Before> = []
+    let (layer, at, some): (u64, u64, bool) = (0, 0, false)
+    let held: Vec<f64> = Vec.filled(tools, 0.0)
+    let tool: u64 = 0
+    for i in 0..plan.layers.len() {
+        out.push(Before { layer, path: at, some, held: held.clone() })
+        let l = plan.layers[i]
+        let length = retraction_of(l, s)
+        for j in 0..l.paths.len() {
+            if !printable(l, l.paths[j]) { continue }
+            let next = l.paths[j].tool.to_u64()
+            // A change of tool retracts the old one, as `emit_layer` does, unless it already is.
+            if some && next != tool && held[tool] <= 0.0 { held[tool] = length.max(0.0) }
+            held[next] = 0.0
+            tool = next
+            layer = i
+            at = j
+            some = true
+        }
+    }
+    out
+}

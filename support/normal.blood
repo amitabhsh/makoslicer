@@ -1,0 +1,40 @@
+/// Straight columns under overhangs.
+namespace support
+
+/// What cannot stand on the plate: for every layer, all that the model covers there or below.
+priv fn shadowed(m: Model) -> Vec<geom.Polys> {
+    let out: Vec<geom.Polys> = Vec.with_capacity(m.grown.len())
+    let sum = geom.Polys.none()
+    for g in m.grown {
+        sum = geom.union(sum, g).simplified(5.0)
+        out.push(sum.clone())
+    }
+    out
+}
+
+/// Carries the contact areas down, layer by layer. A column that meets the model ends there.
+priv fn columns(m: Model, contacts: [geom.Polys]) -> Vec<geom.Polys> {
+    let n = contacts.len()
+    let out: Vec<geom.Polys> = [geom.Polys.none() for _ in 0..n]
+    let down = geom.Polys.none()
+    let j = n
+    while j > 0 {
+        j -= 1
+        if !contacts[j].is_empty() { down = geom.union(down, contacts[j]).simplified(20.0) }
+        if down.is_empty() { continue }
+        down = geom.diff(down, m.grown[j]).without_small(0.05)
+        out[j] = down.clone()
+    }
+    out
+}
+
+priv fn normal_areas(m: Model, contacts: [geom.Polys], slabs: [path.Slab], s: conf.Settings) -> Vec<support.Areas> needs { std.tasks.Tasks } {
+    let down = columns(m, contacts)
+    let blocked = if s.support_on_build_plate_only { shadowed(m) } else { [] }
+    let all = indices(contacts.len())
+    std.tasks.par_map_dynamic(all, 1, { j =>
+        let free = if blocked.is_empty() || down[j].is_empty() { down[j].clone() } else { geom.diff(down[j], blocked[j]) }
+        let area = trimmed(free, m, j, gap_layers(slabs, j, s.support_top_z_distance), gap_layers(slabs, j, s.support_bottom_z_distance))
+        split(area, m, contacts, slabs, j, s)
+    })
+}

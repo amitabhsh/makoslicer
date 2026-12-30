@@ -1,0 +1,37 @@
+/// Reading words and numbers out of bytes, shared by the text formats (STL, OBJ, XML).
+namespace model
+
+/// Whether the byte is a space, a tab, a carriage return or a line feed.
+priv fn text_is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+/// The next run of bytes without spaces, at or after `from` and before `to`, as start and end.
+/// The two are equal when there is no such run.
+priv fn text_word(bytes: [u8], from: u64, to: u64) -> (u64, u64) {
+    let end = std.num.min(to, bytes.len())
+    let s = from
+    while s < end && text_is_space(bytes[s]) { s += 1 }
+    let e = s
+    while e < end && !text_is_space(bytes[e]) { e += 1 }
+    (s, e)
+}
+
+/// Whether the bytes from `s` to `e` are exactly the word `w`.
+priv fn text_is(bytes: [u8], s: u64, e: u64, w: str) -> bool {
+    if e - s != w.len() { return false }
+    for i in 0..w.len() {
+        if bytes[s + i] != w.byte(i) { return false }
+    }
+    true
+}
+
+/// The decimal number written from `s` to `e`. Fails with a plain sentence when it is not a number.
+priv fn text_number(bytes: [u8], s: u64, e: u64) -> f64 fails { model.BadFile } {
+    std.num.parse_f64_bytes(bytes[s..e]) catch {
+        _ => fail model.BadFile { why: "A number in the file is not written correctly." }
+    }
+}
+
+/// Like `text_number`, as a single-precision value.
+priv fn text_f32(bytes: [u8], s: u64, e: u64) -> f32 fails { model.BadFile } {
+    text_number(bytes, s, e)?.to_f32()
+}

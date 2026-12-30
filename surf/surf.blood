@@ -1,0 +1,247 @@
+/// Which parts of each layer face up, face down, span air, or are inside. See
+/// docs/ARCHITECTURE.md.
+namespace surf
+
+/// The area inside the walls of one layer, divided. The parts do not overlap.
+pub struct surf.Areas {
+    /// Nothing above: the visible top.
+    pub top: geom.Polys
+    /// On the plate, or facing down but too narrow to be a bridge.
+    pub bottom: geom.Polys
+    /// Spans air. `bridge_angle` is the direction of its lines in degrees.
+    pub bridge: geom.Polys
+    pub bridge_angle: f64
+    /// Solid with only sparse infill below.
+    pub internal_bridge: geom.Polys
+    /// Solid layers that thicken a top or a bottom.
+    pub solid: geom.Polys
+    pub sparse: geom.Polys
+}
+
+pub fn surf.Areas.none() -> surf.Areas {
+    surf.Areas { top: geom.Polys.none(), bottom: geom.Polys.none(), bridge: geom.Polys.none(), bridge_angle: 0.0, internal_bridge: geom.Polys.none(), solid: geom.Polys.none(), sparse: geom.Polys.none() }
+}
+
+/// What one layer shows to the outside.
+priv struct Skin { up: geom.Polys, down: geom.Polys }
+
+/// Every layer of the object, ready for asking what covers what.
+priv struct Layers { outlines: [geom.Polys], inner: [geom.Polys], outline_strips: Vec<geom.Strips>, inner_strips: Vec<geom.Strips> }
+
+/// Whether the model on layer `j` covers all that is inside the walls of layer `i`.
+priv fn Layers.covered(on: Layers, i: u64, j: u64) -> bool { geom.covers(on.outlines[j], on.outline_strips[j], on.inner[i], on.inner_strips[i]) }
+
+/// What is needed to look at a layer together with its neighbours.
+priv struct Sizes {
+    /// Areas narrower than this can't be filled.
+    thin: i64
+    /// How far shells reach under what they carry.
+    reach: i64
+    top_layers: u64
+    bottom_layers: u64
+    top_thickness: i64
+    bottom_thickness: i64
+    small_sparse: f64
+    all_solid: bool
+    hollow: bool
+    angle: f64
+    spiral: bool
+}
+
+/// Divides every layer of one object. `outlines` is what the model covers, `inner` the part
+/// inside the walls, `heights` the thickness of each layer in micrometres.
+pub fn surf.classify(outlines: [geom.Polys], inner: [geom.Polys], heights: [i64], s: conf.Settings) -> Vec<surf.Areas> needs { std.tasks.Tasks } {
+    let n = outlines.len()
+    if n == 0 { return [] }
+    let width = conf.um(s.internal_solid_infill_line_width)
+    let z = Sizes {
+        thin: width * 3 / 10,
+        reach: width,
+        top_layers: s.top_shell_layers,
+        bottom_layers: s.bottom_shell_layers,
+        top_thickness: conf.um(s.top_shell_thickness),
+        bottom_thickness: conf.um(s.bottom_shell_thickness),
+        small_sparse: s.minimum_sparse_infill_area,
+        all_solid: s.sparse_infill_density >= 0.999,
+        hollow: s.sparse_infill_density <= 0.0001,
+        angle: s.bridge_angle,
+        spiral: s.spiral_mode,
+    }
+    let rows: Vec<u64> = [i for i in 0..n]
+    let on = Layers { outlines, inner, outline_strips: std.tasks.par_map_dynamic(rows, 8, { i => geom.Strips.new(outlines[i]) }), inner_strips: std.tasks.par_map_dynamic(rows, 8, { i => geom.Strips.new(inner[i]) }) }
+    let skins = std.tasks.par_map_dynamic(rows, 4, { i => skin(on, i, z) })
+    let first = std.tasks.par_map_dynamic(rows, 4, { i => divide(on, skins, heights, i, z) })
+    // Solid areas that rest on sparse infill have to bridge it. That needs the layer below.
+    let resting = std.tasks.par_map_dynamic(rows, 4, { i => over_sparse(first, i, z) })
+    let out: Vec<surf.Areas> = Vec.with_capacity(n)
+    let i: u64 = 0
+    for a in move first {
+        if !resting[i].is_empty() {
+            a.solid = geom.diff(a.solid, resting[i])
+            a.internal_bridge = resting[i].clone()
+        }
+        out.push(move a)
+        i += 1
+    }
+    out
+}
+
+/// `p` without what is narrower than twice `r`.
+priv fn broad(p: geom.Polys, r: i64) -> geom.Polys {
+    if p.is_empty() { return geom.Polys.none() }
+    let core = geom.offset(p, -r, geom.MITER)
+    if core.is_empty() { return core }
+    geom.offset(core, r, geom.MITER)
+}
+
+priv fn skin(on: Layers, i: u64, z: Sizes) -> Skin {
+    let n = on.outlines.len()
+    let all = on.inner[i]
+    let up = if i + 1 >= n { all.clone() } else if on.covered(i, i + 1) { geom.Polys.none() } else { broad(geom.diff(all, on.outlines[i + 1]), z.thin) }
+    let down = if i == 0 { all.clone() } else if on.covered(i, i - 1) { geom.Polys.none() } else { broad(geom.diff(all, on.outlines[i - 1]), z.thin) }
+    Skin { up, down }
+}
+
+/// How many layers from `i` on, in steps of `up` or down, a shell of `layers` and `thickness`
+/// has.
+priv fn shell_depth(heights: [i64], i: u64, up: bool, layers: u64, thickness: i64) -> u64 {
+    if layers == 0 { return 0 }
+    let (sum, k): (i64, u64) = (0, 0)
+    while k < layers || sum < thickness {
+        if (up && i + k >= heights.len()) || (!up && k > i) { break }
+        sum += heights[if up { i + k } else { i - k }]
+        k += 1
+    }
+    k
+}
+
+priv fn divide(on: Layers, skins: [Skin], heights: [i64], i: u64, z: Sizes) -> surf.Areas {
+    let out = surf.Areas.none()
+    let all = on.inner[i]
+    if all.is_empty() { return out }
+    let ups = shell_depth(heights, i, true, z.top_layers, z.top_thickness)
+    let downs = shell_depth(heights, i, false, z.bottom_layers, z.bottom_thickness)
+    if z.spiral {
+        if i < z.bottom_layers { out.bottom = all.clone() }
+        return out
+    }
+    let left = all.clone()
+    if ups > 0 && !skins[i].up.is_empty() {
+        out.top = geom.intersect(skins[i].up, all)
+        left = geom.diff(left, out.top)
+    }
+    if downs > 0 && !skins[i].down.is_empty() {
+        let down = geom.intersect(skins[i].down, left)
+        if i == 0 {
+            out.bottom = move down
+            left = geom.diff(left, out.bottom)
+        } else {
+            // Wide enough to be a bridge? Then let it reach onto what carries it.
+            let span = broad(down, z.reach)
+            if !span.is_empty() {
+                let grown = geom.intersect(geom.offset(span, z.reach * 3, geom.MITER), left)
+                out.bridge_angle = if z.angle > 0.0 { z.angle } else { surf.bridge_direction(span, on.outlines[i - 1]) }
+                left = geom.diff(left, grown)
+                down = geom.diff(down, grown)
+                out.bridge = move grown
+            }
+            out.bottom = broad(down, z.thin)
+            if !out.bottom.is_empty() { left = geom.diff(left, out.bottom) }
+        }
+    }
+    if z.all_solid {
+        out.solid = broad(left, z.thin)
+        return out
+    }
+    // A shell backs every place that is not covered through its whole depth. Taking the layers
+    // together keeps the narrow steps of a slope, which add up to a broad band.
+    let shell = geom.union(uncovered(on, i, ups, true), uncovered(on, i, downs, false))
+    if !shell.is_empty() {
+        out.solid = broad(geom.intersect(geom.offset(broad(shell, z.thin), z.reach, geom.MITER), left), z.thin)
+        if !out.solid.is_empty() { left = geom.diff(left, out.solid) }
+    }
+    if z.hollow { return out }
+    left = broad(left, z.thin)
+    // Small sparse areas are filled: they'd only be a few loose lines.
+    let (big, small): (Vec<geom.Loop>, Vec<geom.Loop>) = ([], [])
+    let islands = geom.islands(left)
+    for part in move islands {
+        let is_small = part.area_mm2() < z.small_sparse
+        let geom.Polys { loops } = move part
+        for l in move loops { if is_small { small.push(move l) } else { big.push(move l) } }
+    }
+    if !small.is_empty() {
+        out.solid = if out.solid.is_empty() { geom.Polys { loops: move small } } else { geom.combine(out.solid.loops, small, .Union) }
+    }
+    out.sparse = geom.Polys { loops: move big }
+    out
+}
+
+/// The part of `area` on layer `i` that is not covered by all of the `depth` layers above it, or
+/// below it.
+priv fn uncovered(on: Layers, i: u64, depth: u64, up: bool) -> geom.Polys {
+    let parts: Vec<geom.Polys> = []
+    // A shell of many very thin layers changes little from one to the next: some of them, with the
+    // nearest and the farthest, bound it as well as all do, in far less time.
+    let step = (depth + 7) / 8
+    for k in 1..=depth {
+        if (up && i + k >= on.outlines.len()) || (!up && k > i) { return on.inner[i].clone() }
+        if k % step != 0 && k != 1 && k != depth { continue }
+        let j = if up { i + k } else { i - k }
+        if !on.covered(i, j) { parts.push(on.outlines[j].clone()) }
+    }
+    geom.not_under_all(on.inner[i], parts)
+}
+
+/// The part of the solid area of layer `i` that lies on sparse infill.
+priv fn over_sparse(layers: [surf.Areas], i: u64, z: Sizes) -> geom.Polys {
+    if i == 0 || layers[i].solid.is_empty() || layers[i - 1].sparse.is_empty() { return geom.Polys.none() }
+    let core = geom.offset(geom.intersect(layers[i].solid, layers[i - 1].sparse), -z.reach, geom.MITER)
+    if core.is_empty() { return core }
+    geom.intersect(geom.offset(core, z.reach * 2, geom.MITER), layers[i].solid)
+}
+
+/// The direction in degrees, 0 to 180, in which lines across `span` hang free the least: the
+/// one with the shortest free way, weighed by how often a line's end finds no hold in `below`.
+pub fn surf.bridge_direction(span: geom.Polys, below: geom.Polys) -> f64 {
+    let held = geom.Strips.new(below)
+    let (best, best_cost): (f64, f64) = (0.0, std.f64.INFINITY)
+    for k in 0..12 {
+        let angle = k.to_f64() * 15.0
+        let cost = free_way(span, held, angle)
+        if cost < best_cost * 0.98 {
+            best = angle
+            best_cost = cost
+        }
+    }
+    best
+}
+
+/// The mean length of lines across `span` in direction `angle`. A line end without hold counts
+/// as another long line.
+priv fn free_way(span: geom.Polys, held: geom.Strips, angle: f64) -> f64 {
+    let b = geom.bounds(span)
+    let (sine, cosine) = std.f64.sin_cos(angle * 0.017453292519943295)
+    let (cx, cy) = (((b.min.x + b.max.x) / 2).to_f64(), ((b.min.y + b.max.y) / 2).to_f64())
+    let half = geom.dist(b.min, b.max) / 2.0 + 1000.0
+    let step = (half / 15.0).max(400.0)
+    let strips = geom.Strips.new(span)
+    let parts: Vec<geom.Line> = []
+    let off = -half + step / 2.0
+    while off < half {
+        let (x, y) = (cx - sine * off, cy + cosine * off)
+        let a = geom.pt((x - cosine * half).round().to_i64(), (y - sine * half).round().to_i64())
+        let c = geom.pt((x + cosine * half).round().to_i64(), (y + sine * half).round().to_i64())
+        strips.clip(geom.Line { pts: [a, c] }, mut parts)
+        off += step
+    }
+    if parts.is_empty() { return std.f64.MAX }
+    let sum = 0.0
+    for l in parts {
+        let (a, c) = (l.pts[0], l.pts[l.pts.len() - 1])
+        let (dx, dy) = ((cosine * 600.0).round().to_i64(), (sine * 600.0).round().to_i64())
+        let loose = (if held.contains(geom.pt(a.x - dx, a.y - dy)) { 0.0 } else { 1.0 }) + (if held.contains(geom.pt(c.x + dx, c.y + dy)) { 0.0 } else { 1.0 })
+        sum += geom.dist(a, c) + loose * 4.0 * half
+    }
+    sum / parts.len().to_f64()
+}

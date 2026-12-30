@@ -1,0 +1,71 @@
+namespace model
+
+/// A 3MF model part in millimetres: one object holding the 10 mm cube, numbered 7.
+priv fn fixture_part_xml() -> str {
+    r#"<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="7" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="10" y="10" z="0"/><vertex x="0" y="10" z="0"/><vertex x="0" y="0" z="10"/><vertex x="10" y="0" z="10"/><vertex x="10" y="10" z="10"/><vertex x="0" y="10" z="10"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="3" v3="2"/><triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/><triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/><triangle v1="3" v2="7" v3="6"/><triangle v1="3" v2="6" v3="2"/><triangle v1="0" v2="4" v3="7"/><triangle v1="0" v2="7" v3="3"/><triangle v1="1" v2="2" v3="6"/><triangle v1="1" v2="6" v3="5"/></triangles></mesh></object></resources></model>"#
+}
+
+test "a 3MF written by the writer reads back as one object of the cube" {
+    let s = model.Scene { objects: [model.Object { name: "cube", mesh: fixture_cube() }] }
+    let bytes = model.write_3mf(s)
+    let back = model.load("cube.3mf", bytes)?
+    assert back.objects.len() == 1
+    assert back.objects[0].name == "cube"
+    let m = back.objects[0].mesh
+    assert m.verts.len() == 8
+    assert m.tris.len() == 12
+    assert m.open_edges() == 0
+    assert (m.volume() - 1000.0).abs() < 1.0e-6
+}
+
+test "a 3MF with a component, a build transform and centimetres is moved and scaled" {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><model unit="centimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model" name="cube"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="1" y="1" z="0"/><vertex x="0" y="1" z="0"/><vertex x="0" y="0" z="1"/><vertex x="1" y="0" z="1"/><vertex x="1" y="1" z="1"/><vertex x="0" y="1" z="1"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="3" v3="2"/><triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/><triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/><triangle v1="3" v2="7" v3="6"/><triangle v1="3" v2="6" v3="2"/><triangle v1="0" v2="4" v3="7"/><triangle v1="0" v2="7" v3="3"/><triangle v1="1" v2="2" v3="6"/><triangle v1="1" v2="6" v3="5"/></triangles></mesh></object><object id="2" type="model" name="pair"><components><component objectid="1" transform="1 0 0 0 1 0 0 0 1 2 0 0"/></components></object></resources><build><item objectid="2" transform="1 0 0 0 1 0 0 0 1 0 0 5"/></build></model>"#
+    let zipped = zip_pack([ZipOut { name: "3D/3dmodel.model", body: std.bytes.of_str(xml) }])
+    let back = model.load("pair.3mf", zipped)?
+    assert back.objects.len() == 1
+    let m = back.objects[0].mesh
+    assert m.verts.len() == 8
+    assert m.tris.len() == 12
+    let b = m.bounds()
+    assert b.min.x == 20.0
+    assert b.min.z == 50.0
+    assert b.max.x == 30.0
+    assert (m.volume() - 1000.0).abs() < 1.0e-3
+}
+
+test "a component may point at another model part by its p:path" {
+    let top = r#"<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="2" type="model" name="remote"><components><component p:path="/3D/Objects/part.model" objectid="7" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></components></object></resources><build><item objectid="2"/></build></model>"#
+    let zipped = zip_pack([
+        ZipOut { name: "3D/3dmodel.model", body: std.bytes.of_str(top) },
+        ZipOut { name: "3D/Objects/part.model", body: std.bytes.of_str(fixture_part_xml()) },
+    ])
+    let back = model.load("remote.3mf", zipped)?
+    assert back.objects.len() == 1
+    assert back.objects[0].mesh.tris.len() == 12
+    assert back.objects[0].mesh.verts.len() == 8
+}
+
+test "a deflated 3MF part is inflated and read" {
+    let xml = fixture_part_xml().replace("</resources>", "</resources><build><item objectid=\"7\"/></build>")
+    let zipped = fixture_zip_deflated("3D/3dmodel.model", std.bytes.of_str(xml))
+    let back = model.load("packed.3mf", zipped)?
+    assert back.objects.len() == 1
+    assert back.objects[0].mesh.tris.len() == 12
+    assert back.objects[0].mesh.verts.len() == 8
+}
+
+test "a 3MF with an unknown unit is refused by name" {
+    let xml = r#"<model unit="furlong"><resources/><build/></model>"#
+    let zipped = zip_pack([ZipOut { name: "3D/3dmodel.model", body: std.bytes.of_str(xml) }])
+    let r = try model.load("odd.3mf", zipped)
+    assert r.is_err()
+    if r.err() is .Some(e) {
+        assert e.why.contains("does not know")
+    }
+}
+
+test "a file that is a ZIP without a model part is refused" {
+    let zipped = zip_pack([ZipOut { name: "readme.txt", body: std.bytes.of_str("hello") }])
+    let r = try model.load("empty.3mf", zipped)
+    assert r.is_err()
+}

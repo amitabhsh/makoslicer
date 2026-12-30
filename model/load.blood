@@ -1,0 +1,102 @@
+/// Loading a model file: the format is found from the bytes first and from the name's extension only
+/// when the bytes do not say.
+namespace model
+
+/// Whether the bytes start with the given text.
+priv fn load_starts(bytes: [u8], w: str) -> bool {
+    if bytes.len() < w.len() { return false }
+    for i in 0..w.len() {
+        if bytes[i] != w.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether the text `w` occurs as bytes between `from` and `to`.
+priv fn load_has(bytes: [u8], from: u64, to: u64, w: str) -> bool {
+    let end = std.num.min(to, bytes.len())
+    let k = from
+    while k + w.len() <= end {
+        let same = true
+        for i in 0..w.len() {
+            if bytes[k + i] != w.byte(i) { same = false }
+        }
+        if same { return true }
+        k += 1
+    }
+    false
+}
+
+/// Whether the bytes are an ASCII STL: they start with the word `solid` and a `facet` shows early on.
+priv fn load_ascii_stl(bytes: [u8]) -> bool {
+    let (s, e) = text_word(bytes, 0, bytes.len())
+    text_is(bytes, s, e, "solid") && load_has(bytes, e, 4096, "facet")
+}
+
+/// Whether the bytes are an OBJ file: they start with a comment or with one of the OBJ keywords.
+priv fn load_looks_obj(bytes: [u8]) -> bool {
+    let (s, e) = text_word(bytes, 0, bytes.len())
+    if s == e { return false }
+    if bytes[s] == '#' { return true }
+    text_is(bytes, s, e, "v") || text_is(bytes, s, e, "vn") || text_is(bytes, s, e, "vt") || text_is(bytes, s, e, "o") || text_is(bytes, s, e, "g") || text_is(bytes, s, e, "mtllib") || text_is(bytes, s, e, "usemtl")
+}
+
+/// The file name without its folders and without its extension.
+priv fn load_stem(name: str) -> str {
+    let a: u64 = 0
+    let b = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == '/' || name.byte(i) == '\\' { a = i + 1 }
+    }
+    let k = a
+    while k < name.len() {
+        if name.byte(k) == '.' { b = k }
+        k += 1
+    }
+    if b < a { return name[a..].clone() }
+    name[a..b].clone()
+}
+
+/// The lowercase extension of the file name, without the dot; empty when there is none.
+priv fn load_ext(name: str) -> str {
+    let dot = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot == name.len() { return "" }
+    name[dot + 1..].clone()
+}
+
+/// The scene of one mesh, named after the file.
+priv fn load_mesh_scene(name: str, move mesh: model.Mesh) -> model.Scene fails { model.BadFile } {
+    if mesh.tris.len() == 0 {
+        fail model.BadFile { why: "The model in ${name} has no triangles." }
+    }
+    model.Scene { objects: [model.Object { name: load_stem(name), mesh }] }
+}
+
+/// Reads a model file of any supported kind. Fails with a plain sentence for an empty file, a file cut
+/// short, a STEP file, or a file of a kind that MakoSlicer does not read.
+pub fn model.load(name: str, bytes: [u8]) -> model.Scene fails { model.BadFile } {
+    if bytes.len() == 0 { fail model.BadFile { why: "The file is empty." } }
+    if bytes.len() >= 4 && bytes[0] == 'P' && bytes[1] == 'K' && bytes[2] == 3 && bytes[3] == 4 {
+        return model.read_3mf(bytes)?
+    }
+    if load_starts(bytes, "ISO-10303-21") {
+        fail model.BadFile { why: "STEP files are not supported yet. Export the model as STL, OBJ or 3MF." }
+    }
+    if model.stl_is_binary(bytes) { return load_mesh_scene(name, move model.read_stl_binary(bytes)?)? }
+    if load_ascii_stl(bytes) { return load_mesh_scene(name, move model.read_stl_ascii(bytes)?)? }
+    if load_looks_obj(bytes) { return model.read_obj(bytes)? }
+    let ext = load_ext(name)
+    if ext == "stl" || ext == "STL" || load_starts(bytes, "solid") {
+        return load_mesh_scene(name, move model.read_stl_binary(bytes)?)?
+    }
+    if ext == "obj" || ext == "OBJ" { return model.read_obj(bytes)? }
+    if ext == "3mf" || ext == "3MF" {
+        fail model.BadFile { why: "The file ${name} is not a 3MF: it is not a ZIP archive." }
+    }
+    if ext == "step" || ext == "stp" || ext == "STEP" || ext == "STP" {
+        fail model.BadFile { why: "STEP files are not supported yet. Export the model as STL, OBJ or 3MF." }
+    }
+    fail model.BadFile { why: "MakoSlicer reads STL, OBJ and 3MF files, and ${name} is none of them." }
+}

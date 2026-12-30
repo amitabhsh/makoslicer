@@ -1,0 +1,410 @@
+/// Variable-width walls, after Kuipers et al., "A framework for adaptive width control of dense
+/// contour-parallel toolpaths in fused deposition modeling" (2020). In place of their trapezoids,
+/// the region is cut into ribs: from points along the outline to the middle of the largest circle
+/// that touches there (the shrinking ball of Ma et al., 2012). A rib's circle gives the local
+/// thickness, a beading function the number of lines for it, and line `k` runs from rib to rib at
+/// the depth that the beading gives, so lines come out connected.
+namespace walls
+
+/// The sizes that decide how many lines fit, in micrometres.
+priv struct Beading {
+    outer: f64,
+    inner: f64,
+    space_outer: f64,
+    space_inner: f64,
+    round: f64,
+    min_feature: f64,
+    min_bead: f64,
+    /// How far along the outline a change of width or of line count is spread.
+    spread: f64,
+    loops: u64,
+    /// The centre depths of classic walls, for parts that are thick.
+    depths: Vec<f64>,
+}
+
+priv fn beading_of(p: Plan, s: conf.Settings) -> Beading {
+    Beading {
+        outer: p.outer.to_f64(),
+        inner: p.inner.to_f64(),
+        space_outer: p.space_outer.to_f64(),
+        space_inner: p.space_inner.to_f64(),
+        round: p.round.to_f64(),
+        min_feature: s.min_feature_size.max(0.0) * 1000.0,
+        min_bead: s.min_bead_width.max(0.05) * 1000.0,
+        spread: s.wall_transition_length.max(0.05) * 1000.0,
+        loops: p.loops,
+        depths: [centre_depth(i, p, s).to_f64() for i in 0..p.loops],
+    }
+}
+
+/// The line count of a part so thick that it gets classic walls.
+priv const THICK: u64 = 1_000_000
+
+/// How many lines fit side by side across a part `t` thick.
+priv fn line_count(b: Beading, t: f64) -> u64 {
+    if t < b.min_feature { return 0 }
+    let narrowest = (b.min_bead - b.round).max(50.0)
+    let most = 2 * b.loops
+    if t < (2.0 * narrowest).max(1.5 * b.space_outer) { return 1 }
+    let middle = t - 2.0 * b.space_outer
+    if most == 2 || middle < narrowest.max(0.6 * b.space_inner) { return 2 }
+    let nearest = (middle / b.space_inner + 0.5).floor().max(1.0).to_u64()
+    let fit = (middle / narrowest).floor().max(1.0).to_u64()
+    std.num.min(2 + std.num.min(nearest, fit), most)
+}
+
+/// The depth and width of line `k`, counted from the outline, of `n` across a part `t` thick.
+/// The outer lines keep their width; the inner ones share the rest, so that together the lines
+/// put down as much as the part holds.
+priv fn place(b: Beading, k: u64, n: u64, t: f64) -> (f64, f64) {
+    if n == THICK { return (b.depths[k], if k == 0 { b.outer } else { b.inner }) }
+    let nominal = if k == 0 { b.outer } else { b.inner }
+    let (depth, width) = if n <= 2 {
+        let share = t / n.to_f64()
+        (share * 0.5, share + b.round)
+    } else if k == 0 {
+        (b.outer * 0.5, b.outer)
+    } else {
+        let inner = (n - 2).to_f64()
+        let from = b.outer - b.round * 0.5
+        let depth = from + (k.to_f64() - 0.5) * (t - 2.0 * from) / inner
+        (depth, (t - 2.0 * b.space_outer) / inner + b.round)
+    }
+    (depth, width.max(b.min_bead.min(2.0 * nominal)).min(2.0 * nominal))
+}
+
+/// A point of the outline, the way inwards from it, and what the largest circle there says.
+/// Depth `d` of the rib is at `from + d * (ux, uy)`.
+priv struct Rib {
+    from: geom.Pt,
+    ux: f64,
+    uy: f64,
+    /// The depth of the circle's middle, at most `cap`.
+    r: f64,
+    /// Whether the circle touches on opposite sides, so that `2 * r` is the part's thickness.
+    central: bool,
+    /// Distance along the outline.
+    s: f64,
+    thick: f64 = -1.0,
+    lines: u64 = THICK,
+}
+
+/// The nearest point of the outline to `at`, looking no farther than `limit`.
+priv fn nearest(w: Wall, at: geom.Pt, limit: f64, mut near: Vec<u32>) -> (f64, geom.Pt) {
+    let (best, on): (f64, geom.Pt) = (limit, at)
+    // Long sides are listed in many cells: with few of them, looking at each once is quicker.
+    if w.sides.len() <= 48 {
+        for side in w.sides { closer(side, at, mut best, mut on) }
+        return (best, on)
+    }
+    let reach = limit.to_i64() + 1
+    grid_near(w.grid, geom.pt(at.x - reach, at.y - reach), geom.pt(at.x + reach, at.y + reach), mut near)
+    for id in near { closer(w.sides[id.to_u64()], at, mut best, mut on) }
+    (best, on)
+}
+
+priv fn closer(side: (geom.Pt, geom.Pt), at: geom.Pt, mut best: f64, mut on: geom.Pt) {
+    let q = geom.nearest_on(side.0, side.1, at)
+    let d = geom.dist(q, at)
+    if d < best {
+        best = d
+        on = q
+    }
+}
+
+/// Shrinks a circle that touches the outline at the rib's foot until nothing is inside it.
+priv fn rib_at(w: Wall, from: geom.Pt, ux: f64, uy: f64, s: f64, cap: f64, mut near: Vec<u32>) -> Rib {
+    let r = cap
+    let touch: Option<geom.Pt> = .None
+    let grow = ux * ux + uy * uy - 1.0
+    let settled = for _ in 0..24 {
+        let middle = geom.pt(from.x + (ux * r).round().to_i64(), from.y + (uy * r).round().to_i64())
+        let (d, q) = nearest(w, middle, r, mut near)
+        // Rounded to whole micrometres, the middle can come a little too near the foot's own side. That
+        // is no second contact, and must not make the part look as thin as the rounding.
+        if d >= r - 1.5 || (d >= r - 4.0 && geom.dist(q, from) <= 6.0) {
+            // A circle that only touches the foot's sides lies beyond the outline when it is far
+            // too large, which at a corner the distance alone does not show.
+            if r < 3.0 || (w.within.contains(middle) && (grow < 0.02 || !w.within.crosses(along(from, middle, 0.02), middle))) {
+                break true
+            }
+            r *= 0.6
+            continue
+        }
+        // The circle through `q` that touches at the foot: |from + u r - q| = r.
+        let (dx, dy) = ((from.x - q.x).to_f64(), (from.y - q.y).to_f64())
+        let half = ux * dx + uy * dy
+        let size = dx * dx + dy * dy
+        let disc = half * half - grow * size
+        let next = if half < 0.0 && disc >= 0.0 {
+            if grow > 0.000001 { (-half - disc.sqrt()) / grow } else { -size / (2.0 * half) }
+        } else {
+            d
+        }
+        r = if next < r - 0.5 { next.max(0.0) } else { d }
+        touch = .Some(q)
+    } else {
+        false
+    }
+    // A rib whose circle never came to rest says nothing.
+    if !settled { r = 0.0 }
+    let central = if touch is .Some(q) {
+        let (mx, my) = (from.x.to_f64() + ux * r, from.y.to_f64() + uy * r)
+        let (ax, ay) = (from.x.to_f64() - mx, from.y.to_f64() - my)
+        let (bx, by) = (q.x.to_f64() - mx, q.y.to_f64() - my)
+        ax * bx + ay * by < -0.5 * ((ax * ax + ay * ay) * (bx * bx + by * by)).sqrt()
+    } else {
+        false
+    }
+    Rib { from, ux, uy, r, central, s }
+}
+
+/// The ribs of one outline, in order: along each side, and fanned or mitred at the corners.
+priv fn ribs_of(w: Wall, l: geom.Loop, step: f64, cap: f64) -> Vec<Rib> {
+    let ribs: Vec<Rib> = []
+    let near: Vec<u32> = []
+    let n = l.pts.len()
+    let walked = 0.0
+    for i in 0..n {
+        let (a, b, c) = (l.pts[i], l.pts[(i + 1) % n], l.pts[(i + 2) % n])
+        let len = geom.dist(a, b)
+        let next = geom.dist(b, c)
+        if len == 0.0 || next == 0.0 { continue }
+        // The inside is to the left.
+        let (nx, ny) = ((a.y - b.y).to_f64() / len, (b.x - a.x).to_f64() / len)
+        let parts = (len / step).ceil().max(1.0).to_u64()
+        for j in 0..parts {
+            let t = (j.to_f64() + 0.5) / parts.to_f64()
+            ribs.push(rib_at(w, along(a, b, t), nx, ny, walked + len * t, cap, mut near))
+        }
+        walked += len
+        let (mx, my) = ((b.y - c.y).to_f64() / next, (c.x - b.x).to_f64() / next)
+        let turn = std.f64.atan2(nx * my - ny * mx, nx * mx + ny * my)
+        if turn > 0.35 {
+            // A convex corner: one rib along the bisector, longer by the mitre.
+            let half = 1.0 + nx * mx + ny * my
+            if half > 0.08 { ribs.push(rib_at(w, b, (nx + mx) / half, (ny + my) / half, walked, cap, mut near)) }
+        } else if turn < -0.35 {
+            let steps = (-turn / 0.35).ceil().to_u64()
+            for j in 0..=steps {
+                let (sin, cos) = std.f64.sin_cos(turn * j.to_f64() / steps.to_f64())
+                ribs.push(rib_at(w, b, nx * cos - ny * sin, nx * sin + ny * cos, walked, cap, mut near))
+            }
+        }
+    }
+    ribs
+}
+
+/// Gives each rib its thickness. A rib whose circle is wedged into a corner says nothing by
+/// itself, and takes the thickness of the nearest one along the outline that does.
+priv fn measure(mut ribs: Vec<Rib>, cap: f64) {
+    let n = ribs.len()
+    let from: Vec<f64> = Vec.filled(n, 1.0e30)
+    for forward in [true, false] {
+        let have: f64 = -1.0
+        let gone = 1.0e30
+        let last = 0.0
+        for k in 0..2 * n {
+            let i = if forward { k % n } else { n - 1 - k % n }
+            gone += (ribs[i].s - last).abs().min(10_000.0)
+            last = ribs[i].s
+            if ribs[i].central {
+                have = if ribs[i].r >= cap - 1.0 { -1.0 } else { 2.0 * ribs[i].r }
+                gone = 0.0
+            } else if gone < from[i] {
+                from[i] = gone
+                ribs[i].thick = have
+            }
+        }
+    }
+    for i in 0..n {
+        let r = ribs[i].r
+        if ribs[i].central {
+            ribs[i].thick = if r >= cap - 1.0 { -1.0 } else { 2.0 * r }
+        } else if r >= cap - 1.0 || r > ribs[i].thick * 0.575 + 10.0 {
+            ribs[i].thick = -1.0
+        }
+    }
+}
+
+/// Gives each rib its line count, and lets no count last for less than the transition length.
+priv fn count_lines(mut ribs: Vec<Rib>, b: Beading) {
+    let n = ribs.len()
+    for i in 0..n { ribs[i].lines = if ribs[i].thick < 0.0 { THICK } else { line_count(b, ribs[i].thick) } }
+    let start: u64 = 0
+    while start < n {
+        let count = ribs[start].lines
+        let end = start + 1
+        while end < n && ribs[end].lines == count { end += 1 }
+        if start > 0 && end < n && ribs[end - 1].s - ribs[start].s < b.spread {
+            let before = ribs[start - 1].lines
+            let near_by = before != THICK && count != THICK && (before == count + 1 || count == before + 1)
+            // Never no lines where there were some, nor one more than there is real room for.
+            let fits = for i in start..end { if before > count && ribs[i].thick < before.to_f64() * (b.min_bead - b.round) { break false } } else { true }
+            if near_by && before > 0 && count > 0 && fits {
+                for i in start..end { ribs[i].lines = before }
+            }
+        }
+        start = end
+    }
+}
+
+/// A variable-width line and its depth, 0 for the outer wall.
+priv struct Bead { depth: u64, pts: Vec<geom.Pt>, widths: Vec<i64>, closed: bool }
+
+/// Where middle lines already are, so that the other side of a part does not draw them again.
+priv struct Seen { grid: Grid, at: Vec<(geom.Pt, u64, f64)> }
+
+priv fn taken(seen: Seen, p: geom.Pt, line: u64, s: f64, reach: f64, mut near: Vec<u32>) -> bool {
+    let by = reach.to_i64() + 1
+    grid_near(seen.grid, geom.pt(p.x - by, p.y - by), geom.pt(p.x + by, p.y + by), mut near)
+    for id in near {
+        let (q, other, at) = seen.at[id.to_u64()]
+        let d = geom.dist(p, q)
+        if d < reach && (other != line || (s - at).abs() > 2.0 * d + 2.0 * reach) { return true }
+    }
+    false
+}
+
+/// Lets widths change by at most half a line over the transition length.
+priv fn finish(move part: Vec<Node>, depth: u64, closed: bool, b: Beading, mut out: Vec<Bead>) {
+    let n = part.len()
+    if n < 2 { return }
+    let slope = b.inner * 0.5 / b.spread
+    let long = 0.0
+    for i in 1..n { long += geom.dist(part[i - 1].at, part[i].at) }
+    if !closed && long < b.outer * 0.5 { return }
+    for k in 1..2 * n {
+        let (i, j) = (k % n, (k - 1) % n)
+        if i == 0 && !closed { continue }
+        let most = part[j].thick + (geom.dist(part[i].at, part[j].at) * slope).to_i64()
+        part[i].thick = std.num.min(part[i].thick, most)
+    }
+    for k in 1..2 * n {
+        let (i, j) = ((2 * n - 1 - k) % n, (2 * n - k) % n)
+        if i == n - 1 && !closed { continue }
+        let most = part[j].thick + (geom.dist(part[i].at, part[j].at) * slope).to_i64()
+        part[i].thick = std.num.min(part[i].thick, most)
+    }
+    out.push(Bead { depth, pts: [q.at for q in part], widths: [q.thick for q in part], closed: closed && n > 2 })
+}
+
+/// Ends an open part of a line. The first one is kept in `head` when the line may go on into it.
+priv fn end_part(first: bool, move part: Vec<Node>, mut head: Option<Vec<Node>>, k: u64, b: Beading, mut out: Vec<Bead>) {
+    if first { head = .Some(move part) } else { finish(move part, k, false, b, mut out) }
+}
+
+/// Line `k` of one outline: a point on every rib that has that line, broken where the line count
+/// leaves it out.
+priv fn line_along(ribs: [Rib], k: u64, b: Beading, step: f64, mut seen: Seen, mut id: u64, mut out: Vec<Bead>) {
+    let n = ribs.len()
+    // Start where the line is missing, if it is anywhere, so that no part is cut in two.
+    let start: u64 = 0
+    let whole = for i in 0..n {
+        if !has(ribs[i].lines, k, b) {
+            start = i
+            break false
+        }
+    } else {
+        true
+    }
+    // With the line on every rib, the start is anywhere. If it breaks later on, what comes before the
+    // first break belongs at the end.
+    let head: Option<Vec<Node>> = .None
+    let anywhere = whole
+    let part: Vec<Node> = []
+    let near: Vec<u32> = []
+    for o in 0..n {
+        let i = (start + o) % n
+        let count = ribs[i].lines
+        let cut = !has(count, k, b)
+        if !cut {
+            let (d, width) = place(b, k, count, ribs[i].thick)
+            // Too deep for this rib: its foot is near a corner, where the line turns earlier.
+            if d > ribs[i].r + 3.0 { continue }
+            let p = geom.pt(ribs[i].from.x + (ribs[i].ux * d).round().to_i64(), ribs[i].from.y + (ribs[i].uy * d).round().to_i64())
+            let middle = count != THICK && count == 2 * k + 1
+            let jump = !part.is_empty() && geom.dist(part[part.len() - 1].at, p) > (3.0 * step).max(2.5 * d)
+            if middle && taken(seen, p, id, ribs[i].s, (width * 0.4).max(step * 0.8), mut near) {
+                cut = true
+            } else {
+                if jump {
+                    end_part(anywhere && whole, std.mem.take(mut part), mut head, k, b, mut out)
+                    whole = false
+                    id += 1
+                }
+                if middle {
+                    grid_add(mut seen.grid, seen.at.len(), p, p)
+                    seen.at.push((p, id, ribs[i].s))
+                }
+                if part.is_empty() || part[part.len() - 1].at != p { part.push(Node { at: p, thick: width.round().to_i64() }) }
+            }
+        }
+        if cut {
+            end_part(anywhere && whole, std.mem.take(mut part), mut head, k, b, mut out)
+            whole = false
+            id += 1
+        }
+    }
+    if move head is .Some(first) {
+        if !part.is_empty() && !first.is_empty() && geom.dist(part[part.len() - 1].at, first[0].at) > (3.0 * step).max(2.5 * b.outer) {
+            finish(std.mem.take(mut part), k, false, b, mut out)
+        }
+        for q in first { if part.is_empty() || part[part.len() - 1].at != q.at { part.push(q) } }
+    }
+    finish(move part, k, whole, b, mut out)
+    id += 1
+}
+
+/// Whether a rib with `count` lines across has line `k` on its side.
+priv fn has(count: u64, k: u64, b: Beading) -> bool { if count == THICK { k < b.loops } else { 2 * k < count } }
+
+/// Variable-width walls of one region. `deep` is the region shrunk by `depth`: what is left of the
+/// parts that are thick.
+priv fn variable_walls(island: geom.Polys, deep: geom.Polys, depth: i64, p: Plan, s: conf.Settings) -> Region {
+    let b = beading_of(p, s)
+    let cap = depth.to_f64()
+    let step = (b.inner * 0.6).max(100.0)
+    let w = wall_of(island, std.num.max(depth / 2, 200))
+    let beads: Vec<Bead> = []
+    let seen = Seen { grid: grid_new(geom.bounds(island), std.num.max(p.inner, 200)), at: [] }
+    let id: u64 = 0
+    for l in island.loops {
+        let ribs = ribs_of(w, l, step, cap)
+        if ribs.is_empty() { continue }
+        measure(mut ribs, cap)
+        count_lines(mut ribs, b)
+        for k in 0..b.loops { line_along(ribs, k, b, step, mut seen, mut id, mut beads) }
+    }
+    Region { levels: [], lines: [], beads, inner: geom.offset(deep, p.space_inner / 2, geom.MITER) }
+}
+
+/// Adds the variable-width lines in the order that `wall_sequence` asks for, split where the
+/// amount of overhang changes.
+priv fn put_beads(beads: [Bead], keep: geom.Strips, layer: u64, s: conf.Settings, mut support: Support, mut out: Vec<path.Path>) {
+    let deepest: u64 = 0
+    for b in beads { deepest = std.num.max(deepest, b.depth + 1) }
+    for d in depth_order(deepest, s.wall_sequence) {
+        for b in beads {
+            if b.depth != d { continue }
+            let line = if s.fuzzy_skin == .All || (s.fuzzy_skin == .External && d == 0) {
+                fuzzed_bead(b, keep, layer, s)
+            } else {
+                Bead { depth: d, pts: b.pts.clone(), widths: b.widths.clone(), closed: b.closed }
+            }
+            let sum: i64 = 0
+            for w in line.widths { sum += w }
+            let width = sum / line.widths.len().to_i64()
+            let role: path.Role = if d == 0 { .OuterWall } else { .InnerWall }
+            mark_overhangs(Stroke { pts: line.pts.clone(), widths: line.widths.clone(), width, closed: line.closed }, role, d == 0, mut support, mut out)
+        }
+    }
+}
+
+/// The line with fuzzy skin, each new point as wide as the line was where it lies.
+priv fn fuzzed_bead(b: Bead, keep: geom.Strips, layer: u64, s: conf.Settings) -> Bead {
+    let thick = std.num.min(conf.um(s.fuzzy_skin_thickness), b.widths[0])
+    let sides: Vec<u64> = []
+    let pts = fuzzed(b.pts, b.closed, keep, layer, thick, conf.um(s.fuzzy_skin_point_distance), mut sides)
+    Bead { depth: b.depth, pts, widths: [b.widths[i] for i in sides], closed: b.closed }
+}

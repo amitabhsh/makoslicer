@@ -1,0 +1,181 @@
+/// The Fischer-Koch S surface. Its cut cannot be solved for one coordinate, so it is traced
+/// through a grid that repeats with the period.
+namespace infill
+
+/// The surface at one height: its values at the points of one period, `n` each way.
+priv struct Field { n: u64, value: Vec<f64> }
+
+priv fn fischer_koch(n: u64, c: f64) -> Field {
+    let step = 2.0 * std.f64.PI / n.to_f64()
+    let (sz, cz) = std.f64.sin_cos(c)
+    let c2z = std.f64.cos(2.0 * c)
+    let value: Vec<f64> = Vec.with_capacity(n * n)
+    for j in 0..n {
+        let (sy, cy) = std.f64.sin_cos(j.to_f64() * step)
+        let c2y = std.f64.cos(2.0 * j.to_f64() * step)
+        for i in 0..n {
+            let (sx, cx) = std.f64.sin_cos(i.to_f64() * step)
+            let v = std.f64.cos(2.0 * i.to_f64() * step) * sy * cz + c2y * sz * cx + c2z * sx * cy
+            // Never exactly zero, so that every side of a square is crossed or not.
+            value.push(if v.abs() < 1.0e-9 { 1.0e-9 } else { v })
+        }
+    }
+    Field { n, value }
+}
+
+/// A walk over the grid points `x0 ..= x0 + w - 1` by `y0 ..= y0 + h - 1`. Side `2 * k` runs from
+/// point `k` in x, side `2 * k + 1` from point `k` in y.
+priv struct Trace { field: Field, x0: i64, y0: i64, w: u64, h: u64, step: f64, high: Vec<bool>, used: Vec<bool> }
+
+priv fn value_at(t: Trace, i: u64, j: u64) -> f64 {
+    let n = t.field.n.to_i64()
+    let x = ((t.x0 + i.to_i64()) % n + n) % n
+    let y = ((t.y0 + j.to_i64()) % n + n) % n
+    t.field.value[(y * n + x).to_u64()]
+}
+
+/// Looks up once, for every grid point, whether the surface is above zero there.
+priv fn mark_high(mut t: Trace) {
+    let n = t.field.n
+    let first_x = ((t.x0 % n.to_i64() + n.to_i64()) % n.to_i64()).to_u64()
+    let y = ((t.y0 % n.to_i64() + n.to_i64()) % n.to_i64()).to_u64()
+    for j in 0..t.h {
+        let x = first_x
+        for i in 0..t.w {
+            t.high[j * t.w + i] = t.field.value[y * n + x] > 0.0
+            x += 1
+            if x == n { x = 0 }
+        }
+        y += 1
+        if y == n { y = 0 }
+    }
+}
+
+/// Whether the surface passes through side `e`.
+priv fn crossed(t: Trace, e: u64) -> bool {
+    let k = e / 2
+    if e % 2 == 0 {
+        k % t.w + 1 < t.w && t.high[k] != t.high[k + 1]
+    } else {
+        k / t.w + 1 < t.h && t.high[k] != t.high[k + t.w]
+    }
+}
+
+/// Where the surface passes through side `e`, in micrometres of the turned frame.
+priv fn crossing_at(t: Trace, f: Frame, e: u64) -> geom.Pt {
+    let (i, j) = (e / 2 % t.w, e / 2 / t.w)
+    let a = value_at(t, i, j)
+    let b = if e % 2 == 0 { value_at(t, i + 1, j) } else { value_at(t, i, j + 1) }
+    let along = a / (a - b)
+    let x = (t.x0 + i.to_i64()).to_f64() + if e % 2 == 0 { along } else { 0.0 }
+    let y = (t.y0 + j.to_i64()).to_f64() + if e % 2 == 1 { along } else { 0.0 }
+    unturn(f, x * t.step, y * t.step)
+}
+
+/// The side number `s` (bottom, right, top, left) of the square with low corner (`i`, `j`).
+priv fn side_of(t: Trace, i: u64, j: u64, s: u64) -> u64 {
+    let k = j * t.w + i
+    match s {
+        0 => 2 * k,
+        1 => 2 * (k + 1) + 1,
+        2 => 2 * (k + t.w),
+        _ => 2 * k + 1,
+    }
+}
+
+/// Goes through the square with low corner (`i`, `j`), entered by side `from`: the way out.
+priv fn leave(t: Trace, i: u64, j: u64, from: u64) -> u64 {
+    let entry: u64 = 0
+    let count: u64 = 0
+    let other: u64 = 0
+    for s in 0u64..4 {
+        let e = side_of(t, i, j, s)
+        if e == from {
+            entry = s
+        } else if crossed(t, e) {
+            count += 1
+            other = e
+        }
+    }
+    if count < 2 { return other }
+    // All four sides are crossed: the middle tells which pairs of sides belong together.
+    let middle = value_at(t, i, j) + value_at(t, i + 1, j) + value_at(t, i, j + 1) + value_at(t, i + 1, j + 1)
+    let like_first = (middle > 0.0) == (value_at(t, i, j) > 0.0)
+    side_of(t, i, j, if like_first { entry ^ 1 } else { 3 - entry })
+}
+
+/// Follows the curve from side `start` into the square on one side of it (`up`: above or right
+/// of it) and adds the sides passed to `sides`.
+priv fn follow_curve(mut t: Trace, start: u64, up: bool, mut sides: Vec<u64>) {
+    let (e, up_now) = (start, up)
+    loop {
+        let (i, j) = (e / 2 % t.w, e / 2 / t.w)
+        // The square next to side `e` on the chosen side.
+        if e % 2 == 0 && !up_now && j == 0 { return }
+        if e % 2 == 1 && !up_now && i == 0 { return }
+        let ci = if e % 2 == 1 && !up_now { i - 1 } else { i }
+        let cj = if e % 2 == 0 && !up_now { j - 1 } else { j }
+        if ci + 1 >= t.w || cj + 1 >= t.h { return }
+        let out = leave(t, ci, cj, e)
+        if t.used[out] {
+            // A closed curve ends where it began.
+            if out == start { sides.push(out) }
+            return
+        }
+        t.used[out] = true
+        sides.push(out)
+        // Leaving by the top or right side goes on upward, by the others downward.
+        up_now = out == side_of(t, ci, cj, 2) || out == side_of(t, ci, cj, 1)
+        e = out
+    }
+}
+
+/// `pts` with points left out that hardly matter. Done in short runs, because thinning a long
+/// wavy path in one go takes time that grows with the square of its length.
+priv fn thinned(pts: [geom.Pt]) -> Vec<geom.Pt> {
+    let out: Vec<geom.Pt> = []
+    loop (from: u64 = 0) {
+        if from + 1 >= pts.len() { break }
+        let to = std.num.min(from + 33, pts.len())
+        let run = geom.Line { pts: pts[from..to].to_vec() }.simplified(CHORD / 3.0)
+        for p in run.pts { step_to(mut out, p) }
+        continue(to - 1)
+    }
+    out
+}
+
+/// The Fischer-Koch S surface cut at height `z`.
+priv fn fischer_koch_fill(area: geom.Polys, z: i64, angle: f64, pitch: f64) -> Vec<geom.Line> {
+    let turn = 2.0 * std.f64.PI
+    let scale = FISCHER_KOCH_LENGTH * pitch
+    let period = turn * scale
+    let n = std.num.clamp((period / 400.0).ceil().to_u64(), 16, 96)
+    let step = period / n.to_f64()
+    let f = frame(angle)
+    let (u0, u1, v0, v1) = turned_box(area, f)
+    let x0 = (u0 / step).floor().to_i64() - 1
+    let y0 = (v0 / step).floor().to_i64() - 1
+    let w = ((u1 / step).ceil().to_i64() + 2 - x0).to_u64()
+    let h = ((v1 / step).ceil().to_i64() + 2 - y0).to_u64()
+    let t = Trace { field: fischer_koch(n, (z.to_f64() / scale) % turn), x0, y0, w, h, step, high: Vec.filled(w * h, false), used: Vec.filled(2 * w * h, false) }
+    mark_high(mut t)
+    let clip = clipper(area)
+    let out: Vec<geom.Line> = []
+    let ahead: Vec<u64> = []
+    let behind: Vec<u64> = []
+    for start in 0..2 * w * h {
+        if t.used[start] || !crossed(t, start) { continue }
+        t.used[start] = true
+        ahead.clear()
+        behind.clear()
+        follow_curve(mut t, start, true, mut ahead)
+        follow_curve(mut t, start, false, mut behind)
+        let pts: Vec<geom.Pt> = Vec.with_capacity(ahead.len() + behind.len() + 1)
+        for k in 0..behind.len() { pts.push(crossing_at(t, f, behind[behind.len() - 1 - k])) }
+        pts.push(crossing_at(t, f, start))
+        for e in ahead { pts.push(crossing_at(t, f, e)) }
+        let path = thinned(pts.view_of())
+        clip_path(clip, mut path, mut out)
+    }
+    out
+}

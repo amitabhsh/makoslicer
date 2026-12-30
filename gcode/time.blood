@@ -1,0 +1,54 @@
+/// How long moves take: each speeds up and slows down at its acceleration, and corners are taken
+/// no faster than the jerk limit allows.
+namespace gcode
+
+priv fn moving(k: Kind) -> bool { k == .Travel || k == .Extrude || k == .Cw || k == .Ccw || k == .Wipe }
+
+/// The speed at which one move may pass into the next.
+priv fn junction(a: Mv, b: Mv, jerk: f64) -> f64 {
+    if !moving(a.kind) || !moving(b.kind) { return 0.0 }
+    let v = a.v.min(b.v)
+    // Firmware limits the jump in speed on each axis by itself.
+    let turn = (b.ux - a.wx).abs().max((b.uy - a.wy).abs())
+    if turn * v > jerk { jerk / turn } else { v }
+}
+
+priv fn move_time(len: f64, v0: f64, v1: f64, v: f64, a: f64) -> f64 {
+    if len <= 0.0 { return 0.0 }
+    let up = (v * v - v0 * v0) / (2.0 * a)
+    let down = (v * v - v1 * v1) / (2.0 * a)
+    if up + down <= len { return (v - v0) / a + (v - v1) / a + (len - up - down) / v }
+    let peak = ((2.0 * a * len + v0 * v0 + v1 * v1) / 2.0).sqrt().max(v0.max(v1))
+    (2.0 * peak - v0 - v1) / a
+}
+
+/// Seconds for each move, with the nozzle at rest before the first and after the last.
+priv fn move_times(moves: [Mv], s: conf.Settings, mut out: Vec<f64>) {
+    let n = moves.len()
+    out.clear()
+    if n == 0 { return }
+    let jerk = if s.default_jerk > 0.0 { s.default_jerk } else { s.machine_max_jerk_x.min(s.machine_max_jerk_y) }
+    let entry: Vec<f64> = Vec.filled(n + 1, 0.0)
+    for i in 1..n { entry[i] = junction(moves[i - 1], moves[i], jerk.max(0.1)) }
+    loop (k: u64 = 0) {
+        if k >= n { break }
+        let i = n - 1 - k
+        let reach = (entry[i + 1] * entry[i + 1] + 2.0 * moves[i].a * moves[i].len).sqrt()
+        if reach < entry[i] { entry[i] = reach }
+        continue(k + 1)
+    }
+    for i in 0..n {
+        let reach = (entry[i] * entry[i] + 2.0 * moves[i].a * moves[i].len).sqrt()
+        if reach < entry[i + 1] { entry[i + 1] = reach }
+    }
+    for i in 0..n {
+        let m = moves[i]
+        out.push(if m.v > 0.0 { move_time(m.len, entry[i], entry[i + 1], m.v, m.a.max(1.0)) } else { 0.0 })
+    }
+}
+
+priv fn total(times: [f64]) -> f64 {
+    let sum = 0.0
+    for t in times { sum += t }
+    sum
+}

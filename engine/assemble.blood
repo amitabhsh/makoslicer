@@ -1,0 +1,158 @@
+/// Putting what the stages made for each object together into one plan for the plate.
+namespace engine
+
+/// Whose path it is when it belongs to no object.
+pub const engine.NOBODY: u32 = 4_294_967_295
+
+priv fn assemble(mut e: engine.Session, s: conf.Settings, keep: bool) -> path.Plan needs { std.tasks.Tasks } {
+    let n = e.slabs.len()
+    let rows: Vec<u64> = [i for i in 0..n]
+    let (slabs, plate, supports) = (e.slabs.view_of(), e.plate.view_of(), e.supports.view_of())
+    let bodies = e.bodies.view_of()
+    let layers = std.tasks.par_map_dynamic(rows, 2, { i =>
+        let l = path.Layer { slab: slabs[i], paths: [], object: [], outline: plate[i].clone() }
+        if i < supports.len() {
+            let made = support.paths(supports[i], i, slabs[i], s)
+            for p in move made {
+                p.tool = engine.tool_for(if p.role is .SupportInterface { s.support_interface_filament } else { s.support_filament }, tool_of(e, 0))
+                add(mut l, move p, engine.NOBODY)
+            }
+        }
+        for k in 0..bodies.len() {
+            let b = bodies[k]
+            let from = l.paths.len()
+            for p in b.walls[i].paths {
+                let q = p.clone()
+                q.tool = engine.tool_for(b.s.wall_filament, tool_of(e, k))
+                q.flow *= b.flow
+                add(mut l, move q, k.to_u32())
+            }
+            for p in b.fills[i] {
+                let q = p.clone()
+                q.flow *= b.flow
+                add(mut l, move q, k.to_u32())
+            }
+            by_island(mut l, from, b.outlines[i])
+        }
+        l
+    })
+    if !keep { e.bodies.clear() }
+    around(mut layers, mut e, s)
+    let out: Vec<path.Layer> = if s.raft_layers > 0 { on_raft(move layers, e, s) } else { move layers }
+    path.Plan { layers: move out, objects: [o.name.clone() for o in e.scene.objects] }
+}
+
+priv fn tool_of(e: engine.Session, k: u64) -> u8 { e.scene.objects[k].tool }
+
+priv fn add(mut l: path.Layer, move p: path.Path, whose: u32) {
+    l.paths.push(move p)
+    l.object.push(whose)
+}
+
+/// Everything that stands on the plate.
+priv fn footprint(e: engine.Session) -> geom.Polys {
+    if e.supports.is_empty() { return e.plate[0].clone() }
+    geom.union(e.plate[0], geom.union(e.supports[0].body, e.supports[0].interface))
+}
+
+/// The skirt and the brim, before everything else on the first layers.
+priv fn around(mut layers: Vec<path.Layer>, mut e: engine.Session, s: conf.Settings) {
+    if layers.is_empty() { return }
+    let first = footprint(e)
+    let front: Vec<path.Path> = support.brim(e.plate[0], s)
+    let wide = if front.is_empty() { move first } else { geom.offset(first, conf.um(s.brim_width + s.brim_object_gap), geom.MITER) }
+    let skirt = support.skirt(wide, s)
+    // A skirt only primes the nozzle. A model that fills the bed is better off without one.
+    e.no_skirt = off_bed(skirt, s)
+    if e.no_skirt { skirt.clear() }
+    if skirt.is_empty() && front.is_empty() { return }
+    let high = std.num.min(std.num.max(s.skirt_height, 1), layers.len())
+    for i in 0..high {
+        let paths: Vec<path.Path> = skirt.clone()
+        if i == 0 { for p in front { paths.push(p.clone()) } }
+        let whose: Vec<u32> = [engine.NOBODY for _ in paths]
+        let rest = std.mem.take(mut layers[i].paths)
+        for p in move rest { paths.push(move p) }
+        for k in layers[i].object { whose.push(k) }
+        layers[i].paths = move paths
+        layers[i].object = move whose
+    }
+}
+
+/// Whether the nozzle would have to leave the bed.
+priv fn off_bed(paths: [path.Path], s: conf.Settings) -> bool {
+    let (w, d) = (conf.um(s.bed_size_x), conf.um(s.bed_size_y))
+    for p in paths { for q in p.pts { if q.x < 0 || q.y < 0 || q.x > w || q.y > d { return true } } }
+    false
+}
+
+/// Whether path `k` belongs to a model. The layers of a raft name no owners.
+priv fn of_model(l: path.Layer, k: u64) -> bool { k < l.object.len() && l.object[k] != engine.NOBODY }
+
+/// Refuses a plan that doesn't fit the printer. The models themselves are checked when they are cut.
+priv fn check_room(plan: path.Plan, s: conf.Settings) fails { engine.Refused } {
+    let top = plan.layers[plan.layers.len() - 1].slab.top
+    if top > conf.um(s.printable_height) { fail engine.Refused { why: "With its raft the print is ${mm(top)} mm tall, but the printer reaches only ${mm(conf.um(s.printable_height))} mm." } }
+    let (w, d) = (conf.um(s.bed_size_x), conf.um(s.bed_size_y))
+    for l in plan.layers {
+        for k in 0..l.paths.len() {
+            if of_model(l, k) { continue }
+            for q in l.paths[k].pts {
+                if q.x >= 0 && q.y >= 0 && q.x <= w && q.y <= d { continue }
+                let what = match l.paths[k].role { .Brim => "brim", .Support | .SupportInterface => "support or raft", _ => "outline" }
+                fail engine.Refused { why: "The $what reaches over the edge of the bed. Move or turn the model, or make the $what smaller." }
+            }
+        }
+    }
+}
+
+/// The plan lifted onto a raft.
+priv fn on_raft(move layers: Vec<path.Layer>, e: engine.Session, s: conf.Settings) -> Vec<path.Layer> {
+    let foot = footprint(e)
+    let out = support.raft(foot, s)
+    if out.is_empty() { return layers }
+    let lift = out[out.len() - 1].slab.top + conf.um(s.raft_contact_distance)
+    for l in move layers {
+        l.slab = path.Slab { bottom: l.slab.bottom + lift, top: l.slab.top + lift }
+        out.push(move l)
+    }
+    out
+}
+
+priv struct Tagged { key: u64, p: path.Path }
+
+/// Sorts the paths from `from` on so that separate parts of the layer are printed one after the
+/// other, each with its walls and its infill, instead of all walls first.
+priv fn by_island(mut l: path.Layer, from: u64, outline: geom.Polys) {
+    let count = l.paths.len() - from
+    let outer: u64 = 0
+    for o in outline.loops { if o.area2() > 0 { outer += 1 } }
+    if outer < 2 || count < 3 { return }
+    let parts = geom.islands(outline)
+    let boxes: Vec<geom.Box> = [geom.bounds(p) for p in parts]
+    let tail: Vec<Tagged> = Vec.with_capacity(count)
+    let whose = l.object[from]
+    let all = std.mem.take(mut l.paths)
+    let k: u64 = 0
+    let head: Vec<path.Path> = Vec.with_capacity(all.len())
+    for p in move all {
+        if k < from { head.push(move p) } else {
+            let at = p.pts[0]
+            let home = parts.len()
+            for j in 0..parts.len() {
+                let b = boxes[j]
+                if b.min.x <= at.x && at.x <= b.max.x && b.min.y <= at.y && at.y <= b.max.y && (home == parts.len() || parts[j].contains(at)) { home = j }
+            }
+            tail.push(Tagged { key: home * 4_294_967_296 + k, p: move p })
+        }
+        k += 1
+    }
+    tail.sort_by { a, b => a.key.cmp(b.key) }
+    for t in move tail {
+        let Tagged { p, .. } = move t
+        head.push(move p)
+    }
+    l.paths = move head
+    l.object.truncate(from)
+    for _ in 0..count { l.object.push(whose) }
+}

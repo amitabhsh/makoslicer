@@ -1,0 +1,351 @@
+/// The whole way from a model to G-code. A `Session` keeps what each stage made, and a change of
+/// settings repeats only the stages that depend on it.
+namespace engine
+
+/// Milliseconds spent in each stage. Zero for a stage that was not repeated.
+@derive(Copy, std.Show)
+pub struct engine.Times {
+    pub cut: f64 = 0.0
+    pub walls: f64 = 0.0
+    pub surfaces: f64 = 0.0
+    pub infill: f64 = 0.0
+    pub support: f64 = 0.0
+    pub order: f64 = 0.0
+    pub gcode: f64 = 0.0
+    pub total: f64 = 0.0
+}
+
+pub struct engine.Sliced {
+    pub plan: path.Plan
+    pub out: gcode.Out
+    pub ms: engine.Times
+    pub reused: Vec<str>
+    /// Sentences about what may go wrong with this print.
+    pub warnings: Vec<str>
+}
+
+/// The settings can't print this model. `why` is a sentence for the person at the printer.
+@derive(std.Show)
+pub struct engine.Refused { pub why: str }
+
+/// What one object has at each layer.
+priv struct Body {
+    s: conf.Settings
+    /// How much more this object extrudes than the print's settings say.
+    flow: f64
+    outlines: Vec<geom.Polys>
+    walls: Vec<walls.Out>
+    areas: Vec<surf.Areas>
+    fills: Vec<Vec<path.Path>>
+}
+
+pub struct engine.Session {
+    pub scene: model.Scene
+    /// What a calibration print changes with height. Empty for other prints.
+    pub steps: Vec<calib.Step>
+    /// Objects whose mesh had to be repaired.
+    priv repaired: Vec<str>
+    /// The settings of the last run, as key and value.
+    priv last: Vec<(str, str)>
+    priv slabs: Vec<path.Slab>
+    priv bodies: Vec<Body>
+    priv plate: Vec<geom.Polys>
+    priv supports: Vec<support.Areas>
+    /// The skirt was left out because it would not fit on the bed.
+    priv no_skirt: bool
+}
+
+pub fn engine.Session.new(move scene: model.Scene) -> engine.Session {
+    let repaired: Vec<str> = []
+    for o in mut scene.objects {
+        if o.mesh.is_sound() { continue }
+        let fixed = o.mesh.repaired()
+        o.mesh = move fixed
+        repaired.push(o.name.clone())
+    }
+    engine.Session { scene, steps: [], repaired, last: [], slabs: [], bodies: [], plate: [], supports: [], no_skirt: false }
+}
+
+/// Every setting as key and value, for finding what changed.
+priv fn snapshot(s: conf.Settings) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for k in conf.keys() { if s.get(k.key) is .Some(v) { out.push((k.key.clone(), v)) } }
+    out
+}
+
+/// The first stage to repeat, and whether supports have to be made again. `None` when nothing
+/// changed.
+@derive(Copy)
+priv struct Dirty { from: Option<engine.Stage>, support: bool }
+
+priv fn changes(old: [(str, str)], new: [(str, str)]) -> Dirty {
+    if old.len() != new.len() { return Dirty { from: .Some(.Cut), support: true } }
+    let d = Dirty { from: .None, support: false }
+    for i in 0..new.len() {
+        if old[i].1 == new[i].1 { continue }
+        let st = engine.stage_of(new[i].0)
+        // Going to or from 0 or 100 percent turns sparse areas into solid ones or none.
+        if new[i].0 == "sparse_infill_density" { st = if edge_density(old[i].1) || edge_density(new[i].1) { .Surfaces } else { .Infill } }
+        if st is .Support {
+            d.support = true
+            if d.from is .None { d.from = .Some(.Order) }
+            if d.from is .Some(f) && f is .Write { d.from = .Some(.Order) }
+            continue
+        }
+        if st is .Cut { d.support = true }
+        d.from = match d.from { .None => .Some(st), .Some(f) => .Some(if st < f { st } else { f }) }
+    }
+    d
+}
+
+priv fn edge_density(v: str) -> bool {
+    let x = std.num.parse_f64(v.replace("%", "")) ?? 0.0
+    let share = if v.contains("%") { x / 100.0 } else { x }
+    share <= 0.0001 || share >= 0.999
+}
+
+/// Slices the scene. With `keep`, the stages stay in memory for the next call; without, their
+/// memory is handed on, which suits a single run.
+pub fn engine.Session.slice(mut e: engine.Session, asked: conf.Settings, keep: bool) -> engine.Sliced needs { std.tasks.Tasks } fails { engine.Refused } {
+    let s = engine.effective(asked)
+    let begin = std.perf.now_ns()
+    let ms = engine.Times {}
+    let reused: Vec<str> = []
+    let wrong = s.problems()
+    if !wrong.is_empty() { fail engine.Refused { why: wrong[0].clone() } }
+    if e.scene.objects.is_empty() { fail engine.Refused { why: "There is nothing on the plate." } }
+    let now = snapshot(s)
+    let dirty = changes(e.last, now)
+    let from: engine.Stage = dirty.from ?? .Write
+    // A run that is refused half way leaves stages that belong to no settings.
+    e.last.clear()
+
+    let t = std.perf.now_ns()
+    if from is .Cut {
+        cut_all(mut e, s)?
+        ms.cut = lap(mut t)
+    } else {
+        reused.push("cut")
+        refresh_settings(mut e, s)?
+    }
+    if from <= engine.Stage.Walls {
+        for k in 0..e.bodies.len() {
+            let made = all_walls(e.bodies[k].outlines, e.slabs, e.bodies[k].s)
+            e.bodies[k].walls = move made
+        }
+        ms.walls = lap(mut t)
+    } else { reused.push("walls") }
+    if from <= engine.Stage.Surfaces {
+        let heights: Vec<i64> = [x.height() for x in e.slabs]
+        for k in 0..e.bodies.len() {
+            let inner: Vec<geom.Polys> = [w.inner.clone() for w in e.bodies[k].walls]
+            let made = surf.classify(e.bodies[k].outlines, inner, heights, e.bodies[k].s)
+            e.bodies[k].areas = move made
+        }
+        ms.surfaces = lap(mut t)
+    } else { reused.push("surfaces") }
+    if from <= engine.Stage.Infill {
+        for k in 0..e.bodies.len() {
+            let made = all_fills(e.bodies[k], e.slabs, e.scene.objects[k].tool)
+            e.bodies[k].fills = move made
+        }
+        ms.infill = lap(mut t)
+    } else { reused.push("infill") }
+    if dirty.support {
+        e.supports = if s.enable_support { support.plan(e.plate, e.slabs, s) } else { [] }
+        ms.support = lap(mut t)
+    } else { reused.push("support") }
+
+    let plan = assemble(mut e, s, keep)
+    gcode.order(mut plan, s)
+    check_room(plan, s)?
+    let moved: Vec<str> = []
+    if s.enable_prime_tower {
+        let t = place_tower(plan, s)?
+        if t.wipe_tower_x != s.wipe_tower_x || t.wipe_tower_y != s.wipe_tower_y { moved.push("The prime tower was in the way of the print and now stands at X ${mm(conf.um(t.wipe_tower_x))}, Y ${mm(conf.um(t.wipe_tower_y))}.") }
+        tower.build(mut plan, t)
+    }
+    if !e.steps.is_empty() { calib.apply(mut plan, e.steps) }
+    ms.order = lap(mut t)
+    let out = gcode.write(plan, s)
+    ms.gcode = lap(mut t)
+    ms.total = (std.perf.now_ns() - begin).to_f64() / 1.0e6
+    if !out.unknown.is_empty() { fail engine.Refused { why: "The printer's own G-code uses {${out.unknown[0]}}, which MakoSlicer can't fill in. Change or remove it in the start, end, layer or filament-change G-code." } }
+    let extruded = 0.0
+    for m in out.stats.filament_mm { extruded += m }
+    if extruded <= 0.0 { fail engine.Refused { why: "Nothing would be printed: every part of the model is thinner than one line, or the flow is zero." } }
+    let warnings = engine.concerns(e, s)
+    for m in move moved { warnings.push(move m) }
+    e.last = if keep { move now } else { [] }
+    engine.Sliced { plan: move plan, out: move out, ms, reused: move reused, warnings: move warnings }
+}
+
+/// The settings that a print really uses. A spiral vase is one wall around a bottom, whatever
+/// the other settings say.
+pub fn engine.effective(s: conf.Settings) -> conf.Settings {
+    if !s.spiral_mode { return s.clone() }
+    conf.Settings { wall_loops: 1, sparse_infill_density: 0.0, top_shell_layers: 0, top_shell_thickness: 0.0, enable_support: false, raft_layers: 0, alternate_extra_wall: false, ..s.clone() }
+}
+
+priv fn lap(mut t: u64) -> f64 {
+    let now = std.perf.now_ns()
+    let ms = (now - t).to_f64() / 1.0e6
+    t = now
+    ms
+}
+
+/// The print's settings with what the object sets for itself.
+priv fn settings_of(o: model.Object, s: conf.Settings) -> conf.Settings fails { engine.Refused } {
+    let own = s.clone()
+    for kv in o.settings {
+        own.set(kv.0, kv.1) catch {
+            conf.Unknown { .. } => fail engine.Refused { why: "${o.name} has a setting that is not known: ${kv.0}." },
+            conf.BadValue { .. } => fail engine.Refused { why: "${o.name} has a value that can't be used for ${kv.0}: ${kv.1}." },
+        }
+    }
+    own.line_width = own.width_or_auto(own.line_width)
+    own.initial_layer_line_width = own.width_or_auto(own.initial_layer_line_width)
+    own.outer_wall_line_width = own.width_or_auto(own.outer_wall_line_width)
+    own.inner_wall_line_width = own.width_or_auto(own.inner_wall_line_width)
+    own.top_surface_line_width = own.width_or_auto(own.top_surface_line_width)
+    own.internal_solid_infill_line_width = own.width_or_auto(own.internal_solid_infill_line_width)
+    own.sparse_infill_line_width = own.width_or_auto(own.sparse_infill_line_width)
+    own.support_line_width = own.width_or_auto(own.support_line_width)
+    own
+}
+
+priv fn refresh_settings(mut e: engine.Session, s: conf.Settings) fails { engine.Refused } {
+    for k in 0..e.bodies.len() {
+        let own = settings_of(e.scene.objects[k], s)?
+        e.bodies[k].flow = share_of(own, s)
+        e.bodies[k].s = move own
+    }
+}
+
+priv fn share_of(own: conf.Settings, s: conf.Settings) -> f64 { if s.print_flow_ratio > 0.0 { own.print_flow_ratio / s.print_flow_ratio } else { 1.0 } }
+
+priv fn cut_all(mut e: engine.Session, s: conf.Settings) needs { std.tasks.Tasks } fails { engine.Refused } {
+    e.slabs = if e.scene.objects.len() == 1 { cut.slabs(e.scene.objects[0].mesh, s) } else { cut.slabs(engine.joined(e.scene), s) }
+    if e.slabs.is_empty() { fail engine.Refused { why: "The model is thinner than half a layer." } }
+    let top = e.slabs[e.slabs.len() - 1].top
+    if top > conf.um(s.printable_height) { fail engine.Refused { why: "The model is ${top / 1000} mm tall, but the printer reaches only ${conf.um(s.printable_height) / 1000} mm." } }
+    e.bodies.clear()
+    for o in e.scene.objects {
+        let own = settings_of(o, s)?
+        let outlines = cut.slice(o.mesh, e.slabs, own)
+        e.bodies.push(Body { flow: share_of(own, s), s: move own, outlines: move outlines, walls: [], areas: [], fills: [] })
+    }
+    e.plate = if e.bodies.len() == 1 { e.bodies[0].outlines.clone() } else { together(e.bodies, e.slabs.len()) }
+    let b = geom.Box.none()
+    for p in e.plate {
+        let q = geom.bounds(p)
+        if !q.is_empty() { b = b.with(q.min).with(q.max) }
+    }
+    if b.is_empty() { fail engine.Refused { why: "No layer of the model has an area to print." } }
+    let (w, d) = (conf.um(s.bed_size_x), conf.um(s.bed_size_y))
+    if b.min.x < 0 || b.min.y < 0 || b.max.x > w || b.max.y > d {
+        fail engine.Refused { why: "The model reaches over the edge of the bed: it needs ${(b.max.x - b.min.x) / 1000} x ${(b.max.y - b.min.y) / 1000} mm, and the bed has ${w / 1000} x ${d / 1000} mm." }
+    }
+}
+
+/// All objects as one mesh.
+pub fn engine.joined(s: model.Scene) -> model.Mesh {
+    let (verts, tris): (Vec<model.V3>, Vec<model.Tri>) = ([], [])
+    for o in s.objects {
+        let base = verts.len().to_u32()
+        for v in o.mesh.verts { verts.push(v) }
+        for t in o.mesh.tris { tris.push(model.Tri { a: t.a + base, b: t.b + base, c: t.c + base }) }
+    }
+    model.Mesh { verts, tris }
+}
+
+/// What all objects cover together at each layer.
+priv fn together(bodies: [Body], layers: u64) -> Vec<geom.Polys> needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = [i for i in 0..layers]
+    std.tasks.par_map_dynamic(rows, 4, { i =>
+        let loops: Vec<geom.Loop> = []
+        for b in bodies { for l in b.outlines[i].loops { loops.push(l.clone()) } }
+        geom.combine(loops, [], .Union)
+    })
+}
+
+/// The walls of every layer. Straight parts repeat the same outline over many layers: each is
+/// worked out once, and the others get a copy.
+priv fn all_walls(outlines: [geom.Polys], slabs: [path.Slab], s: conf.Settings) -> Vec<walls.Out> needs { std.tasks.Tasks } {
+    let nothing = geom.Polys.none()
+    let from = twins(outlines, slabs, s)
+    let own: Vec<u64> = []
+    for i in 0..from.len() { if from[i] == i { own.push(i) } }
+    let made = std.tasks.par_map_dynamic(own, 1, { i =>
+        let below = if i == 0 { nothing } else { outlines[i - 1] }
+        if s.only_one_wall_top && i > 0 && s.wall_loops > 1 { thin_topped(outlines[i], if i + 1 < outlines.len() { outlines[i + 1] } else { nothing }, below, i, slabs[i].height(), s) } else { walls.build(outlines[i], below, i, slabs[i].height(), s) }
+    })
+    if own.len() == from.len() { return made }
+    let place: Vec<u64> = Vec.filled(from.len(), 0)
+    for k in 0..own.len() { place[own[k]] = k }
+    let rows: Vec<u64> = [i for i in 0..from.len()]
+    std.tasks.par_map_dynamic(rows, 8, { i => made[place[from[i]]].clone() })
+}
+
+/// The walls of a layer that has a single wall where nothing is above it, so that the top surface
+/// reaches as far out as it can.
+priv fn thin_topped(area: geom.Polys, above: geom.Polys, below: geom.Polys, i: u64, height: i64, s: conf.Settings) -> walls.Out {
+    let whole = walls.build(area, below, i, height, s)
+    let width = conf.um(s.inner_wall_line_width)
+    let open = geom.opened(geom.diff(area, above), width, geom.MITER)
+    if open.is_empty() { return whole }
+    let one = walls.build(area, below, i, height, conf.Settings { wall_loops: 1, wall_generator: .Classic, ..s.clone() })
+    // The other walls go around what is covered from above, and count as inner ones.
+    let rest = geom.intersect(one.inner, geom.offset(above, width * (s.wall_loops - 1).to_i64(), geom.MITER))
+    let more = walls.build(rest, geom.Polys.none(), i, height, conf.Settings { wall_loops: s.wall_loops - 1, outer_wall_line_width: s.inner_wall_line_width, detect_overhang_wall: false, ..s.clone() })
+    let walls.Out { paths, inner } = move one
+    let walls.Out { paths: added, inner: deep } = move more
+    for p in move added {
+        if p.role is .OuterWall { p.role = .InnerWall }
+        paths.push(move p)
+    }
+    walls.Out { paths: move paths, inner: geom.union(geom.diff(inner, rest), deep) }
+}
+
+/// For each layer, the first one that has the same walls.
+priv fn twins(outlines: [geom.Polys], slabs: [path.Slab], s: conf.Settings) -> Vec<u64> {
+    let from: Vec<u64> = [i for i in 0..outlines.len()]
+    // Fuzzy skin differs on every layer.
+    if !(s.fuzzy_skin is .None) { return from }
+    // With an extra wall on every other layer, the pattern repeats after two.
+    let step: u64 = if s.alternate_extra_wall { 2 } else { 1 }
+    for i in step + 1..outlines.len() {
+        let j = i - step
+        if j == 0 || slabs[i].height() != slabs[j].height() { continue }
+        if s.only_one_wall_top && (i + 1 >= outlines.len() || outlines[i + 1] != outlines[i]) { continue }
+        if outlines[i] == outlines[j] && outlines[i - 1] == outlines[j - 1] { from[i] = from[j] }
+    }
+    from
+}
+
+priv fn all_fills(b: Body, slabs: [path.Slab], tool: u8) -> Vec<Vec<path.Path>> needs { std.tasks.Tasks } {
+    let n = b.areas.len()
+    let bolts: Vec<Vec<geom.Line>> = if b.s.sparse_infill_pattern is .Lightning {
+        let sparse: Vec<geom.Polys> = [a.sparse.clone() for a in b.areas]
+        let tops: Vec<geom.Polys> = [a.internal_bridge.clone() for a in b.areas]
+        infill.lightning(sparse, tops, conf.um(b.s.sparse_infill_line_width), b.s)
+    } else { [] }
+    let none: Vec<geom.Line> = []
+    let rows: Vec<u64> = [i for i in 0..n]
+    let pairs = if b.s.infill_combination { combined(b, slabs) } else { [] }
+    std.tasks.par_map_dynamic(rows, 2, { i =>
+        let at = Place { layer: i, z: slabs[i].top, height: slabs[i].height(), tool }
+        let pair = Pair { thick: if i < pairs.len() { pairs[i].clone() } else { geom.Polys.none() }, skipped: if i + 1 < pairs.len() { pairs[i + 1].clone() } else { geom.Polys.none() } }
+        fills(b.areas[i], at, if i < bolts.len() { bolts[i] } else { none }, pair, i + 1 == n, b.s)
+    })
+}
+
+/// For every second layer, the sparse area that it shares with the layer below. It is printed
+/// once, twice as thick, where the nozzle can do that.
+priv fn combined(b: Body, slabs: [path.Slab]) -> Vec<geom.Polys> needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = [i for i in 0..b.areas.len()]
+    let limit = conf.um(b.s.nozzle_diameter)
+    std.tasks.par_map_dynamic(rows, 4, { i =>
+        if i % 2 == 0 || slabs[i].height() + slabs[i - 1].height() > limit { geom.Polys.none() } else { geom.intersect(b.areas[i].sparse, b.areas[i - 1].sparse) }
+    })
+}

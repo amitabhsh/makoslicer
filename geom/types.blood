@@ -1,0 +1,47 @@
+/// Plane geometry in whole micrometres. All coordinates are `i64` micrometres, so orientation
+/// tests are exact. Nothing here knows about printing.
+namespace geom
+
+/// Largest coordinate that callers may use: 10 m. Products of two differences stay in `i64`.
+pub const geom.MAX_COORD: i64 = 10_000_000
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct geom.Pt { pub x: i64, pub y: i64 }
+
+pub fn geom.pt(x: i64, y: i64) -> geom.Pt { geom.Pt { x, y } }
+
+/// A closed outline. The last point joins the first and is not repeated.
+@derive(std.Eq, std.Show)
+pub struct geom.Loop { pub pts: Vec<geom.Pt> }
+
+/// A set of closed outlines that bound an area. Outer outlines run counterclockwise, holes run
+/// clockwise, and no two outlines cross (touching at a point is allowed). Every function that
+/// returns `Polys` returns it in this form.
+@derive(std.Eq, std.Show)
+pub struct geom.Polys { pub loops: Vec<geom.Loop> }
+
+/// An open path.
+@derive(std.Eq, std.Show)
+pub struct geom.Line { pub pts: Vec<geom.Pt> }
+
+/// An axis-aligned box. Empty when `min.x > max.x`.
+@derive(Copy, std.Eq, std.Show)
+pub struct geom.Box { pub min: geom.Pt, pub max: geom.Pt }
+
+pub fn geom.Polys.none() -> geom.Polys { geom.Polys { loops: [] } }
+pub fn geom.Polys.is_empty(p: geom.Polys) -> bool { p.loops.is_empty() }
+
+/// Above zero when `p` is left of the way from `a` to `b`, zero on it, below zero right of it.
+@inline
+pub fn geom.cross(a: geom.Pt, b: geom.Pt, p: geom.Pt) -> i64 {
+    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+}
+
+@inline
+pub fn geom.dist2(a: geom.Pt, b: geom.Pt) -> i64 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    dx * dx + dy * dy
+}
+
+@inline
+pub fn geom.dist(a: geom.Pt, b: geom.Pt) -> f64 { geom.dist2(a, b).to_f64().sqrt() }

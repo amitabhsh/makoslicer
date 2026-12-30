@@ -1,0 +1,20 @@
+Package {
+    name: "engine"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "geom", caps: [] }
+        Dep { name: "model", caps: [] }
+        Dep { name: "conf", caps: [] }
+        Dep { name: "path", caps: [] }
+        Dep { name: "cut", caps: [] }
+        Dep { name: "walls", caps: [] }
+        Dep { name: "surf", caps: [] }
+        Dep { name: "infill", caps: [] }
+        Dep { name: "support", caps: [] }
+        Dep { name: "gcode", caps: [] }
+        Dep { name: "tower", caps: [] }
+        Dep { name: "calib", caps: [] }
+    ]
+}

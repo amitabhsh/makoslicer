@@ -1,0 +1,235 @@
+/// Every setting, with a default that prints PLA with a 0.4 mm nozzle. Lengths are millimetres,
+/// speeds mm/s, accelerations mm/s², temperatures °C, densities 0 to 1. Field names are the keys
+/// that profile files use, so that profiles from other slicers can be read.
+namespace conf
+
+@derive(Copy, std.Eq, std.Show) pub enum conf.Flavor { Marlin, Klipper, RepRap, Bambu }
+@derive(Copy, std.Eq, std.Show) pub enum conf.Pattern { Grid, Lines, Triangles, TriHexagon, Cubic, AdaptiveCubic, Gyroid, Honeycomb, Concentric, Rectilinear, AlignedRectilinear, Monotonic, MonotonicLine, CrossHatch, Lightning, HilbertCurve, ArchimedeanChords, ZigZag, QuarterCubic, SupportCubic, Honeycomb3D, LateralHoneycomb, LateralLattice, TpmsD, TpmsFK }
+@derive(Copy, std.Eq, std.Show) pub enum conf.WallGenerator { Classic, Arachne }
+@derive(Copy, std.Eq, std.Show) pub enum conf.WallOrder { InnerOuter, OuterInner, InnerOuterInner }
+@derive(Copy, std.Eq, std.Show) pub enum conf.Seam { Nearest, Aligned, Back, Random }
+@derive(Copy, std.Eq, std.Show) pub enum conf.Scarf { None, External, All }
+@derive(Copy, std.Eq, std.Show) pub enum conf.SupportType { NormalAuto, TreeAuto }
+@derive(Copy, std.Eq, std.Show) pub enum conf.Brim { Auto, None, Outer, Inner, OuterAndInner, Ears }
+@derive(Copy, std.Eq, std.Show) pub enum conf.Fuzzy { None, External, All }
+@derive(Copy, std.Eq, std.Show) pub enum conf.Ironing { None, Top, Topmost, AllSolid }
+@derive(Copy, std.Eq, std.Show) pub enum conf.ZHop { Normal, Slope, Spiral }
+
+/// What is loaded in one extruder.
+@derive(std.Show)
+pub struct conf.Filament {
+    pub filament_type: str = "PLA"
+    pub filament_diameter: f64 = 1.75
+    /// g/cm³
+    pub filament_density: f64 = 1.24
+    /// Per kilogram.
+    pub filament_cost: f64 = 20.0
+    pub filament_colour: str = "#26A69A"
+    pub filament_flow_ratio: f64 = 0.98
+    /// mm³/s; no move extrudes faster.
+    pub filament_max_volumetric_speed: f64 = 15.0
+    pub nozzle_temperature: i64 = 220
+    pub nozzle_temperature_initial_layer: i64 = 220
+    pub hot_plate_temp: i64 = 55
+    pub hot_plate_temp_initial_layer: i64 = 55
+    /// Zero leaves pressure advance to the printer.
+    pub pressure_advance: f64 = 0.0
+    /// Fan speeds, 0 to 100.
+    pub fan_min_speed: f64 = 60.0
+    pub fan_max_speed: f64 = 100.0
+    pub overhang_fan_speed: f64 = 100.0
+    pub close_fan_the_first_x_layers: u64 = 1
+    /// Layers faster than this many seconds get more fan, up to the maximum.
+    pub fan_cooling_layer_time: f64 = 80.0
+    /// Layers faster than this many seconds are slowed down, but not below `slow_down_min_speed`.
+    pub slow_down_layer_time: f64 = 8.0
+    pub slow_down_min_speed: f64 = 20.0
+}
+
+@derive(std.Show)
+pub struct conf.Settings {
+    // Printer
+    pub printer_model: str = "Generic 250"
+    pub gcode_flavor: conf.Flavor = .Marlin
+    pub bed_size_x: f64 = 250.0
+    pub bed_size_y: f64 = 250.0
+    pub printable_height: f64 = 250.0
+    pub nozzle_diameter: f64 = 0.4
+    pub machine_max_speed_x: f64 = 500.0
+    pub machine_max_speed_y: f64 = 500.0
+    pub machine_max_speed_z: f64 = 20.0
+    pub machine_max_speed_e: f64 = 30.0
+    pub machine_max_acceleration_x: f64 = 10000.0
+    pub machine_max_acceleration_y: f64 = 10000.0
+    pub machine_max_acceleration_z: f64 = 500.0
+    pub machine_max_acceleration_e: f64 = 5000.0
+    pub machine_max_jerk_x: f64 = 9.0
+    pub machine_max_jerk_y: f64 = 9.0
+    pub machine_start_gcode: str = "G28\nG1 Z5 F3000\n"
+    pub machine_end_gcode: str = "M104 S0\nM140 S0\nG91\nG1 Z5 F600\nG90\nG28 X\nM84\n"
+    pub layer_change_gcode: str = ""
+    pub change_filament_gcode: str = ""
+    pub use_relative_e_distances: bool = true
+    pub retraction_length: f64 = 0.8
+    pub retraction_speed: f64 = 30.0
+    pub deretraction_speed: f64 = 30.0
+    pub retraction_minimum_travel: f64 = 1.0
+    pub retract_restart_extra: f64 = 0.0
+    pub z_hop: f64 = 0.4
+    pub z_hop_types: conf.ZHop = .Normal
+    pub wipe: bool = true
+    pub wipe_distance: f64 = 1.0
+    // Filaments, one for each extruder in use
+    pub filaments: Vec<conf.Filament> = []
+
+    // Quality
+    pub layer_height: f64 = 0.2
+    pub initial_layer_print_height: f64 = 0.2
+    pub adaptive_layer_height: bool = false
+    pub min_layer_height: f64 = 0.08
+    pub max_layer_height: f64 = 0.28
+    pub line_width: f64 = 0.42
+    pub initial_layer_line_width: f64 = 0.5
+    pub outer_wall_line_width: f64 = 0.42
+    pub inner_wall_line_width: f64 = 0.45
+    pub top_surface_line_width: f64 = 0.42
+    pub internal_solid_infill_line_width: f64 = 0.42
+    pub sparse_infill_line_width: f64 = 0.45
+    pub support_line_width: f64 = 0.42
+    pub seam_position: conf.Seam = .Aligned
+    pub seam_gap: f64 = 0.04
+    /// Lets outer walls start and end in a ramp instead of a step.
+    pub seam_slope_type: conf.Scarf = .None
+    /// Where the ramp starts, as a share of the layer height, and how long it is.
+    pub seam_slope_start_height: f64 = 0.0
+    pub seam_slope_min_length: f64 = 20.0
+    pub seam_slope_steps: u64 = 10
+    pub resolution: f64 = 0.012
+    pub enable_arc_fitting: bool = false
+    pub slice_closing_radius: f64 = 0.049
+    pub xy_hole_compensation: f64 = 0.0
+    pub xy_contour_compensation: f64 = 0.0
+    pub elefant_foot_compensation: f64 = 0.1
+    pub precise_outer_wall: bool = false
+    pub ironing_type: conf.Ironing = .None
+    pub ironing_flow: f64 = 0.1
+    pub ironing_spacing: f64 = 0.15
+    pub ironing_speed: f64 = 30.0
+    pub only_one_wall_top: bool = false
+
+    // Strength
+    pub wall_loops: u64 = 2
+    pub wall_generator: conf.WallGenerator = .Arachne
+    pub wall_sequence: conf.WallOrder = .InnerOuter
+    /// For variable-width walls, in millimetres: narrower parts of the model are left out, no
+    /// line gets narrower, and walls change their number over this length.
+    pub min_feature_size: f64 = 0.1
+    pub min_bead_width: f64 = 0.34
+    pub wall_transition_length: f64 = 0.4
+    pub detect_thin_wall: bool = true
+    pub detect_overhang_wall: bool = true
+    pub alternate_extra_wall: bool = false
+    pub top_shell_layers: u64 = 5
+    pub bottom_shell_layers: u64 = 3
+    pub top_shell_thickness: f64 = 1.0
+    pub bottom_shell_thickness: f64 = 0.0
+    pub top_surface_pattern: conf.Pattern = .MonotonicLine
+    pub bottom_surface_pattern: conf.Pattern = .Monotonic
+    pub internal_solid_infill_pattern: conf.Pattern = .Monotonic
+    pub sparse_infill_density: f64 = 0.15
+    pub sparse_infill_pattern: conf.Pattern = .Grid
+    pub infill_direction: f64 = 45.0
+    pub infill_wall_overlap: f64 = 0.15
+    pub infill_combination: bool = false
+    pub minimum_sparse_infill_area: f64 = 15.0
+    pub bridge_flow: f64 = 1.0
+    pub bridge_angle: f64 = 0.0
+    pub print_flow_ratio: f64 = 1.0
+
+    // Speed
+    pub initial_layer_speed: f64 = 50.0
+    pub initial_layer_infill_speed: f64 = 80.0
+    pub outer_wall_speed: f64 = 120.0
+    pub inner_wall_speed: f64 = 200.0
+    pub small_perimeter_speed: f64 = 60.0
+    pub small_perimeter_threshold: f64 = 0.0
+    pub sparse_infill_speed: f64 = 200.0
+    pub internal_solid_infill_speed: f64 = 200.0
+    pub top_surface_speed: f64 = 100.0
+    pub gap_infill_speed: f64 = 100.0
+    pub support_speed: f64 = 120.0
+    pub support_interface_speed: f64 = 80.0
+    pub bridge_speed: f64 = 30.0
+    pub internal_bridge_speed: f64 = 50.0
+    pub enable_overhang_speed: bool = true
+    /// Speeds where 25, 50, 75 and 100 percent of the line hangs over the layer below.
+    pub overhang_1_4_speed: f64 = 60.0
+    pub overhang_2_4_speed: f64 = 45.0
+    pub overhang_3_4_speed: f64 = 30.0
+    pub overhang_4_4_speed: f64 = 15.0
+    pub travel_speed: f64 = 350.0
+    pub default_acceleration: f64 = 5000.0
+    pub outer_wall_acceleration: f64 = 2500.0
+    pub inner_wall_acceleration: f64 = 5000.0
+    pub top_surface_acceleration: f64 = 2000.0
+    pub initial_layer_acceleration: f64 = 500.0
+    pub travel_acceleration: f64 = 8000.0
+    pub default_jerk: f64 = 0.0
+
+    // Support
+    pub enable_support: bool = false
+    pub support_type: conf.SupportType = .TreeAuto
+    /// Degrees from level: flatter than this gets support.
+    pub support_threshold_angle: f64 = 30.0
+    pub support_on_build_plate_only: bool = false
+    pub support_base_pattern_spacing: f64 = 2.5
+    pub support_interface_top_layers: u64 = 2
+    pub support_interface_bottom_layers: u64 = 2
+    pub support_interface_spacing: f64 = 0.5
+    pub support_top_z_distance: f64 = 0.2
+    pub support_bottom_z_distance: f64 = 0.2
+    pub support_object_xy_distance: f64 = 0.35
+    pub support_expansion: f64 = 0.0
+    pub bridge_no_support: bool = false
+    pub tree_support_branch_angle: f64 = 40.0
+    pub tree_support_branch_diameter: f64 = 2.0
+    pub tree_support_branch_distance: f64 = 5.0
+    pub tree_support_wall_count: u64 = 1
+    pub raft_layers: u64 = 0
+    pub raft_expansion: f64 = 1.5
+    pub raft_contact_distance: f64 = 0.1
+
+    // Other
+    pub skirt_loops: u64 = 0
+    pub skirt_distance: f64 = 2.0
+    pub skirt_height: u64 = 1
+    pub brim_type: conf.Brim = .None
+    pub brim_width: f64 = 5.0
+    pub brim_object_gap: f64 = 0.1
+    /// Which extruder prints what, from 1. Zero means the object's own.
+    pub wall_filament: u64 = 0
+    pub sparse_infill_filament: u64 = 0
+    pub solid_infill_filament: u64 = 0
+    pub support_filament: u64 = 0
+    pub support_interface_filament: u64 = 0
+    pub enable_prime_tower: bool = false
+    pub prime_tower_width: f64 = 35.0
+    pub prime_volume: f64 = 45.0
+    pub single_extruder_multi_material: bool = true
+    pub wipe_tower_x: f64 = 15.0
+    pub wipe_tower_y: f64 = 200.0
+    pub spiral_mode: bool = false
+    pub fuzzy_skin: conf.Fuzzy = .None
+    pub fuzzy_skin_thickness: f64 = 0.3
+    pub fuzzy_skin_point_distance: f64 = 0.8
+    pub reduce_crossing_wall: bool = false
+    pub reduce_infill_retraction: bool = true
+    pub exclude_object: bool = true
+    pub gcode_comments: bool = false
+}
+
+pub fn conf.Settings.default() -> conf.Settings { conf.Settings { filaments: [conf.Filament {}] } }
+
+/// Millimetres as whole micrometres.
+@inline
+pub fn conf.um(mm: f64) -> i64 { (mm * 1000.0).round().to_i64() }

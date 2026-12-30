@@ -1,0 +1,113 @@
+namespace model
+
+/// A cube of side 10 mm from (0, 0, 0) to (10, 10, 10), twelve triangles facing outward and
+/// counterclockwise seen from outside.
+priv fn fixture_cube() -> model.Mesh {
+    let verts: Vec<model.V3> = []
+    verts.push(model.v3(0.0, 0.0, 0.0))
+    verts.push(model.v3(10.0, 0.0, 0.0))
+    verts.push(model.v3(10.0, 10.0, 0.0))
+    verts.push(model.v3(0.0, 10.0, 0.0))
+    verts.push(model.v3(0.0, 0.0, 10.0))
+    verts.push(model.v3(10.0, 0.0, 10.0))
+    verts.push(model.v3(10.0, 10.0, 10.0))
+    verts.push(model.v3(0.0, 10.0, 10.0))
+    let t: [u32; 36] = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5]
+    let tris: Vec<model.Tri> = []
+    for i in 0..12 {
+        tris.push(model.Tri { a: t[3 * i], b: t[3 * i + 1], c: t[3 * i + 2] })
+    }
+    model.Mesh { verts, tris }
+}
+
+/// The corners of a mesh, three per triangle, as `model.weld` takes them.
+priv fn fixture_corners(m: model.Mesh) -> Vec<model.V3> {
+    let out: Vec<model.V3> = []
+    for t in m.tris {
+        out.push(m.verts[t.a.to_u64()])
+        out.push(m.verts[t.b.to_u64()])
+        out.push(m.verts[t.c.to_u64()])
+    }
+    out
+}
+
+/// The mesh as an ASCII STL, one facet per triangle.
+priv fn fixture_ascii(m: model.Mesh) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("solid cube\n")
+    for t in m.tris {
+        out.push_str("  facet normal 0 0 0\n    outer loop\n")
+        for k in [t.a, t.b, t.c] {
+            let v = m.verts[k.to_u64()]
+            out.push_str("      vertex ${v.x} ${v.y} ${v.z}\n")
+        }
+        out.push_str("    endloop\n  endfacet\n")
+    }
+    out.push_str("endsolid cube\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The mesh as an OBJ file: one `v` line per corner and one `f` line per triangle.
+priv fn fixture_obj(m: model.Mesh) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for v in m.verts {
+        out.push_str("v ${v.x} ${v.y} ${v.z}\n")
+    }
+    for t in m.tris {
+        out.push_str("f ${t.a.to_u64() + 1} ${t.b.to_u64() + 1} ${t.c.to_u64() + 1}\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A ZIP archive holding one file, packed as a single stored deflate block. Used to test inflation.
+priv fn fixture_zip_deflated(name: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let central = std.bytes.Bytes.new()
+    let packed = body.len() + 5
+    let len = body.len()
+    out.push_u32_le(0x04034b50)
+    out.push_u16_le(20)
+    out.push_u16_le(0)
+    out.push_u16_le(8)
+    out.push_u16_le(0)
+    out.push_u16_le(0x21)
+    out.push_u32_le(0)
+    out.push_u32_le(packed.to_u32())
+    out.push_u32_le(len.to_u32())
+    out.push_u16_le(name.len().to_u16())
+    out.push_u16_le(0)
+    out.push_str(name)
+    out.push_byte(1)
+    out.push_u16_le(len.to_u16())
+    out.push_u16_le(len.to_u16() ^ 0xFFFF)
+    out.push_bytes(body)
+    central.push_u32_le(0x02014b50)
+    central.push_u16_le(20)
+    central.push_u16_le(20)
+    central.push_u16_le(0)
+    central.push_u16_le(8)
+    central.push_u16_le(0)
+    central.push_u16_le(0x21)
+    central.push_u32_le(0)
+    central.push_u32_le(packed.to_u32())
+    central.push_u32_le(len.to_u32())
+    central.push_u16_le(name.len().to_u16())
+    central.push_u16_le(0)
+    central.push_u16_le(0)
+    central.push_u16_le(0)
+    central.push_u16_le(0)
+    central.push_u32_le(0)
+    central.push_u32_le(0)
+    central.push_str(name)
+    let dir = out.len()
+    out.push_bytes(central.view_of())
+    out.push_u32_le(0x06054b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(central.len().to_u32())
+    out.push_u32_le(dir.to_u32())
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}

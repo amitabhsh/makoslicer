@@ -1,0 +1,116 @@
+/// Outlines of meshes with holes or unmatched edges: the nearest loose ends are joined first.
+namespace cut
+
+/// The widest gap that is bridged, in micrometres. The steps before it keep near ends together
+/// and keep the search cheap.
+priv const GAPS: [i64; 5] = [2, 20, 100, 500, 2000]
+
+/// A loose end. End `2 * c` is where chain `c` starts and end `2 * c + 1` is where it stops.
+@derive(Copy)
+priv struct End { cx: i64, cy: i64, id: u64, at: geom.Pt }
+
+/// Two ends that could be joined. `turned` is 1 when a chain would have to run backwards.
+@derive(Copy)
+priv struct Pair { d: i64, turned: u64, a: u64, b: u64 }
+
+priv const FREE: u64 = std.u64.MAX
+
+priv fn end_point(chains: [Chain], id: u64) -> geom.Pt {
+    let c = id / 2
+    if id % 2 == 0 { chains[c].pts[0] } else { chains[c].pts[chains[c].pts.len() - 1] }
+}
+
+priv fn heal(chains: [Chain], mut loops: Vec<geom.Loop>) {
+    let link: Vec<u64> = Vec.filled(chains.len() * 2, FREE)
+    for gap in GAPS { join_within(chains, gap, mut link) }
+    gather(chains, link, mut loops)
+}
+
+/// `a / b` rounded down, for `b` above zero.
+priv fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { -((-a + b - 1) / b) } }
+
+priv fn by_cell(a: End, b: End) -> Ordering {
+    if a.cy != b.cy { return a.cy.cmp(b.cy) }
+    if a.cx != b.cx { return a.cx.cmp(b.cx) }
+    a.id.cmp(b.id)
+}
+
+/// Joins the loose ends that are at most `gap` apart, the closest first.
+priv fn join_within(chains: [Chain], gap: i64, mut link: Vec<u64>) {
+    let ends: Vec<End> = []
+    for id in 0..link.len() {
+        if link[id] != FREE { continue }
+        let at = end_point(chains, id)
+        ends.push(End { cx: floor_div(at.x, gap), cy: floor_div(at.y, gap), id, at })
+    }
+    if ends.is_empty() { return }
+    ends.sort_by { a, b => by_cell(a, b) }
+    let pairs: Vec<Pair> = []
+    for e in ends {
+        for dy in [-1i64, 0, 1] {
+            let row = e.cy + dy
+            let (lo, hi): (u64, u64) = (0, ends.len())
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let o = ends[mid]
+                if o.cy < row || (o.cy == row && o.cx < e.cx - 1) { lo = mid + 1 } else { hi = mid }
+            }
+            while lo < ends.len() && ends[lo].cy == row && ends[lo].cx <= e.cx + 1 {
+                let o = ends[lo]
+                lo += 1
+                if o.id <= e.id { continue }
+                let d = geom.dist2(e.at, o.at)
+                if d > gap * gap || (o.id / 2 == e.id / 2 && !may_close(chains[e.id / 2], d)) { continue }
+                pairs.push(Pair { d, turned: if e.id % 2 == o.id % 2 { 1 } else { 0 }, a: e.id, b: o.id })
+            }
+        }
+    }
+    pairs.sort_by { a, b => if a.d != b.d { a.d.cmp(b.d) } else if a.turned != b.turned { a.turned.cmp(b.turned) } else if a.a != b.a { a.a.cmp(b.a) } else { a.b.cmp(b.b) } }
+    for p in pairs {
+        if link[p.a] == FREE && link[p.b] == FREE {
+            link[p.a] = p.b
+            link[p.b] = p.a
+        }
+    }
+}
+
+/// A chain may close on itself only when it is much longer than the gap, so that a lone short
+/// piece looks for neighbours first.
+priv fn may_close(c: Chain, d2: i64) -> bool {
+    if d2 == 0 { return true }
+    let gap = d2.to_f64().sqrt()
+    let length = 0.0
+    for i in 1..c.pts.len() {
+        length += geom.dist(c.pts[i - 1], c.pts[i])
+        if length >= 2.0 * gap { return true }
+    }
+    false
+}
+
+/// Follows the joins into outlines. What still has a loose end is left out.
+priv fn gather(chains: [Chain], link: [u64], mut loops: Vec<geom.Loop>) {
+    let used: Vec<bool> = Vec.filled(chains.len(), false)
+    // First the runs with a loose end, to set them aside; what remains are rings.
+    for id in 0..link.len() {
+        if link[id] != FREE || used[id / 2] { continue }
+        let at = id
+        loop {
+            used[at / 2] = true
+            let out = link[at ^ 1]
+            if out == FREE || used[out / 2] { break }
+            at = out
+        }
+    }
+    for c in 0..chains.len() {
+        if used[c] { continue }
+        let pts: Vec<geom.Pt> = []
+        let at = c * 2
+        while !used[at / 2] {
+            used[at / 2] = true
+            let p = chains[at / 2].pts.view_of()
+            for i in 0..p.len() { add_point(mut pts, p[if at % 2 == 0 { i } else { p.len() - 1 - i }]) }
+            at = link[at ^ 1]
+        }
+        push_loop(mut loops, move pts)
+    }
+}

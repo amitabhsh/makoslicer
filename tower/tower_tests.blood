@@ -1,0 +1,113 @@
+namespace tower
+
+priv fn square(x: i64, tool: u8) -> path.Path {
+    path.Path { pts: rectangle(x, 50000, x + 10000, 60000), role: .OuterWall, width: 420, closed: true, tool }
+}
+
+/// Two tools: layer 0 changes once, layer 1 twice, layer 2 not at all, layer 3 once, layer 4 not.
+priv fn two_tools() -> path.Plan {
+    let tools: [[u8; 3]; 5] = [[0, 1, 1], [1, 0, 1], [1, 1, 1], [0, 0, 0], [0, 0, 0]]
+    let layers: Vec<path.Layer> = []
+    for i in 0..5 {
+        let paths: Vec<path.Path> = []
+        for k in 0..3 { paths.push(square(50000 + 20000 * k.to_i64(), tools[i][k])) }
+        let z = i.to_i64() * 200
+        layers.push(path.Layer { slab: path.Slab { bottom: z, top: z + 200 }, paths, object: [0, 0, 0], outline: geom.Polys.none() })
+    }
+    path.Plan { layers, objects: ["a"] }
+}
+
+priv fn settings() -> conf.Settings {
+    let s = conf.Settings.default()
+    s.enable_prime_tower = true
+    s.prime_volume = 45.0
+    s.prime_tower_width = 30.0
+    s.wipe_tower_x = 100.0
+    s.wipe_tower_y = 150.0
+    s
+}
+
+priv fn built(mut plan: path.Plan, s: conf.Settings) {
+    provide { std.tasks.Tasks.Deterministic } { tower.build(mut plan, s) }
+}
+
+priv fn volume(p: path.Path) -> f64 { p.length() / 1000.0 * path.section(p.width, 200) }
+
+/// The purges of a layer: open tower paths that run along x first.
+priv fn purges(l: path.Layer) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..l.paths.len() {
+        let p = l.paths[k]
+        if p.role == .PrimeTower && !p.closed && p.pts[0].y == p.pts[1].y { out.push(k) }
+    }
+    out
+}
+
+test "every change of tool gets exactly the purge volume, right after the change" {
+    let plan = two_tools()
+    built(mut plan, settings())
+    let wanted: [u64; 5] = [1, 2, 0, 1, 0]
+    let tool: u8 = 0
+    for i in 0..5 {
+        let l = plan.layers[i]
+        let found = purges(l)
+        assert found.len() == wanted[i]
+        for k in found {
+            assert (volume(l.paths[k]) - 45.0).abs() < 0.01
+        }
+        assert l.object.len() == l.paths.len()
+        for k in 0..l.paths.len() {
+            if l.paths[k].tool != tool {
+                assert found.contains(k)
+                tool = l.paths[k].tool
+            }
+        }
+    }
+}
+
+test "the tower stands up to the last change, inside its footprint and no wider than asked" {
+    let s = settings()
+    let plan = two_tools()
+    let foot = geom.bounds(tower.footprint(plan, s))
+    built(mut plan, s)
+    assert geom.bounds(tower.footprint(plan, s)) == foot
+    assert foot.min.x == 100000 - 3 * 420 && foot.max.x == 130000 + 3 * 420 && foot.min.y == 150000 - 3 * 420
+    let depth = foot.max.y - foot.min.y - 6 * 420
+    for i in 0..5 {
+        let box = geom.Box.none()
+        let brims: u64 = 0
+        let walled = false
+        for p in plan.layers[i].paths {
+            if p.role == .Brim { brims += 1 }
+            if p.role != .PrimeTower { continue }
+            if p.closed { walled = true }
+            for q in p.pts { box = box.with(q) }
+        }
+        assert brims == (if i == 0 { 3 } else { 0 })
+        if i == 4 {
+            assert box.is_empty() && !walled
+            continue
+        }
+        assert walled
+        assert box.min.x == 100000 + 210 && box.max.x == 130000 - 210
+        assert box.min.y == 150000 + 210 && box.max.y == 150000 + depth - 210
+    }
+    // Layer 1 has two bands of zigzag, which do not overlap.
+    let l = plan.layers[1]
+    let found = purges(l)
+    let first = geom.Box.none()
+    for q in l.paths[found[0]].pts { first = first.with(q) }
+    for q in l.paths[found[1]].pts { assert q.y > first.max.y }
+}
+
+test "no tower without a second tool or without being asked for" {
+    let s = settings()
+    let plan = two_tools()
+    for l in mut plan.layers { for p in mut l.paths { p.tool = 1 } }
+    built(mut plan, s)
+    assert plan.layers[0].paths.len() == 3 && tower.footprint(plan, s).is_empty()
+    s.enable_prime_tower = false
+    let two = two_tools()
+    built(mut two, s)
+    assert two.layers[0].paths.len() == 3 && tower.footprint(two, s).is_empty()
+}

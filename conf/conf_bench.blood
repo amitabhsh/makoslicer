@@ -1,0 +1,47 @@
+namespace conf
+
+/// One set of a value that is accepted; the count of accepted sets is returned so the work is kept.
+priv fn accepted(mut s: conf.Settings, key: str, value: str) -> u64 {
+    try {
+        s.set(key, value)?
+        1
+    } catch {
+        conf.Unknown { .. } => 0,
+        conf.BadValue { .. } => 0,
+    }
+}
+
+/// A settings set of one percentage density, the most common single change.
+pub fn bench_set_density(mut b: std.perf.Bencher) -> u64 {
+    let s = conf.Settings.default()
+    let n: u64 = 0
+    while b.step() { n += accepted(mut s, "sparse_infill_density", "15%") }
+    n
+}
+
+/// A read of every key of the defaults, which is what a settings panel does on each redraw.
+pub fn bench_get_all_keys(mut b: std.perf.Bencher) -> u64 {
+    let s = conf.Settings.default()
+    let names: Vec<str> = []
+    for k in conf.keys() { names.push(k.key.clone()) }
+    let n: u64 = 0
+    while b.step() {
+        for i in 0..names.len() {
+            n += (conf.Settings.get(s, names[i]) ?? "").len()
+        }
+    }
+    n
+}
+
+/// Loading a full profile of every key, written by save_profile, into the defaults.
+pub fn bench_load_profile(mut b: std.perf.Bencher) -> u64 {
+    let text = conf.save_profile(conf.Settings.default())
+    let bytes = std.bytes.of_str(text)
+    let n: u64 = 0
+    while b.step() {
+        let s = conf.Settings.default()
+        let r = try { conf.load_profile(mut s, bytes)? } catch { conf.BadProfile { .. } => conf.Report { name: "", applied: [], ignored: [], inherits: "" } }
+        n += r.applied.len()
+    }
+    n
+}

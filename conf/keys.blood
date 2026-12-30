@@ -1,0 +1,465 @@
+/// The settings keys: one entry for every field of conf.Settings and conf.Filament, with what a user
+/// interface needs to show and check each one. Defaults are read from conf.Settings.default(), so a
+/// default is written only once, in settings.blood.
+namespace conf
+
+/// How a key's value is written: a number, a fraction shown as a percentage, a whole number, a yes
+/// or no toggle, one of a list of choices, or free text.
+@derive(Copy, std.Eq, std.Show) pub enum conf.Kind { Number, Percent, Whole, Toggle, Choice, Text }
+
+/// One settings key: its name, kind, unit, category, a label and help, its default as text, its
+/// limits and step, and its choices. Percentages have limits as fractions, from 0 to 1.
+@derive(std.Show)
+pub struct conf.KeyInfo {
+    pub key: str
+    pub kind: conf.Kind
+    pub unit: str
+    pub category: str
+    pub label: str
+    pub help: str
+    pub default: str
+    pub min: f64
+    pub max: f64
+    pub step: f64
+    pub choices: Vec<str>
+}
+
+/// Every settings key with its metadata, in the order of the settings. Filament keys are listed once
+/// and apply to every extruder; `key[2]` addresses the third extruder alone.
+pub fn conf.keys() -> Vec<conf.KeyInfo> {
+    let d = conf.Settings.default()
+    let names = key_names()
+    let out: Vec<conf.KeyInfo> = []
+    for i in 0..names.len() {
+        let .Some(info) = spec_for(names[i]) else { continue }
+        out.push(info)
+    }
+    for i in 0..out.len() {
+        let k = out[i].key.clone()
+        out[i].default = conf.Settings.get(d, k) ?? ""
+    }
+    out
+}
+
+/// The names of all keys, in the order of the settings.
+priv fn key_names() -> Vec<str> {
+    [
+        "printer_model",
+        "gcode_flavor",
+        "bed_size_x",
+        "bed_size_y",
+        "printable_height",
+        "nozzle_diameter",
+        "machine_max_speed_x",
+        "machine_max_speed_y",
+        "machine_max_speed_z",
+        "machine_max_speed_e",
+        "machine_max_acceleration_x",
+        "machine_max_acceleration_y",
+        "machine_max_acceleration_z",
+        "machine_max_acceleration_e",
+        "machine_max_jerk_x",
+        "machine_max_jerk_y",
+        "machine_start_gcode",
+        "machine_end_gcode",
+        "layer_change_gcode",
+        "change_filament_gcode",
+        "use_relative_e_distances",
+        "retraction_length",
+        "retraction_speed",
+        "deretraction_speed",
+        "retraction_minimum_travel",
+        "retract_restart_extra",
+        "z_hop",
+        "z_hop_types",
+        "wipe",
+        "wipe_distance",
+        "layer_height",
+        "initial_layer_print_height",
+        "adaptive_layer_height",
+        "min_layer_height",
+        "max_layer_height",
+        "line_width",
+        "initial_layer_line_width",
+        "outer_wall_line_width",
+        "inner_wall_line_width",
+        "top_surface_line_width",
+        "internal_solid_infill_line_width",
+        "sparse_infill_line_width",
+        "support_line_width",
+        "seam_position",
+        "seam_gap",
+        "seam_slope_type",
+        "seam_slope_start_height",
+        "seam_slope_min_length",
+        "seam_slope_steps",
+        "resolution",
+        "enable_arc_fitting",
+        "slice_closing_radius",
+        "xy_hole_compensation",
+        "xy_contour_compensation",
+        "elefant_foot_compensation",
+        "min_feature_size",
+        "min_bead_width",
+        "wall_transition_length",
+        "precise_outer_wall",
+        "ironing_type",
+        "ironing_flow",
+        "ironing_spacing",
+        "ironing_speed",
+        "only_one_wall_top",
+        "wall_loops",
+        "wall_generator",
+        "wall_sequence",
+        "detect_thin_wall",
+        "detect_overhang_wall",
+        "alternate_extra_wall",
+        "top_shell_layers",
+        "bottom_shell_layers",
+        "top_shell_thickness",
+        "bottom_shell_thickness",
+        "top_surface_pattern",
+        "bottom_surface_pattern",
+        "internal_solid_infill_pattern",
+        "sparse_infill_density",
+        "sparse_infill_pattern",
+        "infill_direction",
+        "infill_wall_overlap",
+        "infill_combination",
+        "minimum_sparse_infill_area",
+        "bridge_flow",
+        "bridge_angle",
+        "print_flow_ratio",
+        "initial_layer_speed",
+        "initial_layer_infill_speed",
+        "outer_wall_speed",
+        "inner_wall_speed",
+        "small_perimeter_speed",
+        "small_perimeter_threshold",
+        "sparse_infill_speed",
+        "internal_solid_infill_speed",
+        "top_surface_speed",
+        "gap_infill_speed",
+        "support_speed",
+        "support_interface_speed",
+        "bridge_speed",
+        "internal_bridge_speed",
+        "enable_overhang_speed",
+        "overhang_1_4_speed",
+        "overhang_2_4_speed",
+        "overhang_3_4_speed",
+        "overhang_4_4_speed",
+        "travel_speed",
+        "default_acceleration",
+        "outer_wall_acceleration",
+        "inner_wall_acceleration",
+        "top_surface_acceleration",
+        "initial_layer_acceleration",
+        "travel_acceleration",
+        "default_jerk",
+        "enable_support",
+        "support_type",
+        "support_threshold_angle",
+        "support_on_build_plate_only",
+        "support_base_pattern_spacing",
+        "support_interface_top_layers",
+        "support_interface_bottom_layers",
+        "support_interface_spacing",
+        "support_top_z_distance",
+        "support_bottom_z_distance",
+        "support_object_xy_distance",
+        "support_expansion",
+        "bridge_no_support",
+        "tree_support_branch_angle",
+        "tree_support_branch_diameter",
+        "tree_support_branch_distance",
+        "tree_support_wall_count",
+        "raft_layers",
+        "raft_expansion",
+        "raft_contact_distance",
+        "skirt_loops",
+        "skirt_distance",
+        "skirt_height",
+        "brim_type",
+        "brim_width",
+        "brim_object_gap",
+        "enable_prime_tower",
+        "prime_tower_width",
+        "prime_volume",
+        "single_extruder_multi_material",
+        "wipe_tower_x",
+        "wipe_tower_y",
+        "spiral_mode",
+        "fuzzy_skin",
+        "fuzzy_skin_thickness",
+        "fuzzy_skin_point_distance",
+        "reduce_crossing_wall",
+        "reduce_infill_retraction",
+        "exclude_object",
+        "gcode_comments",
+        "wall_filament",
+        "sparse_infill_filament",
+        "solid_infill_filament",
+        "support_filament",
+        "support_interface_filament",
+        "filament_type",
+        "filament_diameter",
+        "filament_density",
+        "filament_cost",
+        "filament_colour",
+        "filament_flow_ratio",
+        "filament_max_volumetric_speed",
+        "nozzle_temperature",
+        "nozzle_temperature_initial_layer",
+        "hot_plate_temp",
+        "hot_plate_temp_initial_layer",
+        "pressure_advance",
+        "fan_min_speed",
+        "fan_max_speed",
+        "overhang_fan_speed",
+        "close_fan_the_first_x_layers",
+        "fan_cooling_layer_time",
+        "slow_down_layer_time",
+        "slow_down_min_speed",
+    ]
+}
+
+/// The metadata of one key, built on its own so that a lookup does not build the whole table. The
+/// default is left empty; conf.keys() fills it in.
+priv fn spec_for(name: str) -> Option<conf.KeyInfo> {
+    match name {
+        "printer_model" => .Some(conf.text("printer_model", conf.doc("Printer", "Printer model", "Name of the printer, written into the G-code header."))),
+        "gcode_flavor" => .Some(conf.choice("gcode_flavor", conf.doc("Printer", "Firmware", "Which firmware dialect the G-code is written for."), ["marlin", "klipper", "reprapfirmware", "bambu"])),
+        "bed_size_x" => .Some(conf.num("bed_size_x", "Printer", "mm", 1.0, 2000.0, 0.1, "Bed width", "Printable width of the bed along X, in millimetres.")),
+        "bed_size_y" => .Some(conf.num("bed_size_y", "Printer", "mm", 1.0, 2000.0, 0.1, "Bed depth", "Printable depth of the bed along Y, in millimetres.")),
+        "printable_height" => .Some(conf.num("printable_height", "Printer", "mm", 1.0, 2000.0, 0.1, "Printable height", "Highest Z the printer can reach, in millimetres.")),
+        "nozzle_diameter" => .Some(conf.num("nozzle_diameter", "Printer", "mm", 0.1, 2.0, 0.01, "Nozzle diameter", "Diameter of the nozzle opening, in millimetres.")),
+        "machine_max_speed_x" => .Some(conf.num("machine_max_speed_x", "Printer", "mm/s", 1.0, 1000.0, 1.0, "Max speed X", "Fastest the X axis can move, in millimetres per second.")),
+        "machine_max_speed_y" => .Some(conf.num("machine_max_speed_y", "Printer", "mm/s", 1.0, 1000.0, 1.0, "Max speed Y", "Fastest the Y axis can move, in millimetres per second.")),
+        "machine_max_speed_z" => .Some(conf.num("machine_max_speed_z", "Printer", "mm/s", 0.1, 100.0, 0.1, "Max speed Z", "Fastest the Z axis can move, in millimetres per second.")),
+        "machine_max_speed_e" => .Some(conf.num("machine_max_speed_e", "Printer", "mm/s", 0.1, 500.0, 0.1, "Max speed extruder", "Fastest the extruder can push filament, in millimetres per second.")),
+        "machine_max_acceleration_x" => .Some(conf.num("machine_max_acceleration_x", "Printer", "mm/s²", 1.0, 100000.0, 1.0, "Max acceleration X", "Strongest acceleration the X axis can take, in millimetres per second squared.")),
+        "machine_max_acceleration_y" => .Some(conf.num("machine_max_acceleration_y", "Printer", "mm/s²", 1.0, 100000.0, 1.0, "Max acceleration Y", "Strongest acceleration the Y axis can take, in millimetres per second squared.")),
+        "machine_max_acceleration_z" => .Some(conf.num("machine_max_acceleration_z", "Printer", "mm/s²", 1.0, 10000.0, 1.0, "Max acceleration Z", "Strongest acceleration the Z axis can take, in millimetres per second squared.")),
+        "machine_max_acceleration_e" => .Some(conf.num("machine_max_acceleration_e", "Printer", "mm/s²", 1.0, 100000.0, 1.0, "Max acceleration extruder", "Strongest acceleration the extruder can take, in millimetres per second squared.")),
+        "machine_max_jerk_x" => .Some(conf.num("machine_max_jerk_x", "Printer", "mm/s", 0.0, 100.0, 0.1, "Max jerk X", "Sudden speed change the X axis can take at a corner, in millimetres per second.")),
+        "machine_max_jerk_y" => .Some(conf.num("machine_max_jerk_y", "Printer", "mm/s", 0.0, 100.0, 0.1, "Max jerk Y", "Sudden speed change the Y axis can take at a corner, in millimetres per second.")),
+        "machine_start_gcode" => .Some(conf.text("machine_start_gcode", conf.doc("Printer", "Start G-code", "G-code run before the first layer, to home and heat the printer."))),
+        "machine_end_gcode" => .Some(conf.text("machine_end_gcode", conf.doc("Printer", "End G-code", "G-code run after the last layer, to cool down and park the head."))),
+        "layer_change_gcode" => .Some(conf.text("layer_change_gcode", conf.doc("Printer", "Layer change G-code", "G-code run at each layer change."))),
+        "change_filament_gcode" => .Some(conf.text("change_filament_gcode", conf.doc("Printer", "Filament change G-code", "G-code run when the printer swaps filament."))),
+        "use_relative_e_distances" => .Some(conf.toggle("use_relative_e_distances", conf.doc("Printer", "Relative extrusion", "Whether the extruder counts relative distances rather than absolute ones."))),
+        "retraction_length" => .Some(conf.num("retraction_length", "Printer", "mm", 0.0, 20.0, 0.01, "Retraction length", "How far the filament is pulled back before a travel, in millimetres.")),
+        "retraction_speed" => .Some(conf.num("retraction_speed", "Printer", "mm/s", 1.0, 500.0, 1.0, "Retraction speed", "Speed of the pull back, in millimetres per second.")),
+        "deretraction_speed" => .Some(conf.num("deretraction_speed", "Printer", "mm/s", 0.0, 500.0, 1.0, "Unretraction speed", "Speed of the push forward after a retraction; zero means the retraction speed.")),
+        "retraction_minimum_travel" => .Some(conf.num("retraction_minimum_travel", "Printer", "mm", 0.0, 100.0, 0.1, "Minimum travel to retract", "Shortest travel that gets a retraction, in millimetres.")),
+        "retract_restart_extra" => .Some(conf.num("retract_restart_extra", "Printer", "mm", 0.0, 5.0, 0.01, "Extra restart", "Extra filament pushed after a retraction, in millimetres.")),
+        "z_hop" => .Some(conf.num("z_hop", "Printer", "mm", 0.0, 10.0, 0.01, "Z hop", "How far the head lifts over the print during a travel, in millimetres.")),
+        "z_hop_types" => .Some(conf.choice("z_hop_types", conf.doc("Printer", "Z hop style", "Path the head takes when it lifts."), ["normal", "slope", "spiral"])),
+        "wipe" => .Some(conf.toggle("wipe", conf.doc("Printer", "Wipe", "Whether the nozzle wipes along the path just before a retraction."))),
+        "wipe_distance" => .Some(conf.num("wipe_distance", "Printer", "mm", 0.0, 100.0, 0.1, "Wipe distance", "How far the nozzle wipes before it retracts, in millimetres.")),
+        "layer_height" => .Some(conf.num("layer_height", "Quality", "mm", 0.01, 1.5, 0.01, "Layer height", "Thickness of each layer, in millimetres.")),
+        "initial_layer_print_height" => .Some(conf.num("initial_layer_print_height", "Quality", "mm", 0.01, 2.0, 0.01, "First layer height", "Thickness of the first layer, in millimetres.")),
+        "adaptive_layer_height" => .Some(conf.toggle("adaptive_layer_height", conf.doc("Quality", "Adaptive layer height", "Whether the layer height changes with the shape of the model."))),
+        "min_layer_height" => .Some(conf.num("min_layer_height", "Quality", "mm", 0.01, 1.5, 0.01, "Minimum layer height", "Thinnest layer the adaptive mode may use, in millimetres.")),
+        "max_layer_height" => .Some(conf.num("max_layer_height", "Quality", "mm", 0.01, 1.5, 0.01, "Maximum layer height", "Thickest layer the adaptive mode may use, in millimetres.")),
+        "line_width" => .Some(conf.num("line_width", "Quality", "mm", 0.0, 10.0, 0.01, "Line width", "Width of most extrusion lines; zero means automatic (1.05 times the nozzle), and a percentage is a share of the nozzle.")),
+        "initial_layer_line_width" => .Some(conf.num("initial_layer_line_width", "Quality", "mm", 0.0, 10.0, 0.01, "First layer line width", "Width of the lines on the first layer; the same rules as line width apply.")),
+        "outer_wall_line_width" => .Some(conf.num("outer_wall_line_width", "Quality", "mm", 0.0, 10.0, 0.01, "Outer wall line width", "Width of the outside wall; the same rules as line width apply.")),
+        "inner_wall_line_width" => .Some(conf.num("inner_wall_line_width", "Quality", "mm", 0.0, 10.0, 0.01, "Inner wall line width", "Width of the inner walls; the same rules as line width apply.")),
+        "top_surface_line_width" => .Some(conf.num("top_surface_line_width", "Quality", "mm", 0.0, 10.0, 0.01, "Top surface line width", "Width of the top surface lines; the same rules as line width apply.")),
+        "internal_solid_infill_line_width" => .Some(conf.num("internal_solid_infill_line_width", "Quality", "mm", 0.0, 10.0, 0.01, "Solid infill line width", "Width of the solid infill lines; the same rules as line width apply.")),
+        "sparse_infill_line_width" => .Some(conf.num("sparse_infill_line_width", "Quality", "mm", 0.0, 10.0, 0.01, "Sparse infill line width", "Width of the sparse infill lines; the same rules as line width apply.")),
+        "support_line_width" => .Some(conf.num("support_line_width", "Quality", "mm", 0.0, 10.0, 0.01, "Support line width", "Width of the support lines; the same rules as line width apply.")),
+        "seam_position" => .Some(conf.choice("seam_position", conf.doc("Quality", "Seam position", "Where each wall loop starts and ends."), ["aligned", "nearest", "back", "random"])),
+        "seam_gap" => .Some(conf.num("seam_gap", "Quality", "mm", 0.0, 5.0, 0.01, "Seam gap", "How far the seam is pulled back to hide a gap, in millimetres.")),
+        "seam_slope_type" => .Some(conf.choice("seam_slope_type", conf.doc("Quality", "Seam slope", "Where the seam is sloped down into the wall: nowhere, on the outer walls, or on all walls."), ["none", "external", "all"])),
+        "seam_slope_start_height" => .Some(conf.num("seam_slope_start_height", "Quality", "mm", 0.0, 10.0, 0.01, "Seam slope start height", "Height above the layer bottom where the seam slope starts, in millimetres; a percentage is a share of the layer height.")),
+        "seam_slope_min_length" => .Some(conf.num("seam_slope_min_length", "Quality", "mm", 0.0, 100.0, 0.1, "Seam slope minimum length", "Shortest wall that gets a seam slope, in millimetres.")),
+        "seam_slope_steps" => .Some(conf.whole("seam_slope_steps", "Quality", "steps", 0.0, 100.0, "Seam slope steps", "Number of steps that the seam slope is split into.")),
+        "resolution" => .Some(conf.num("resolution", "Quality", "mm", 0.001, 0.5, 0.001, "Slicing resolution", "Smallest detail kept when the outline is simplified, in millimetres.")),
+        "enable_arc_fitting" => .Some(conf.toggle("enable_arc_fitting", conf.doc("Quality", "Arc fitting", "Whether runs of short straight moves are turned into arcs."))),
+        "slice_closing_radius" => .Some(conf.num("slice_closing_radius", "Quality", "mm", 0.0, 1.0, 0.001, "Slice closing radius", "Gaps smaller than twice this radius are closed when the model is sliced, in millimetres.")),
+        "xy_hole_compensation" => .Some(conf.num("xy_hole_compensation", "Quality", "mm", -1.0, 1.0, 0.001, "Hole compensation", "How much holes grow (positive) or shrink (negative) in the plane, in millimetres.")),
+        "xy_contour_compensation" => .Some(conf.num("xy_contour_compensation", "Quality", "mm", -1.0, 1.0, 0.001, "Outside compensation", "How much outer outlines grow (positive) or shrink (negative) in the plane, in millimetres.")),
+        "elefant_foot_compensation" => .Some(conf.num("elefant_foot_compensation", "Quality", "mm", 0.0, 2.0, 0.01, "Elephant foot compensation", "How far the first layer is pulled in to counter bulging at the bottom, in millimetres.")),
+        "min_feature_size" => .Some(conf.num("min_feature_size", "Quality", "mm", 0.01, 5.0, 0.01, "Minimum feature size", "Thinnest feature that is kept, in millimetres; a percentage is a share of the nozzle.")),
+        "min_bead_width" => .Some(conf.num("min_bead_width", "Quality", "mm", 0.01, 5.0, 0.01, "Minimum bead width", "Narrowest wall bead that is printed, in millimetres; a percentage is a share of the nozzle.")),
+        "wall_transition_length" => .Some(conf.num("wall_transition_length", "Strength", "mm", 0.0, 10.0, 0.01, "Wall transition length", "Length over which the wall count changes between two widths, in millimetres; a percentage is a share of the nozzle.")),
+        "precise_outer_wall" => .Some(conf.toggle("precise_outer_wall", conf.doc("Quality", "Precise outer wall", "Whether the outer wall follows the outline exactly, at a cost in speed."))),
+        "ironing_type" => .Some(conf.choice("ironing_type", conf.doc("Quality", "Ironing", "Which surfaces get a last pass of the nozzle to smooth them."), ["no ironing", "top", "topmost", "solid"])),
+        "ironing_flow" => .Some(conf.pct("ironing_flow", conf.doc("Quality", "Ironing flow", "Amount of filament used by the ironing pass, as a share of normal flow."))),
+        "ironing_spacing" => .Some(conf.num("ironing_spacing", "Quality", "mm", 0.01, 5.0, 0.01, "Ironing spacing", "Distance between ironing lines, in millimetres.")),
+        "ironing_speed" => .Some(conf.num("ironing_speed", "Quality", "mm/s", 1.0, 500.0, 1.0, "Ironing speed", "Speed of the ironing pass, in millimetres per second.")),
+        "only_one_wall_top" => .Some(conf.toggle("only_one_wall_top", conf.doc("Quality", "One wall on top", "Whether surfaces that are only top surface get a single wall."))),
+        "wall_loops" => .Some(conf.whole("wall_loops", "Strength", "walls", 0.0, 100.0, "Wall loops", "Number of perimeters around each outline.")),
+        "wall_generator" => .Some(conf.choice("wall_generator", conf.doc("Strength", "Wall generator", "How walls are made: classic walls, or arachne walls that vary in width to fill thin parts."), ["classic", "arachne"])),
+        "wall_sequence" => .Some(conf.choice("wall_sequence", conf.doc("Strength", "Wall order", "Order in which inner and outer walls are printed."), ["inner wall/outer wall", "outer wall/inner wall", "inner-outer-inner wall"])),
+        "detect_thin_wall" => .Some(conf.toggle("detect_thin_wall", conf.doc("Strength", "Thin wall detection", "Whether walls too thin for two lines are printed as one line."))),
+        "detect_overhang_wall" => .Some(conf.toggle("detect_overhang_wall", conf.doc("Strength", "Overhang wall detection", "Whether walls that hang over the layer below are marked for slower printing."))),
+        "alternate_extra_wall" => .Some(conf.toggle("alternate_extra_wall", conf.doc("Strength", "Alternate extra wall", "Whether the extra wall alternates between layers."))),
+        "top_shell_layers" => .Some(conf.whole("top_shell_layers", "Strength", "layers", 0.0, 200.0, "Top layers", "Number of solid layers under the top surface.")),
+        "bottom_shell_layers" => .Some(conf.whole("bottom_shell_layers", "Strength", "layers", 0.0, 200.0, "Bottom layers", "Number of solid layers above the bed.")),
+        "top_shell_thickness" => .Some(conf.num("top_shell_thickness", "Strength", "mm", 0.0, 100.0, 0.01, "Top thickness", "Thickness of the solid top, in millimetres; it overrides the top layer count when larger.")),
+        "bottom_shell_thickness" => .Some(conf.num("bottom_shell_thickness", "Strength", "mm", 0.0, 100.0, 0.01, "Bottom thickness", "Thickness of the solid bottom, in millimetres; it overrides the bottom layer count when larger.")),
+        "top_surface_pattern" => .Some(conf.choice("top_surface_pattern", conf.doc("Strength", "Top surface pattern", "Infill pattern of the top surface."), conf.pattern_choices())),
+        "bottom_surface_pattern" => .Some(conf.choice("bottom_surface_pattern", conf.doc("Strength", "Bottom surface pattern", "Infill pattern of the bottom surface."), conf.pattern_choices())),
+        "internal_solid_infill_pattern" => .Some(conf.choice("internal_solid_infill_pattern", conf.doc("Strength", "Solid infill pattern", "Infill pattern of solid layers inside the model."), conf.pattern_choices())),
+        "sparse_infill_density" => .Some(conf.pct("sparse_infill_density", conf.doc("Strength", "Infill density", "Share of the inside filled with sparse infill."))),
+        "sparse_infill_pattern" => .Some(conf.choice("sparse_infill_pattern", conf.doc("Strength", "Sparse infill pattern", "Infill pattern of the sparse infill."), conf.pattern_choices())),
+        "infill_direction" => .Some(conf.num("infill_direction", "Strength", "°", 0.0, 360.0, 1.0, "Infill angle", "Angle of the infill lines, in degrees.")),
+        "infill_wall_overlap" => .Some(conf.pct("infill_wall_overlap", conf.doc("Strength", "Infill wall overlap", "How far infill runs into the walls, as a share of the line width."))),
+        "infill_combination" => .Some(conf.toggle("infill_combination", conf.doc("Strength", "Infill combination", "Whether sparse infill is printed every few layers rather than every layer."))),
+        "minimum_sparse_infill_area" => .Some(conf.num("minimum_sparse_infill_area", "Strength", "mm²", 0.0, 1000.0, 1.0, "Minimum infill area", "Smallest area that gets sparse infill; smaller areas are printed solid, in square millimetres.")),
+        "bridge_flow" => .Some(conf.num("bridge_flow", "Strength", "ratio", 0.1, 2.0, 0.01, "Bridge flow", "Flow ratio used for bridges; one means normal flow.")),
+        "bridge_angle" => .Some(conf.num("bridge_angle", "Strength", "°", 0.0, 360.0, 1.0, "Bridge angle", "Angle of the lines over a bridge, in degrees.")),
+        "print_flow_ratio" => .Some(conf.num("print_flow_ratio", "Strength", "ratio", 0.5, 1.5, 0.01, "Print flow ratio", "Scales the flow of all extrusion; one means no change.")),
+        "initial_layer_speed" => .Some(conf.num("initial_layer_speed", "Speed", "mm/s", 1.0, 500.0, 1.0, "First layer speed", "Speed of the walls on the first layer, in millimetres per second.")),
+        "initial_layer_infill_speed" => .Some(conf.num("initial_layer_infill_speed", "Speed", "mm/s", 1.0, 500.0, 1.0, "First layer infill speed", "Speed of the infill on the first layer, in millimetres per second.")),
+        "outer_wall_speed" => .Some(conf.num("outer_wall_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Outer wall speed", "Speed of the outside wall, in millimetres per second.")),
+        "inner_wall_speed" => .Some(conf.num("inner_wall_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Inner wall speed", "Speed of the inner walls, in millimetres per second.")),
+        "small_perimeter_speed" => .Some(conf.num("small_perimeter_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Small perimeter speed", "Speed of the walls of small features, in millimetres per second; a percentage is a share of the outer wall speed.")),
+        "small_perimeter_threshold" => .Some(conf.num("small_perimeter_threshold", "Speed", "mm", 0.0, 100.0, 0.1, "Small perimeter size", "Outlines shorter than this get the small perimeter speed, in millimetres.")),
+        "sparse_infill_speed" => .Some(conf.num("sparse_infill_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Sparse infill speed", "Speed of the sparse infill, in millimetres per second.")),
+        "internal_solid_infill_speed" => .Some(conf.num("internal_solid_infill_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Solid infill speed", "Speed of the solid infill, in millimetres per second.")),
+        "top_surface_speed" => .Some(conf.num("top_surface_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Top surface speed", "Speed of the top surface, in millimetres per second.")),
+        "gap_infill_speed" => .Some(conf.num("gap_infill_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Gap fill speed", "Speed of the thin gap fill, in millimetres per second; a percentage is a share of the sparse infill speed.")),
+        "support_speed" => .Some(conf.num("support_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Support speed", "Speed of the support, in millimetres per second.")),
+        "support_interface_speed" => .Some(conf.num("support_interface_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Support interface speed", "Speed of the support interface, in millimetres per second; a percentage is a share of the support speed.")),
+        "bridge_speed" => .Some(conf.num("bridge_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Bridge speed", "Speed of bridges, in millimetres per second.")),
+        "internal_bridge_speed" => .Some(conf.num("internal_bridge_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Internal bridge speed", "Speed of bridges over sparse infill, in millimetres per second; a percentage is a share of the bridge speed.")),
+        "enable_overhang_speed" => .Some(conf.toggle("enable_overhang_speed", conf.doc("Speed", "Overhang speed", "Whether overhanging walls are slowed down by how far they hang over air."))),
+        "overhang_1_4_speed" => .Some(conf.num("overhang_1_4_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Overhang speed 25%", "Speed of a wall that is a quarter of its width over air; a percentage is a share of the outer wall speed.")),
+        "overhang_2_4_speed" => .Some(conf.num("overhang_2_4_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Overhang speed 50%", "Speed of a wall that is half its width over air; a percentage is a share of the outer wall speed.")),
+        "overhang_3_4_speed" => .Some(conf.num("overhang_3_4_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Overhang speed 75%", "Speed of a wall that is three quarters of its width over air; a percentage is a share of the outer wall speed.")),
+        "overhang_4_4_speed" => .Some(conf.num("overhang_4_4_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Overhang speed 100%", "Speed of a wall that is fully over air; a percentage is a share of the outer wall speed.")),
+        "travel_speed" => .Some(conf.num("travel_speed", "Speed", "mm/s", 1.0, 1000.0, 1.0, "Travel speed", "Speed of moves without extrusion, in millimetres per second.")),
+        "default_acceleration" => .Some(conf.num("default_acceleration", "Speed", "mm/s²", 1.0, 100000.0, 1.0, "Default acceleration", "Acceleration for moves that have no other setting, in millimetres per second squared.")),
+        "outer_wall_acceleration" => .Some(conf.num("outer_wall_acceleration", "Speed", "mm/s²", 1.0, 100000.0, 1.0, "Outer wall acceleration", "Acceleration of the outside wall, in millimetres per second squared.")),
+        "inner_wall_acceleration" => .Some(conf.num("inner_wall_acceleration", "Speed", "mm/s²", 1.0, 100000.0, 1.0, "Inner wall acceleration", "Acceleration of the inner walls, in millimetres per second squared.")),
+        "top_surface_acceleration" => .Some(conf.num("top_surface_acceleration", "Speed", "mm/s²", 1.0, 100000.0, 1.0, "Top surface acceleration", "Acceleration of the top surface, in millimetres per second squared.")),
+        "initial_layer_acceleration" => .Some(conf.num("initial_layer_acceleration", "Speed", "mm/s²", 1.0, 100000.0, 1.0, "First layer acceleration", "Acceleration on the first layer, in millimetres per second squared.")),
+        "travel_acceleration" => .Some(conf.num("travel_acceleration", "Speed", "mm/s²", 1.0, 100000.0, 1.0, "Travel acceleration", "Acceleration of moves without extrusion, in millimetres per second squared.")),
+        "default_jerk" => .Some(conf.num("default_jerk", "Speed", "mm/s", 0.0, 100.0, 0.1, "Default jerk", "Jerk for moves that have no other setting, in millimetres per second; zero leaves it to the printer.")),
+        "enable_support" => .Some(conf.toggle("enable_support", conf.doc("Support", "Generate supports", "Whether supports are generated under overhangs."))),
+        "support_type" => .Some(conf.choice("support_type", conf.doc("Support", "Support type", "Whether supports are normal pillars or branching trees."), ["normal(auto)", "tree(auto)"])),
+        "support_threshold_angle" => .Some(conf.num("support_threshold_angle", "Support", "°", 0.0, 90.0, 1.0, "Support angle", "Surfaces flatter than this angle from level get support, in degrees.")),
+        "support_on_build_plate_only" => .Some(conf.toggle("support_on_build_plate_only", conf.doc("Support", "Support on bed only", "Whether supports may only stand on the bed, not on the model."))),
+        "support_base_pattern_spacing" => .Some(conf.num("support_base_pattern_spacing", "Support", "mm", 0.1, 20.0, 0.1, "Support spacing", "Distance between support pillars, in millimetres.")),
+        "support_interface_top_layers" => .Some(conf.whole("support_interface_top_layers", "Support", "layers", 0.0, 20.0, "Interface layers on top", "Number of dense interface layers under the model.")),
+        "support_interface_bottom_layers" => .Some(conf.whole("support_interface_bottom_layers", "Support", "layers", 0.0, 20.0, "Interface layers below", "Number of dense interface layers on top of the support.")),
+        "support_interface_spacing" => .Some(conf.num("support_interface_spacing", "Support", "mm", 0.0, 10.0, 0.01, "Interface spacing", "Gap between interface lines, in millimetres; zero makes them solid.")),
+        "support_top_z_distance" => .Some(conf.num("support_top_z_distance", "Support", "mm", 0.0, 5.0, 0.01, "Top Z distance", "Gap between the support and the model above it, in millimetres.")),
+        "support_bottom_z_distance" => .Some(conf.num("support_bottom_z_distance", "Support", "mm", 0.0, 5.0, 0.01, "Bottom Z distance", "Gap between the support and the model below it, in millimetres.")),
+        "support_object_xy_distance" => .Some(conf.num("support_object_xy_distance", "Support", "mm", 0.0, 10.0, 0.01, "Side distance", "Gap between the support and the side of the model, in millimetres.")),
+        "support_expansion" => .Some(conf.num("support_expansion", "Support", "mm", -5.0, 10.0, 0.01, "Support expansion", "How much the support grows (positive) or shrinks (negative) around its outline, in millimetres.")),
+        "bridge_no_support" => .Some(conf.toggle("bridge_no_support", conf.doc("Support", "No support on bridges", "Whether bridges are printed without support underneath."))),
+        "tree_support_branch_angle" => .Some(conf.num("tree_support_branch_angle", "Support", "°", 0.0, 90.0, 1.0, "Tree branch angle", "Angle of tree support branches, in degrees.")),
+        "tree_support_branch_diameter" => .Some(conf.num("tree_support_branch_diameter", "Support", "mm", 0.1, 20.0, 0.1, "Tree branch diameter", "Thickness of the tree support trunk, in millimetres.")),
+        "tree_support_branch_distance" => .Some(conf.num("tree_support_branch_distance", "Support", "mm", 0.1, 50.0, 0.1, "Tree branch spacing", "Distance between tree support branch tips, in millimetres.")),
+        "tree_support_wall_count" => .Some(conf.whole("tree_support_wall_count", "Support", "walls", 0.0, 10.0, "Tree support walls", "Number of walls around each tree support branch.")),
+        "raft_layers" => .Some(conf.whole("raft_layers", "Support", "layers", 0.0, 20.0, "Raft layers", "Number of raft layers under the model; zero means no raft.")),
+        "raft_expansion" => .Some(conf.num("raft_expansion", "Support", "mm", 0.0, 20.0, 0.1, "Raft expansion", "How far the raft grows past the model, in millimetres.")),
+        "raft_contact_distance" => .Some(conf.num("raft_contact_distance", "Support", "mm", 0.0, 5.0, 0.01, "Raft contact gap", "Gap between the raft and the model, in millimetres.")),
+        "skirt_loops" => .Some(conf.whole("skirt_loops", "Other", "loops", 0.0, 20.0, "Skirt loops", "Number of lines drawn around the model before printing, to prime the nozzle.")),
+        "skirt_distance" => .Some(conf.num("skirt_distance", "Other", "mm", 0.0, 50.0, 0.1, "Skirt distance", "Gap between the skirt and the model, in millimetres.")),
+        "skirt_height" => .Some(conf.whole("skirt_height", "Other", "layers", 1.0, 1000.0, "Skirt height", "Number of layers the skirt is printed beside.")),
+        "brim_type" => .Some(conf.choice("brim_type", conf.doc("Other", "Brim", "Where a brim is printed to hold the model to the bed."), ["auto_brim", "no_brim", "outer_only", "inner_only", "outer_and_inner", "brim_ears"])),
+        "brim_width" => .Some(conf.num("brim_width", "Other", "mm", 0.0, 100.0, 0.1, "Brim width", "How wide the brim is, in millimetres.")),
+        "brim_object_gap" => .Some(conf.num("brim_object_gap", "Other", "mm", 0.0, 5.0, 0.01, "Brim gap", "Gap between the brim and the model, in millimetres.")),
+        "enable_prime_tower" => .Some(conf.toggle("enable_prime_tower", conf.doc("Other", "Prime tower", "Whether a tower is printed to prime the nozzle when filament changes."))),
+        "prime_tower_width" => .Some(conf.num("prime_tower_width", "Other", "mm", 0.0, 200.0, 0.1, "Prime tower width", "Width of the prime tower, in millimetres.")),
+        "prime_volume" => .Some(conf.num("prime_volume", "Other", "mm³", 0.0, 1000.0, 1.0, "Prime volume", "Filament used to prime after a change, in cubic millimetres.")),
+        "wipe_tower_x" => .Some(conf.num("wipe_tower_x", "Other", "mm", 0.0, 1000.0, 0.1, "Prime tower X", "X position of the prime tower on the bed, in millimetres.")),
+        "single_extruder_multi_material" => .Some(conf.toggle("single_extruder_multi_material", conf.doc("Printer", "All filaments share one nozzle", "On when one hotend prints every filament, as with a filament changer. Off when each tool has a hotend of its own: those are heated before the print starts."))),
+        "wipe_tower_y" => .Some(conf.num("wipe_tower_y", "Other", "mm", 0.0, 1000.0, 0.1, "Prime tower Y", "Y position of the prime tower on the bed, in millimetres.")),
+        "spiral_mode" => .Some(conf.toggle("spiral_mode", conf.doc("Other", "Spiral vase", "Whether the object is printed as one continuous spiral wall, with no top, infill or support."))),
+        "fuzzy_skin" => .Some(conf.choice("fuzzy_skin", conf.doc("Other", "Fuzzy skin", "Which walls get a rough, textured surface."), ["none", "external", "allwalls"])),
+        "fuzzy_skin_thickness" => .Some(conf.num("fuzzy_skin_thickness", "Other", "mm", 0.0, 5.0, 0.01, "Fuzzy skin thickness", "How far the texture moves in and out, in millimetres.")),
+        "fuzzy_skin_point_distance" => .Some(conf.num("fuzzy_skin_point_distance", "Other", "mm", 0.0, 10.0, 0.01, "Fuzzy skin point distance", "Distance between the texture points along the wall, in millimetres.")),
+        "reduce_crossing_wall" => .Some(conf.toggle("reduce_crossing_wall", conf.doc("Other", "Avoid crossing walls", "Whether travels avoid crossing the walls already printed."))),
+        "reduce_infill_retraction" => .Some(conf.toggle("reduce_infill_retraction", conf.doc("Other", "Less infill retraction", "Whether travels that stay inside the infill skip the retraction."))),
+        "exclude_object" => .Some(conf.toggle("exclude_object", conf.doc("Other", "Exclude objects", "Whether the G-code marks each object so that one can be skipped."))),
+        "gcode_comments" => .Some(conf.toggle("gcode_comments", conf.doc("Other", "G-code comments", "Whether the G-code carries comments that explain each move."))),
+        "wall_filament" => .Some(conf.whole("wall_filament", "Other", "extruder", 0.0, 16.0, "Wall filament", "Extruder that prints the walls; zero means the default extruder.")),
+        "sparse_infill_filament" => .Some(conf.whole("sparse_infill_filament", "Other", "extruder", 0.0, 16.0, "Sparse infill filament", "Extruder that prints the sparse infill; zero means the default extruder.")),
+        "solid_infill_filament" => .Some(conf.whole("solid_infill_filament", "Other", "extruder", 0.0, 16.0, "Solid infill filament", "Extruder that prints the solid infill; zero means the default extruder.")),
+        "support_filament" => .Some(conf.whole("support_filament", "Other", "extruder", 0.0, 16.0, "Support filament", "Extruder that prints the support; zero means the default extruder.")),
+        "support_interface_filament" => .Some(conf.whole("support_interface_filament", "Other", "extruder", 0.0, 16.0, "Support interface filament", "Extruder that prints the support interface; zero means the default extruder.")),
+        "filament_type" => .Some(conf.text("filament_type", conf.doc("Filament", "Filament type", "Material name, such as PLA or PETG."))),
+        "filament_diameter" => .Some(conf.num("filament_diameter", "Filament", "mm", 1.0, 3.0, 0.01, "Filament diameter", "Diameter of the filament, in millimetres.")),
+        "filament_density" => .Some(conf.num("filament_density", "Filament", "g/cm³", 0.5, 10.0, 0.01, "Filament density", "Density of the material, in grams per cubic centimetre.")),
+        "filament_cost" => .Some(conf.num("filament_cost", "Filament", "per kg", 0.0, 1000.0, 0.01, "Filament cost", "Price per kilogram, in the currency used for the estimate.")),
+        "filament_colour" => .Some(conf.text("filament_colour", conf.doc("Filament", "Filament colour", "Colour as a hex code, such as #26A69A."))),
+        "filament_flow_ratio" => .Some(conf.num("filament_flow_ratio", "Filament", "ratio", 0.5, 1.5, 0.01, "Filament flow ratio", "Scales the flow of this filament; one means no change.")),
+        "filament_max_volumetric_speed" => .Some(conf.num("filament_max_volumetric_speed", "Filament", "mm³/s", 0.0, 200.0, 0.1, "Max volumetric speed", "Most filament, in cubic millimetres per second, that the hot end can melt.")),
+        "nozzle_temperature" => .Some(conf.whole("nozzle_temperature", "Filament", "°C", 0.0, 400.0, "Nozzle temperature", "Temperature of the hot end after the first layer, in degrees Celsius.")),
+        "nozzle_temperature_initial_layer" => .Some(conf.whole("nozzle_temperature_initial_layer", "Filament", "°C", 0.0, 400.0, "First layer nozzle temperature", "Temperature of the hot end on the first layer, in degrees Celsius.")),
+        "hot_plate_temp" => .Some(conf.whole("hot_plate_temp", "Filament", "°C", 0.0, 150.0, "Bed temperature", "Temperature of the bed after the first layer, in degrees Celsius.")),
+        "hot_plate_temp_initial_layer" => .Some(conf.whole("hot_plate_temp_initial_layer", "Filament", "°C", 0.0, 150.0, "First layer bed temperature", "Temperature of the bed on the first layer, in degrees Celsius.")),
+        "pressure_advance" => .Some(conf.num("pressure_advance", "Filament", "", 0.0, 5.0, 0.001, "Pressure advance", "Pressure advance value for the firmware; zero leaves it to the printer.")),
+        "fan_min_speed" => .Some(conf.num("fan_min_speed", "Filament", "%", 0.0, 100.0, 1.0, "Minimum fan speed", "Slowest the part cooling fan runs, as a percentage.")),
+        "fan_max_speed" => .Some(conf.num("fan_max_speed", "Filament", "%", 0.0, 100.0, 1.0, "Maximum fan speed", "Fastest the part cooling fan runs, as a percentage.")),
+        "overhang_fan_speed" => .Some(conf.num("overhang_fan_speed", "Filament", "%", 0.0, 100.0, 1.0, "Overhang fan speed", "Fan speed for overhanging walls, as a percentage.")),
+        "close_fan_the_first_x_layers" => .Some(conf.whole("close_fan_the_first_x_layers", "Filament", "layers", 0.0, 100.0, "Fan off layers", "Number of first layers printed with the fan off.")),
+        "fan_cooling_layer_time" => .Some(conf.num("fan_cooling_layer_time", "Filament", "s", 0.0, 1000.0, 1.0, "Fan cooling time", "Layers that take less time than this get more fan, in seconds.")),
+        "slow_down_layer_time" => .Some(conf.num("slow_down_layer_time", "Filament", "s", 0.0, 1000.0, 1.0, "Slow down time", "Layers that take less time than this are slowed down, in seconds.")),
+        "slow_down_min_speed" => .Some(conf.num("slow_down_min_speed", "Filament", "mm/s", 0.0, 1000.0, 1.0, "Slow down minimum speed", "Slowest speed that a layer is slowed to, in millimetres per second.")),
+        _ => .None,
+    }
+}
+
+/// The category, label and help of a key, grouped so that helpers take few adjacent strings.
+priv struct conf.Doc { cat: str, label: str, help: str }
+
+priv fn conf.doc(move cat: str, move label: str, move help: str) -> conf.Doc {
+    conf.Doc { cat, label, help }
+}
+
+/// A number with a unit and limits.
+priv fn conf.num(move key: str, move cat: str, move unit: str, lo: f64, hi: f64, step: f64, move label: str, move help: str) -> conf.KeyInfo {
+    conf.KeyInfo { key, kind: .Number, unit, category: cat, label, help, default: "", min: lo, max: hi, step, choices: [] }
+}
+
+/// A fraction shown as a percentage. Its limits are fractions, from 0 to 1.
+priv fn conf.pct(move key: str, move d: conf.Doc) -> conf.KeyInfo {
+    conf.KeyInfo { key, kind: .Percent, unit: "%", category: d.cat, label: d.label, help: d.help, default: "", min: 0.0, max: 1.0, step: 0.01, choices: [] }
+}
+
+/// A whole number with a unit and limits.
+priv fn conf.whole(move key: str, move cat: str, move unit: str, lo: f64, hi: f64, move label: str, move help: str) -> conf.KeyInfo {
+    conf.KeyInfo { key, kind: .Whole, unit, category: cat, label, help, default: "", min: lo, max: hi, step: 1.0, choices: [] }
+}
+
+/// A yes or no toggle, written 1 or 0.
+priv fn conf.toggle(move key: str, move d: conf.Doc) -> conf.KeyInfo {
+    conf.KeyInfo { key, kind: .Toggle, unit: "", category: d.cat, label: d.label, help: d.help, default: "", min: 0.0, max: 1.0, step: 1.0, choices: [] }
+}
+
+/// One of a list of choices, spelled as in the list.
+priv fn conf.choice(move key: str, move d: conf.Doc, move choices: Vec<str>) -> conf.KeyInfo {
+    conf.KeyInfo { key, kind: .Choice, unit: "", category: d.cat, label: d.label, help: d.help, default: "", min: 0.0, max: 0.0, step: 0.0, choices }
+}
+
+/// Free text.
+priv fn conf.text(move key: str, move d: conf.Doc) -> conf.KeyInfo {
+    conf.KeyInfo { key, kind: .Text, unit: "", category: d.cat, label: d.label, help: d.help, default: "", min: 0.0, max: 0.0, step: 0.0, choices: [] }
+}
+
+/// The patterns that an infill or a surface may use, spelled as profile files spell them.
+pub fn conf.pattern_choices() -> Vec<str> {
+    ["grid", "line", "triangles", "tri-hexagon", "cubic", "adaptivecubic", "gyroid", "honeycomb", "concentric", "zig-zag", "alignedrectilinear", "monotonic", "monotonicline", "crosshatch", "lightning", "hilbertcurve", "archimedeanchords", "zigzag", "quartercubic", "supportcubic", "3dhoneycomb", "lateral-honeycomb", "lateral-lattice", "tpmsd", "tpmsfk"]
+}
+
+/// The setting that a percentage refers to, or nothing (an empty name) when the key takes none.
+priv fn conf.percent_base(key: str) -> str {
+    match key {
+        "line_width" | "initial_layer_line_width" | "outer_wall_line_width" | "inner_wall_line_width" | "top_surface_line_width" | "internal_solid_infill_line_width" | "sparse_infill_line_width" | "support_line_width" | "min_feature_size" | "min_bead_width" | "wall_transition_length" => "nozzle_diameter",
+        "small_perimeter_speed" | "overhang_1_4_speed" | "overhang_2_4_speed" | "overhang_3_4_speed" | "overhang_4_4_speed" => "outer_wall_speed",
+        "gap_infill_speed" => "sparse_infill_speed",
+        "support_interface_speed" => "support_speed",
+        "internal_bridge_speed" => "bridge_speed",
+        "seam_slope_start_height" => "layer_height",
+        _ => "",
+    }
+}

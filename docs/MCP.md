@@ -1,0 +1,487 @@
+# MakoSlicer for AI assistants (MCP)
+
+`makoslicer mcp` lets an AI assistant slice for you. It is a [Model Context Protocol](https://modelcontextprotocol.io) server that talks over standard input and output. Your assistant's app starts it; you don't run it yourself.
+
+Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.md](UI.md) (preview in the browser). All settings are listed in [SETTINGS.md](SETTINGS.md).
+
+## Contents
+
+- [What it does and doesn't do](#what-it-does-and-doesnt-do)
+- [Setup](#setup)
+- [Check it by hand](#check-it-by-hand)
+- [The five tools](#the-five-tools)
+- [How errors come back](#how-errors-come-back)
+- [What to ask your assistant](#what-to-ask-your-assistant)
+- [Protocol versions](#protocol-versions)
+- [Safety](#safety)
+- [Limits](#limits)
+- [Troubleshooting](#troubleshooting)
+- [Python client example](#python-client-example)
+
+## What it does and doesn't do
+
+It gives the assistant five tools:
+
+| Tool | What it does | Writes a file? |
+|---|---|---|
+| `model_info` | size, volume and triangles of a model; is the surface closed? | no |
+| `list_settings` | find settings and printer presets | no |
+| `compare_settings` | time and filament for up to 100 variants | no |
+| `slice` | make a G-code file | yes |
+| `check_gcode` | look for mistakes in a G-code file from any slicer | no |
+
+It does not:
+
+- **Talk to a printer.** It cannot upload, start or stop a print. You move the file to the printer yourself.
+- **Use the network.** We traced a `slice` and a `compare_settings` call with `strace` on Linux: no network system calls. Your assistant's app is a separate program and normally does use the network. It sees everything the tools reply.
+- **Judge print quality.** `check_gcode` looks for a short list of mistakes only.
+
+MakoSlicer has not driven a real printer yet (see the [README](../README.md)). Watch first prints closely.
+
+The printer settings start from a generic Marlin printer with a 250 mm bed. Name your printer preset, or give your profiles, before you print a file.
+
+## Setup
+
+First [download or build](../README.md#install) `makoslicer`. Then find its full path:
+
+```sh
+cd /folder/with/makoslicer && echo "$PWD/makoslicer"
+```
+
+**The path in a config must be absolute**, such as `/home/you/makoslicer/makoslicer`. The examples use that one; put yours.
+
+> **What was tested.** We tested the server with the official MCP Python SDK (1.30.0 and 2.4.1) and by piping messages into it. We did **not** test it inside Claude Code, Claude Desktop, Cursor, VS Code or Codex. Their config formats below come from their documentation, read on 29 December 2026.
+
+### Claude Code
+
+```sh
+claude mcp add --transport stdio --scope user makoslicer -- /home/you/makoslicer/makoslicer mcp
+claude mcp list
+```
+
+`--scope user` makes it available in all your projects. Inside a session, `/mcp` shows whether it is connected. To share it with a project, put this in `.mcp.json` at the project root (or use `--scope project`):
+
+```json
+{
+  "mcpServers": {
+    "makoslicer": { "command": "/home/you/makoslicer/makoslicer", "args": ["mcp"] }
+  }
+}
+```
+
+Source: [Claude Code MCP docs](https://code.claude.com/docs/en/mcp).
+
+### Claude Desktop
+
+In the Claude menu in the system menu bar, choose Settings, then Developer, then Edit Config. On macOS the file is `~/Library/Application Support/Claude/claude_desktop_config.json`. Add:
+
+```json
+{
+  "mcpServers": {
+    "makoslicer": { "command": "/home/you/makoslicer/makoslicer", "args": ["mcp"] }
+  }
+}
+```
+
+On a Mac the path looks like `/Users/you/makoslicer/makoslicer`. Quit Claude Desktop completely and open it again. Logs are in `~/Library/Logs/Claude`.
+
+Source: [Connect to local MCP servers](https://modelcontextprotocol.io/docs/develop/connect-local-servers).
+
+### Any other MCP client
+
+Most clients take some form of this. The key names differ, so check your client's documentation.
+
+```json
+{
+  "mcpServers": {
+    "makoslicer": {
+      "type": "stdio",
+      "command": "/home/you/makoslicer/makoslicer",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Cursor
+
+Put the JSON above in `~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project). Source: [cursor.com/docs/mcp](https://cursor.com/docs/mcp), which redirected to docs.grok.com when we read it.
+
+### VS Code (Copilot)
+
+Put the JSON above in `~/.copilot/mcp-config.json`, and add `"tools": ["*"]` to the `makoslicer` entry. A workspace `.mcp.json` also works if the experimental setting `chat.mcp.workspaceRootConfig.enabled` is on. Older setups used `.vscode/mcp.json` with a `servers` key. Source: [MCP configuration reference](https://code.visualstudio.com/docs/agents/reference/mcp-configuration).
+
+### Codex
+
+```sh
+codex mcp add makoslicer -- /home/you/makoslicer/makoslicer mcp
+```
+
+Or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.makoslicer]
+command = "/home/you/makoslicer/makoslicer"
+args = ["mcp"]
+tool_timeout_sec = 600
+```
+
+Codex stops a tool call after 60 seconds unless you raise `tool_timeout_sec`. A large comparison can take longer (see [Limits](#limits)). Source: [Codex MCP docs](https://learn.chatgpt.com/docs/extend/mcp).
+
+## Check it by hand
+
+The server reads one JSON message per line and writes one reply per line. In a folder with a model (here `cube20.stl`, a 20 mm cube):
+
+```sh
+printf '%s\n' \
+ '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"hand","version":"1"}}}' \
+ '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+ '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"model_info","arguments":{"models":["cube20.stl"]}}}' \
+ | /home/you/makoslicer/makoslicer mcp
+```
+
+Two replies come back. The notification gets none. Then the input ends and the server exits.
+
+```text
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"makoslicer","title":"MakoSlicer","version":"0.1.0"},"instructions":"MakoSlicer turns 3D models (STL, 3MF, OBJ) into G-code. …"}}
+{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"objects\":[{\"file\":\"cube20.stl\",\"name\":\"cube20\",\"size_mm\":[20.00,20.00,20.00],\"volume_cm3\":8.00,\"triangles\":12,\"closed\":true,\"open_edges\":0}]}"}],"structuredContent":{"objects":[{"file":"cube20.stl","name":"cube20","size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles":12,"closed":true,"open_edges":0}]},"isError":false}}
+```
+
+## The five tools
+
+A call is a `tools/call` request:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"model_info","arguments":{"models":["/tmp/doc-mcp/prints/benchy.stl"]}}}
+```
+
+A successful reply holds the same object twice: as text in `content`, and as JSON in `structuredContent`:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"objects\":[…]}"}],"structuredContent":{"objects":[…]},"isError":false}}
+```
+
+Below, each example shows the call's `params` and the reply's `structuredContent`. They are from real runs, with `…` where shortened. Times such as `slicing_ms` will differ on your machine.
+
+Relative paths are resolved from the folder the server was started in. Your client chooses that folder, so use absolute paths. `~` is not expanded.
+
+### model_info
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `models` | list of paths, required, 1 to 50 | `.stl`, `.3mf` or `.obj` files |
+
+```json
+{"name":"model_info","arguments":{"models":["/tmp/doc-mcp/prints/benchy.stl"]}}
+```
+
+```json
+{"objects":[{"file":"/tmp/doc-mcp/prints/benchy.stl","name":"benchy","size_mm":[60.00,31.00,48.00],"volume_cm3":15.55,"triangles":225154,"closed":true,"open_edges":0}]}
+```
+
+### list_settings
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `search` | text, optional | words that must all occur in a setting's name, label, category or help; case doesn't matter |
+| `category` | text, optional | `Printer`, `Quality`, `Strength`, `Speed`, `Support`, `Other` or `Filament` |
+
+At most 40 settings come back. `total` says how many matched.
+
+With no arguments you get the categories and printer presets:
+
+```json
+{"name":"list_settings","arguments":{}}
+```
+
+```json
+{"categories":["Printer","Quality","Strength","Speed","Support","Other","Filament"],"printers":["Generic Marlin 220","Generic Klipper 250","Generic Klipper 350"],"total":177}
+```
+
+```json
+{"name":"list_settings","arguments":{"search":"support angle"}}
+```
+
+```json
+{"settings":[{"key":"support_threshold_angle","type":"number","unit":"°","category":"Support","label":"Support angle","help":"Surfaces flatter than this angle from level get support, in degrees.","default":"30","min":0.0000,"max":90.0000,"step":1.0000,"choices":[]},{"key":"tree_support_branch_angle",…}],"total":2}
+```
+
+### Arguments shared by compare_settings and slice
+
+| Argument | Type | Meaning and limits |
+|---|---|---|
+| `models` | list of paths, required | `.stl`, `.3mf`, `.obj`. Several are arranged on one bed |
+| `preset` | text | a printer name from `list_settings` |
+| `profiles` | list of paths | `.json` profiles, MakoSlicer's or OrcaSlicer's. Unsupported settings are counted in the reply |
+| `scale` | number | above 0, up to 1000. Default 1 |
+| `rotate` | list of 3 numbers | degrees about X, Y, Z |
+| `copies` | whole number | 1 to 200 of each model. Default 1 |
+| `settings` | object | names and values (text, number, true or false), such as `{"layer_height": 0.12, "sparse_infill_density": "30%"}` |
+
+The order is: preset, then profiles, then `settings`. Later ones win.
+
+### compare_settings
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `variants` | list, required, 1 to 100 | each is `{"name": text (optional), "settings": object}` |
+
+Each variant changes settings on top of the shared ones. Nothing is written.
+
+```json
+{"name":"compare_settings","arguments":{
+  "models":["/tmp/doc-mcp/prints/benchy.stl"],
+  "variants":[
+    {"name":"as is","settings":{}},
+    {"name":"supports","settings":{"enable_support":true}},
+    {"name":"typo","settings":{"layer_hight":0.1}}]}}
+```
+
+```json
+{"variants":[
+  {"name":"as is","print_seconds":2331,"print_time":"39 min","filament_g":10.72,"filament_m":3.59,"layers":240,"warnings":["Something starts in the air 6.2 mm above the bed. Turn on supports or turn the model."]},
+  {"name":"supports","print_seconds":3294,"print_time":"55 min","filament_g":12.93,"filament_m":4.33,"layers":240,"warnings":[]},
+  {"name":"typo","error":"there is no setting called layer_hight"}],
+ "notes":[],"slicing_ms":1915}
+```
+
+A bad setting spoils only its own variant. It has `error` instead of numbers, so check for it.
+
+### slice
+
+The shared arguments, plus:
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `output` | path, required | must end in `.gcode`, `.gco`, `.gc` or `.g`. The folder must exist |
+| `overwrite` | true or false | replace an existing file. Default false |
+
+```json
+{"name":"slice","arguments":{
+  "models":["/tmp/doc-mcp/prints/benchy.stl"],
+  "output":"/tmp/doc-mcp/prints/benchy.gcode",
+  "settings":{"enable_support":true,"sparse_infill_density":"20%"}}}
+```
+
+```json
+{"file":"/tmp/doc-mcp/prints/benchy.gcode","print_seconds":3360,"print_time":"56 min","filament_g":13.46,"filament_m":4.51,"layers":240,"warnings":[],"slicing_ms":1408}
+```
+
+**Read the warnings.** A file is written even when there are some.
+
+### check_gcode
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `file` | path, required | `.gcode`, `.gco`, `.gc` or `.g` |
+| `bed` | list of 3 numbers above 0 | width, depth, height in mm. Without it, the room is not checked |
+
+It reports: nothing printed; printing without waiting for the nozzle; unfilled placeholders; printed lines below the bed; printing off the bed or too high (with `bed`); nozzle above 320 °C; bed above 130 °C. If the file calls a firmware macro such as `PRINT_START`, a missing heat wait is a note, not a problem.
+
+```json
+{"name":"check_gcode","arguments":{"file":"/tmp/doc-mcp/prints/benchy.gcode","bed":[120,120,250]}}
+```
+
+```json
+{"ok":false,"problems":["It prints from X 93.77 to 154.79 and Y 105.83 to 144.13, which is off a bed of 120.00 x 120.00 mm."],"notes":[],"lines":229903,"layers":240,"filament_m":4.51,"printed_mm":{"from":[93.77,105.83,0.20],"to":[154.79,144.13,48.00]},"nozzle_degrees":[220.00],"bed_degrees":[55.00],"bed_checked":true}
+```
+
+`"ok": true` means none of the checks above failed. It does not mean the print will succeed.
+
+## How errors come back
+
+There are two kinds.
+
+**The tool could not do it.** You get a normal result with `isError: true` and a sentence the assistant can act on. There is no `structuredContent`.
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"/tmp/doc-mcp/prints/benchy.gcode exists already. Choose another name, or set overwrite to true if the user wants it replaced."}],"isError":true}}
+```
+
+An unknown argument is refused, not ignored:
+
+```text
+There is no argument called colour. This tool takes models, preset, profiles, scale, rotate, copies, settings, output, overwrite.
+```
+
+**The message itself is wrong.** You get a JSON-RPC `error`:
+
+| Code | Message | Cause |
+|---|---|---|
+| -32700 | `That is not JSON.` | broken JSON, invalid UTF-8, very deep nesting, or a number too large such as `1e999` |
+| -32600 | `A message has to be one JSON object.` | an array (batches are not supported) |
+| -32600 | `The message has no method.` | |
+| -32600 | `An id has to be text or a number.` | |
+| -32600 | `The message is too long.` | over 16,000,000 bytes; the server then exits |
+| -32601 | `There is no method called resources/list.` | only tools are offered |
+| -32602 | `There is no tool called print.` | |
+| -32022 | `Unsupported protocol version` | see [Protocol versions](#protocol-versions) |
+
+## What to ask your assistant
+
+These show the tools we expect an assistant to use. We did not test this with a real assistant, and it may choose differently.
+
+| You say | Likely tools |
+|---|---|
+| "How big is `/home/you/models/benchy.stl`? Is it watertight?" | `model_info` |
+| "What setting controls the support angle?" | `list_settings` |
+| "Is 0.12 mm much slower than 0.2 mm for this part? Don't write anything." | `compare_settings` |
+| "Which infill density keeps this under 20 g?" | `compare_settings` |
+| "Slice it for a Generic Marlin 220 with supports, and save it next to the model." | `list_settings`, `slice` |
+| "Make four copies, turned 90 degrees, using my profiles `printer.json` and `pla.json`." | `slice` |
+| "Check this G-code from my old slicer. My printer is 220 × 220 × 250." | `check_gcode` |
+
+Give full paths. Say which printer and filament you have.
+
+## Protocol versions
+
+The server speaks both styles of MCP and keeps no state between requests.
+
+- **2026-07-28.** There is no handshake. Each request names the version in `params._meta["io.modelcontextprotocol/protocolVersion"]`. `server/discover` lists what is supported. Results carry `resultType` and the server's name.
+- **2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05.** The client starts with `initialize`. If it asks for a version not in this list, the server answers `2025-11-25`.
+
+Naming any other version in `_meta`, including an older one, is refused:
+
+```json
+{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28"],"requested":"2030-01-01"}}}
+```
+
+With the Python SDK 2.4.1, the default mode connected with `2026-07-28` and `mode='legacy'` with `2025-11-25`. SDK 1.30.0 connected with `2025-11-25`.
+
+## Safety
+
+### What the tools read and write
+
+| Tool | Reads | Writes |
+|---|---|---|
+| `model_info` | `.stl` `.3mf` `.obj` | nothing |
+| `compare_settings` | models, `.json` profiles | nothing |
+| `slice` | models, `.json` profiles | one `.gcode` `.gco` `.gc` `.g` file |
+| `check_gcode` | `.gcode` `.gco` `.gc` `.g` | nothing |
+| `list_settings` | nothing | nothing |
+
+- Only the paths given in the call are used.
+- A file is refused by its **name ending** before it is opened.
+- An existing file is not replaced unless the call has `"overwrite": true`.
+- Before writing, `slice` runs the `check_gcode` checks against the configured bed. If one fails, there is no file:
+
+  ```text
+  The G-code did not pass its own check, so no file was written: It heats the nozzle to 400.00 degrees, too hot for most printers.
+  ```
+
+A new G-code file gets the usual permissions of your system. A replaced file keeps its old ones.
+
+### What this does not protect against
+
+- **No folder sandbox.** The server runs with your rights. It can use any path you can, if the name ends correctly. The assistant picks the paths. Use your client's approval prompts.
+- **The ending says nothing about the content.** Symbolic links are followed when reading, so `x.gcode` can point to any file. `check_gcode` quotes a line with an unfilled placeholder back to the assistant.
+- **`overwrite` is the assistant's choice.** It can replace any G-code file you can write. (If the output is itself a symbolic link, the link is replaced and its target is left alone.)
+- **Custom G-code is not vetted.** `settings` and profiles can set start and end G-code. It goes into the file. In our tests `M500` (save to the printer's memory), a move to `Z-5`, a 310 °C nozzle and `RUN_SHELL_COMMAND` were all accepted.
+- **The bed check trusts the settings.** If the preset, profile or `settings` give the wrong bed size, a file can pass and still not fit your printer.
+- **Large files.** Devices and pipes are refused, and so are files over 2 GB, but a large model can still use a lot of memory.
+- **Text from files is not trusted input.** Replies can contain file names, object names and lines of G-code. Treat files from strangers with care.
+
+## Limits
+
+- **One request at a time.** Later requests wait.
+- **Cancel does not stop work.** `notifications/cancelled` is ignored. The request finishes and its reply is still sent. A cancelled `slice` still writes its file.
+- **Message size:** 16,000,000 bytes per line. A longer one ends the server.
+- **Notifications** (messages without an `id`) get no reply and run no tool.
+- **Variants:** 100. **Copies:** 200. **`model_info` files:** 50. **`list_settings` results:** 40.
+- **Time.** Thin layers and many variants take long. Measured on a shared 2-core Linux machine with other work running, with a 225,000-triangle Benchy:
+
+  | Call | Time |
+  |---|---|
+  | one slice, 0.2 mm layers | about 0.5 s |
+  | one slice, 0.05 mm layers | 2.3 s |
+  | 50 variants (five layer heights from 0.12 mm, ten infill densities) | 4 s |
+  | 100 variants (layer heights 0.05 to 0.25 mm) | 80 s |
+
+  Your times will differ. See [BENCHMARK.md](BENCHMARK.md). Ask for a few variants first.
+
+## Troubleshooting
+
+| What you see | What to do |
+|---|---|
+| Client says the server failed to start | Use an absolute path. Run `/your/path/makoslicer --version`; it should print `makoslicer 0.1.0`. Arguments must be `["mcp"]` |
+| Typing `makoslicer mcp` shows nothing | Normal. It is waiting for a message. End with Ctrl-D |
+| `can't read benchy.stl` | Wrong path or no permission. Use the full path |
+| `plain is not a model file; the name has to end in .stl, .3mf, .obj.` | Name a model file, not a folder |
+| `can't write no/dir/a.gcode; does its folder exist?` | Create the folder first |
+| `… exists already. Choose another name, or set overwrite to true …` | As it says |
+| `there is no setting called nope` | Ask the assistant to use `list_settings` |
+| `there is no printer called nope; the printers are Generic Marlin 220, …` | Use one of those names exactly |
+| `layer_height = 99 is outside the limits 0.01 mm to 1.5 mm.` | Use a value in range |
+| `The model is 288 mm tall, but the printer reaches only 250 mm.` | Scale or turn it, or set the right printer |
+| `The model reaches over the edge of the bed: …` | It does not fit. Turn it, scale it, or set the right printer |
+| `the models do not fit beside each other on the bed. …` | Fewer copies, or smaller |
+| `… is not a file` | It is a folder, a device or a pipe |
+| `The printer's own G-code uses {mystery}, which MakoSlicer can't fill in. …` | Fix the start, end, layer or filament-change G-code in your profile |
+| `bad.json is not a profile: The profile is not valid JSON.` | Export the profile again |
+| `scale takes a number above 0 and up to 1000` | As it says |
+| The call times out | Ask for fewer variants or thicker layers, or raise the client's timeout |
+
+## Python client example
+
+This uses the official [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk), version 2.x. We ran it with 2.4.1.
+
+```sh
+python3 -m venv venv && venv/bin/pip install "mcp==2.4.1"
+venv/bin/python client.py /home/you/makoslicer/makoslicer /home/you/benchy.stl /home/you/benchy.gcode
+```
+
+`client.py`:
+
+```python
+import asyncio
+import sys
+
+from mcp import Client, StdioServerParameters
+
+MAKOSLICER = sys.argv[1]  # absolute path of makoslicer
+MODEL = sys.argv[2]       # absolute path of a model
+OUTPUT = sys.argv[3]      # absolute path of the .gcode file to write
+
+
+async def main():
+    server = StdioServerParameters(command=MAKOSLICER, args=["mcp"])
+    async with Client(server) as client:
+        print("protocol", client.protocol_version)
+        print("tools", [t.name for t in (await client.list_tools()).tools])
+
+        r = await client.call_tool("compare_settings", {
+            "models": [MODEL],
+            "variants": [{"name": f"{h} mm", "settings": {"layer_height": h}} for h in (0.16, 0.2, 0.28)],
+        })
+        if r.is_error:
+            sys.exit(r.content[0].text)
+        for v in r.structured_content["variants"]:
+            print(v["name"], v.get("print_time"), v.get("filament_g"), "g", v.get("error", ""))
+
+        r = await client.call_tool("slice", {"models": [MODEL], "output": OUTPUT})
+        if r.is_error:
+            print("error:", r.content[0].text)
+            return
+        print(r.structured_content["file"], r.structured_content["print_time"])
+        for warning in r.structured_content["warnings"]:
+            print("warning:", warning)
+
+
+asyncio.run(main())
+```
+
+Our output:
+
+```text
+protocol 2026-07-28
+tools ['slice', 'compare_settings', 'list_settings', 'model_info', 'check_gcode']
+0.16 mm 47 min 10.99 g 
+0.2 mm 39 min 10.72 g 
+0.28 mm 32 min 11.17 g 
+/tmp/doc-mcp/prints/client.gcode 39 min
+warning: Something starts in the air 6.2 mm above the bed. Turn on supports or turn the model.
+```
+
+Run it a second time and the last step prints `error: … exists already. …`.
+
+For licenses and credits, see [CREDITS.md](CREDITS.md).

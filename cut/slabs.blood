@@ -1,0 +1,156 @@
+/// Where the layers are. Heights are measured from the lowest point of the mesh, which is taken
+/// to stand on the plate.
+namespace cut
+
+/// The thinnest layer that is ever made, so that a bad setting cannot make endless layers.
+priv const FLOOR_UM: i64 = 10
+/// The height of one step of the slope table for adaptive layers.
+priv const BIN_UM: i64 = 20
+/// How much one adaptive layer may differ from the next, in micrometres.
+priv const STEP_UM: i64 = 40
+
+/// Millimetres as micrometres, kept inside the range that `geom` allows, so that no number from
+/// a file can overflow later.
+@inline
+priv fn safe_um(mm: f32) -> i32 {
+    let v = mm.to_f64() * 1000.0
+    let top = geom.MAX_COORD.to_f64()
+    if v >= -top && v <= top { return v.round().to_i64().to_i32() }
+    if v > top { return geom.MAX_COORD.to_i32() }
+    if v < -top { return (-geom.MAX_COORD).to_i32() }
+    0
+}
+
+/// The lowest and highest corner heights in micrometres, or zeros for a mesh with no corners.
+priv fn z_range(m: model.Mesh) -> (i64, i64) {
+    if m.verts.is_empty() { return (0, 0) }
+    let (lo, hi) = (std.i32.MAX, std.i32.MIN)
+    for v in m.verts {
+        let z = safe_um(v.z)
+        lo = std.num.min(lo, z)
+        hi = std.num.max(hi, z)
+    }
+    (lo.to_i64(), hi.to_i64())
+}
+
+/// The layers of `m`: the first one `initial_layer_print_height` thick, then `layer_height` each,
+/// or heights that follow the slope of the surface with `adaptive_layer_height`. The last layer
+/// is there when the mesh fills at least half of it.
+pub fn cut.slabs(m: model.Mesh, s: conf.Settings) -> Vec<path.Slab> {
+    let (lo, hi) = z_range(m)
+    let height = hi - lo
+    let first = std.num.max(conf.um(s.initial_layer_print_height), FLOOR_UM)
+    if height <= 0 || height * 2 < first { return [] }
+    if s.adaptive_layer_height { return adaptive_slabs(m, s, lo, height, first) }
+    let step = std.num.max(conf.um(s.layer_height), FLOOR_UM)
+    let out: Vec<path.Slab> = [path.Slab { bottom: 0, top: first }]
+    let at = first
+    while (height - at) * 2 >= step {
+        out.push(path.Slab { bottom: at, top: at + step })
+        at += step
+    }
+    out
+}
+
+/// Layers whose height keeps the step that a sloped face shows (the cusp) within
+/// `min_layer_height`, changing gently from one layer to the next.
+priv fn adaptive_slabs(m: model.Mesh, s: conf.Settings, z0: i64, height: i64, first: i64) -> Vec<path.Slab> {
+    let thin = std.num.max(conf.um(s.min_layer_height), FLOOR_UM)
+    let thick = std.num.max(conf.um(s.max_layer_height), thin)
+    let allow = allowed_heights(m, z0, height, thin, thick)
+    let out: Vec<path.Slab> = [path.Slab { bottom: 0, top: std.num.min(first, height) }]
+    let at = out[0].top
+    let prev = std.num.clamp(first, thin, thick)
+    while (height - at) * 2 >= thin {
+        let h = std.num.min(fitting_height(allow, at, thin, thick), prev + STEP_UM)
+        let rest = height - at
+        if rest <= h {
+            h = std.num.max(rest, thin)
+        } else if rest < h + thin {
+            // Share what is left so that the layers end exactly at the top.
+            h = if rest <= thick { rest } else { std.num.max(rest / 2, thin) }
+        }
+        out.push(path.Slab { bottom: at, top: at + h })
+        at += h
+        prev = h
+    }
+    out
+}
+
+/// The thickest layer from `at` up that no part of the slope table forbids.
+priv fn fitting_height(allow: [i64], at: i64, thin: i64, thick: i64) -> i64 {
+    let h = thick
+    let bin = (at / BIN_UM).to_u64()
+    while bin < allow.len() && bin.to_i64() * BIN_UM < at + h {
+        h = std.num.min(h, std.num.max(allow[bin], bin.to_i64() * BIN_UM - at))
+        bin += 1
+    }
+    std.num.max(h, thin)
+}
+
+/// For each step of height, the thickest layer that the faces there allow.
+priv fn allowed_heights(m: model.Mesh, z0: i64, height: i64, thin: i64, thick: i64) -> Vec<i64> {
+    let bins = (height / BIN_UM).to_u64() + 1
+    let steep = steepest(m, z0, bins)
+    let allow: Vec<i64> = Vec.with_capacity(bins)
+    for n in steep {
+        let h = if n * thick.to_f64() <= thin.to_f64() { thick } else { (thin.to_f64() / n).round().to_i64() }
+        allow.push(std.num.clamp(h, thin, thick))
+    }
+    // Neighbouring steps may differ only slowly, both going up and going down.
+    let rise = BIN_UM * STEP_UM / std.num.max(thick, 1) + 1
+    for i in 1..bins { allow[i] = std.num.min(allow[i], allow[i - 1] + rise) }
+    let i = bins - 1
+    while i > 0 {
+        i -= 1
+        allow[i] = std.num.min(allow[i], allow[i + 1] + rise)
+    }
+    allow
+}
+
+/// For each step of height, the largest upward or downward part of the unit normals of the faces
+/// that pass through it. Level faces are left out: they print exactly at any layer height.
+priv fn steepest(m: model.Mesh, z0: i64, bins: u64) -> Vec<f64> {
+    let levels: u64 = 1
+    while (1 << levels) <= bins { levels += 1 }
+    // Row `j` covers runs of `2^j` steps, so that a tall face costs no more than a short one.
+    let table: Vec<f64> = Vec.filled(levels * bins, 0.0)
+    for t in m.tris {
+        let (a, b, c) = (m.verts[t.a.to_u64()], m.verts[t.b.to_u64()], m.verts[t.c.to_u64()])
+        let nz = up_part(a, b, c)
+        if nz <= 0.0 || nz > 0.999 { continue }
+        let lo = std.num.min(std.num.min(safe_um(a.z), safe_um(b.z)), safe_um(c.z)).to_i64() - z0
+        let hi = std.num.max(std.num.max(safe_um(a.z), safe_um(b.z)), safe_um(c.z)).to_i64() - z0
+        let from = (lo / BIN_UM).to_u64()
+        let to = std.num.min((hi / BIN_UM).to_u64(), bins - 1)
+        let j: u64 = 0
+        while (2 << j) <= to - from + 1 { j += 1 }
+        let x = j * bins + from
+        let y = j * bins + to + 1 - (1 << j)
+        table[x] = table[x].max(nz)
+        table[y] = table[y].max(nz)
+    }
+    let j = levels - 1
+    while j > 0 {
+        let half: u64 = 1 << (j - 1)
+        for i in 0..bins {
+            let v = table[j * bins + i]
+            if v == 0.0 { continue }
+            let x = (j - 1) * bins + i
+            table[x] = table[x].max(v)
+            if i + half < bins { table[x + half] = table[x + half].max(v) }
+        }
+        j -= 1
+    }
+    table.truncate(bins)
+    table
+}
+
+/// How much of the unit normal of a triangle points up or down, 0 to 1.
+priv fn up_part(a: model.V3, b: model.V3, c: model.V3) -> f64 {
+    let (ux, uy, uz) = ((b.x - a.x).to_f64(), (b.y - a.y).to_f64(), (b.z - a.z).to_f64())
+    let (vx, vy, vz) = ((c.x - a.x).to_f64(), (c.y - a.y).to_f64(), (c.z - a.z).to_f64())
+    let (nx, ny, nz) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    let len = (nx * nx + ny * ny + nz * nz).sqrt()
+    if len > 0.0 { nz.abs() / len } else { 0.0 }
+}

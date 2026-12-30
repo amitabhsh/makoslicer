@@ -1,0 +1,73 @@
+/// Dropping points that change an outline by less than the resolution, in one walk round it. A
+/// raw outline has a point for every triangle that was cut, most of them on a straight run.
+namespace cut
+
+/// The ways from `anchor` along which a straight piece still passes close to every point since:
+/// between the directions `(rx, ry)` and `(lx, ly)`, and at least `reach` long.
+@derive(Copy)
+priv struct Sleeve { anchor: geom.Pt, rx: f64, ry: f64, lx: f64, ly: f64, reach: f64, bound: bool }
+
+priv fn sleeve_at(anchor: geom.Pt) -> Sleeve { Sleeve { anchor, rx: 0.0, ry: 0.0, lx: 0.0, ly: 0.0, reach: 0.0, bound: false } }
+
+/// Takes `p` into the sleeve, or says that the straight piece cannot reach it.
+@inline
+priv fn admit(mut s: Sleeve, p: geom.Pt, tol: f64) -> bool {
+    let (x, y) = ((p.x - s.anchor.x).to_f64(), (p.y - s.anchor.y).to_f64())
+    let d = (x * x + y * y).sqrt()
+    if d < s.reach - tol * 0.25 { return false }
+    if s.bound && (s.rx * y - s.ry * x < 0.0 || s.lx * y - s.ly * x > 0.0) { return false }
+    s.reach = s.reach.max(d)
+    if d <= tol { return true }
+    // The directions that pass within `tol` of `p` are those of `p` turned by up to asin(tol / d).
+    let sine = tol / d
+    let cosine = (1.0 - sine * sine).sqrt()
+    let (ux, uy) = (x / d, y / d)
+    let (rx, ry) = (ux * cosine + uy * sine, uy * cosine - ux * sine)
+    let (lx, ly) = (ux * cosine - uy * sine, uy * cosine + ux * sine)
+    if !s.bound || s.rx * ry - s.ry * rx > 0.0 {
+        s.rx = rx
+        s.ry = ry
+    }
+    if !s.bound || s.lx * ly - s.ly * lx < 0.0 {
+        s.lx = lx
+        s.ly = ly
+    }
+    s.bound = true
+    true
+}
+
+/// Straight runs are no further than this from straight, after rounding to micrometres.
+priv const STRAIGHT: f64 = 1.5
+
+/// `pts` as a closed outline without the points that lie within `tol` of the pieces that replace
+/// them. Straight runs go first, so that the second walk does not move corners along a side.
+priv fn thin_ring(pts: [geom.Pt], tol: f64) -> Vec<geom.Pt> {
+    let fine = tol.min(STRAIGHT)
+    let kept = walk(pts, fine)
+    if tol - fine <= 0.0 { return kept }
+    walk(kept, tol - fine)
+}
+
+/// One walk round the outline, keeping the last point that each straight piece can reach.
+priv fn walk(pts: [geom.Pt], tol: f64) -> Vec<geom.Pt> {
+    let n = pts.len()
+    // Begin at the lowest point, which is a corner or an extreme of a curve.
+    let first: u64 = 0
+    for i in 1..n { if pts[i].x < pts[first].x || (pts[i].x == pts[first].x && pts[i].y < pts[first].y) { first = i } }
+    let out: Vec<geom.Pt> = []
+    out.push(pts[first])
+    let s = sleeve_at(pts[first])
+    let last = pts[first]
+    let at = first
+    for _ in 0..n {
+        at = if at + 1 == n { 0 } else { at + 1 }
+        let p = pts[at]
+        if !admit(mut s, p, tol) {
+            out.push(last)
+            s = sleeve_at(last)
+            let _ = admit(mut s, p, tol)
+        }
+        last = p
+    }
+    out
+}

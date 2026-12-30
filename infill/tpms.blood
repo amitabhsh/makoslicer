@@ -1,0 +1,120 @@
+/// Triply periodic surfaces, cut at the height of the layer. The period of each is fixed, chosen
+/// from the mean length of its outline over all heights, so that the layers stack.
+namespace infill
+
+/// The mean, over all heights, of the length of each surface's outline per unit of area when one
+/// period is 2π long.
+priv const GYROID_LENGTH: f64 = 0.39117
+priv const DIAMOND_LENGTH: f64 = 0.48477
+priv const FISCHER_KOCH_LENGTH: f64 = 0.68093
+
+/// One period of a wave: at `t[i]` along it is `w[i]` to the side, both in radians.
+priv struct Wave { t: Vec<f64>, w: Vec<f64> }
+
+/// A surface whose cut is two waves in every period, at one height given by its sine and cosine.
+/// `along_first` says along which of the two directions the waves run at this height.
+@derive(Copy)
+priv struct Cut { diamond: bool, sc: f64, cc: f64, along_first: bool }
+
+/// The wave at `t`. `side` picks one of the two waves of a period.
+///
+/// Gyroid: `sin x cos y + sin y cos c + sin c cos x = 0`, a wave along x or along y.
+/// Schwarz diamond, with `p = x + y` and `q = x - y`: `cos c sin p + sin c cos q = 0`, a wave
+/// along q or along p.
+priv fn wave_at(cut: Cut, t: f64, side: f64) -> f64 {
+    let (st, ct) = std.f64.sin_cos(t)
+    if cut.diamond {
+        if cut.along_first {
+            let base = std.f64.asin((-cut.sc * ct / cut.cc).max(-1.0).min(1.0))
+            return if side > 0.0 { base } else { std.f64.PI - base }
+        }
+        return side * std.f64.acos((-cut.cc * st / cut.sc).max(-1.0).min(1.0))
+    }
+    let (a, b, rhs) = if cut.along_first { (st, cut.cc, -cut.sc * ct) } else { (cut.sc, ct, -st * cut.cc) }
+    let r = std.f64.sqrt(a * a + b * b)
+    std.f64.atan2(b, a) + side * std.f64.acos((rhs / r).max(-1.0).min(1.0))
+}
+
+/// `w`, moved by whole turns to be nearest to `to`.
+priv fn near_turn(w: f64, to: f64) -> f64 {
+    let turn = 2.0 * std.f64.PI
+    w - turn * ((w - to) / turn).round()
+}
+
+/// Adds the samples after `t0` up to `t1`, halving while the middle strays more than `tol`.
+priv fn sample(cut: Cut, side: f64, t0: f64, w0: f64, t1: f64, w1: f64, tol: f64, depth: u64, mut wave: Wave) {
+    let tm = (t0 + t1) / 2.0
+    let wm = near_turn(wave_at(cut, tm, side), w0)
+    let slope = (w1 - w0) / (t1 - t0)
+    let off = (wm - (w0 + w1) / 2.0).abs() / std.f64.sqrt(1.0 + slope * slope)
+    if depth > 0 && off > tol {
+        sample(cut, side, t0, w0, tm, wm, tol, depth - 1, mut wave)
+        sample(cut, side, tm, wm, t1, w1, tol, depth - 1, mut wave)
+    } else {
+        wave.t.push(t1)
+        wave.w.push(w1)
+    }
+}
+
+priv fn one_wave(cut: Cut, side: f64, tol: f64) -> Wave {
+    let w0 = wave_at(cut, 0.0, side)
+    let wave = Wave { t: [0.0], w: [w0] }
+    let (t, w): (f64, f64) = (0.0, w0)
+    for i in 1..=8 {
+        let next = 2.0 * std.f64.PI * i.to_f64() / 8.0
+        let to = near_turn(wave_at(cut, next, side), w)
+        sample(cut, side, t, w, next, to, tol, 8, mut wave)
+        t = next
+        w = to
+    }
+    wave
+}
+
+/// Repeats the two waves of `cut` over the area. `scale` is micrometres per radian.
+priv fn waves_fill(area: geom.Polys, cut: Cut, angle: f64, scale: f64) -> Vec<geom.Line> {
+    let turn = 2.0 * std.f64.PI
+    let f = frame(angle)
+    let (u0, u1, v0, v1) = turned_box(area, f)
+    // The waves run from `t0` to `t1` and are repeated from `s0` to `s1`, in radians.
+    let (t0, t1, s0, s1) = if cut.along_first { (u0 / scale, u1 / scale, v0 / scale, v1 / scale) } else { (v0 / scale, v1 / scale, u0 / scale, u1 / scale) }
+    let clip = clipper(area)
+    let out: Vec<geom.Line> = []
+    let pts: Vec<geom.Pt> = []
+    for side in [1.0f64, -1.0] {
+        let wave = one_wave(cut, side, CHORD / scale)
+        let (lo, hi) = (std.f64.MAX, -std.f64.MAX)
+        for w in wave.w {
+            lo = lo.min(w)
+            hi = hi.max(w)
+        }
+        let first = (t0 / turn).floor().to_i64() - 1
+        let last = (t1 / turn).floor().to_i64() + 1
+        for m in ((s0 - hi) / turn).floor().to_i64()..=((s1 - lo) / turn).ceil().to_i64() {
+            for k in first..=last {
+                for i in (if k == first { 0u64 } else { 1u64 })..wave.t.len() {
+                    let t = (wave.t[i] + turn * k.to_f64()) * scale
+                    let w = (wave.w[i] + turn * m.to_f64()) * scale
+                    pts.push(if cut.along_first { unturn(f, t, w) } else { unturn(f, w, t) })
+                }
+            }
+            clip_path(clip, mut pts, mut out)
+        }
+    }
+    out
+}
+
+/// The true gyroid surface cut at height `z`.
+priv fn gyroid_fill(area: geom.Polys, z: i64, angle: f64, pitch: f64) -> Vec<geom.Line> {
+    let scale = GYROID_LENGTH * pitch
+    let (sc, cc) = std.f64.sin_cos((z.to_f64() / scale) % (2.0 * std.f64.PI))
+    waves_fill(area, Cut { diamond: false, sc, cc, along_first: cc * cc >= 0.5 }, angle, scale)
+}
+
+/// The Schwarz diamond surface cut at height `z`.
+priv fn diamond_fill(area: geom.Polys, z: i64, angle: f64, pitch: f64) -> Vec<geom.Line> {
+    let scale = DIAMOND_LENGTH * pitch
+    let (sc, cc) = std.f64.sin_cos((z.to_f64() / scale) % (2.0 * std.f64.PI))
+    // The waves run along p and q, which are turned by 45 degrees and longer by the root of 2.
+    let cut = Cut { diamond: true, sc, cc, along_first: cc * cc >= sc * sc }
+    waves_fill(area, cut, angle - std.f64.PI / 4.0, scale / std.f64.sqrt(2.0))
+}

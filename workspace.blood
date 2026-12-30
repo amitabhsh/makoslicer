@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: ["geom", "model", "conf", "path", "cut", "walls", "surf", "infill", "support", "gcode", "tower", "calib", "engine", "app"]
+}

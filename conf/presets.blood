@@ -1,0 +1,136 @@
+/// Three printers of our own, and the process variants that apply to any of them. The values are
+/// plausible for common desktop printers; the process variants change layers, walls and speeds.
+namespace conf
+
+/// The printers, each with its name and its settings.
+pub fn conf.presets() -> Vec<(str, conf.Settings)> {
+    [
+        ("Generic Marlin 220", conf.marlin_220()),
+        ("Generic Klipper 250", conf.klipper_250()),
+        ("Generic Klipper 350", conf.klipper_350()),
+    ]
+}
+
+/// A 220 mm Marlin printer with a 0.4 mm nozzle.
+priv fn conf.marlin_220() -> conf.Settings {
+    conf.Settings {
+        printer_model: "Generic Marlin 220",
+        gcode_flavor: .Marlin,
+        bed_size_x: 220.0,
+        bed_size_y: 220.0,
+        printable_height: 250.0,
+        machine_max_speed_x: 300.0,
+        machine_max_speed_y: 300.0,
+        machine_max_speed_z: 12.0,
+        machine_max_speed_e: 25.0,
+        machine_max_acceleration_x: 1000.0,
+        machine_max_acceleration_y: 1000.0,
+        machine_max_acceleration_z: 100.0,
+        machine_max_acceleration_e: 5000.0,
+        machine_max_jerk_x: 8.0,
+        machine_max_jerk_y: 8.0,
+        machine_start_gcode: "G28\nG1 Z5 F3000\n",
+        machine_end_gcode: "M104 S0\nM140 S0\nG91\nG1 Z5 F600\nG90\nG28 X\nM84\n",
+        ..conf.Settings.default()
+    }
+}
+
+/// A 250 mm Klipper printer with a 0.4 mm nozzle.
+priv fn conf.klipper_250() -> conf.Settings {
+    conf.Settings {
+        printer_model: "Generic Klipper 250",
+        gcode_flavor: .Klipper,
+        bed_size_x: 250.0,
+        bed_size_y: 250.0,
+        printable_height: 250.0,
+        machine_max_speed_x: 500.0,
+        machine_max_speed_y: 500.0,
+        machine_max_speed_z: 20.0,
+        machine_max_speed_e: 30.0,
+        machine_max_acceleration_x: 5000.0,
+        machine_max_acceleration_y: 5000.0,
+        machine_max_acceleration_z: 500.0,
+        machine_max_acceleration_e: 5000.0,
+        machine_max_jerk_x: 9.0,
+        machine_max_jerk_y: 9.0,
+        machine_start_gcode: "G28\nG1 Z5 F3000\n",
+        machine_end_gcode: "M104 S0\nM140 S0\nG91\nG1 Z5 F600\nG90\nG28 X\nM84\n",
+        ..conf.Settings.default()
+    }
+}
+
+/// A 350 mm Klipper printer with a 0.4 mm nozzle and a faster carriage.
+priv fn conf.klipper_350() -> conf.Settings {
+    conf.Settings {
+        printer_model: "Generic Klipper 350",
+        gcode_flavor: .Klipper,
+        bed_size_x: 350.0,
+        bed_size_y: 350.0,
+        printable_height: 340.0,
+        machine_max_speed_x: 500.0,
+        machine_max_speed_y: 500.0,
+        machine_max_speed_z: 25.0,
+        machine_max_speed_e: 50.0,
+        machine_max_acceleration_x: 7000.0,
+        machine_max_acceleration_y: 7000.0,
+        machine_max_acceleration_z: 500.0,
+        machine_max_acceleration_e: 6000.0,
+        machine_max_jerk_x: 10.0,
+        machine_max_jerk_y: 10.0,
+        machine_start_gcode: "G28\nG1 Z5 F3000\n",
+        machine_end_gcode: "M104 S0\nM140 S0\nG91\nG1 Z5 F600\nG90\nG28 X\nM84\n",
+        ..conf.Settings.default()
+    }
+}
+
+/// Applies a process variant to a printer's settings: "0.12 Fine", "0.20 Standard" or "0.28 Draft".
+/// Any other name fails with Unknown.
+pub fn conf.variant(mut s: conf.Settings, name: str) fails { conf.Unknown, conf.BadValue } {
+    let .Some(pairs) = conf.process_values(name) else { fail conf.Unknown { key: name.clone() } }
+    for i in 0..pairs.len() {
+        s.set(pairs[i].0, pairs[i].1)?
+    }
+}
+
+/// The key and value pairs that a process variant sets.
+priv fn conf.process_values(name: str) -> Option<Vec<(str, str)>> {
+    match name {
+        "0.12 Fine" => .Some([
+            ("layer_height", "0.12"),
+            ("initial_layer_print_height", "0.2"),
+            ("wall_loops", "3"),
+            ("sparse_infill_density", "15%"),
+            ("top_shell_layers", "6"),
+            ("bottom_shell_layers", "4"),
+            ("outer_wall_speed", "60"),
+            ("inner_wall_speed", "100"),
+            ("sparse_infill_speed", "150"),
+            ("top_surface_speed", "60"),
+        ]),
+        "0.20 Standard" => .Some([
+            ("layer_height", "0.2"),
+            ("initial_layer_print_height", "0.2"),
+            ("wall_loops", "2"),
+            ("sparse_infill_density", "15%"),
+            ("top_shell_layers", "5"),
+            ("bottom_shell_layers", "3"),
+            ("outer_wall_speed", "120"),
+            ("inner_wall_speed", "200"),
+            ("sparse_infill_speed", "200"),
+            ("top_surface_speed", "100"),
+        ]),
+        "0.28 Draft" => .Some([
+            ("layer_height", "0.28"),
+            ("initial_layer_print_height", "0.3"),
+            ("wall_loops", "2"),
+            ("sparse_infill_density", "10%"),
+            ("top_shell_layers", "4"),
+            ("bottom_shell_layers", "3"),
+            ("outer_wall_speed", "150"),
+            ("inner_wall_speed", "250"),
+            ("sparse_infill_speed", "250"),
+            ("top_surface_speed", "120"),
+        ]),
+        _ => .None,
+    }
+}

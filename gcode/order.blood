@@ -1,0 +1,386 @@
+/// Printing order within a layer: tools, runs of one role, and the nearest next path.
+namespace gcode
+
+priv fn monotonic(r: path.Role) -> bool { r == .TopSurface || r == .BottomSurface || r == .SolidFill }
+
+/// One end of a path that is waiting to be printed: a point to go to.
+@derive(Copy)
+priv struct End { at: geom.Pt, job: u32, point: u32 }
+
+/// The waiting ends, sorted into square cells so that the nearest one is found quickly.
+priv struct Near {
+    lo: geom.Pt
+    cell: i64
+    nx: i64
+    ny: i64
+    cells: Vec<Vec<End>>
+    used: Vec<bool>
+    left: u64
+}
+
+priv fn near_new(ends: [End], jobs: u64) -> Near {
+    let b = geom.Box.none()
+    for e in ends { b = b.with(e.at) }
+    let span = std.num.max(std.num.max(b.max.x - b.min.x, b.max.y - b.min.y), 1)
+    let side = std.num.max((ends.len().to_f64() / 2.0).sqrt().to_i64(), 1)
+    let cell = span / side + 1
+    let nx = (b.max.x - b.min.x) / cell + 1
+    let ny = (b.max.y - b.min.y) / cell + 1
+    let cells: Vec<Vec<End>> = []
+    for i in 0..(nx * ny).to_u64() { cells.push([]) }
+    for e in ends {
+        let k = ((e.at.y - b.min.y) / cell * nx + (e.at.x - b.min.x) / cell).to_u64()
+        cells[k].push(e)
+    }
+    Near { lo: b.min, cell, nx, ny, cells, used: Vec.filled(jobs, false), left: jobs }
+}
+
+/// The best end found so far.
+@derive(Copy)
+priv struct Found { d: i64, end: End }
+
+/// Looks through one cell, dropping ends of paths that were taken.
+priv fn scan(mut cells: Vec<Vec<End>>, used: [bool], k: u64, from: geom.Pt, mut best: Found) {
+    let i: u64 = 0
+    while i < cells[k].len() {
+        let e = cells[k][i]
+        if used[e.job.to_u64()] {
+            let last = cells[k][cells[k].len() - 1]
+            cells[k][i] = last
+            cells[k].truncate(cells[k].len() - 1)
+            continue
+        }
+        let d = geom.dist2(from, e.at)
+        if d < best.d || (d == best.d && (e.job < best.end.job || (e.job == best.end.job && e.point < best.end.point))) {
+            best = Found { d, end: e }
+        }
+        i += 1
+    }
+}
+
+/// The nearest waiting end to `from`. There must be one.
+priv fn near_take(mut n: Near, from: geom.Pt) -> End {
+    let best = Found { d: std.i64.MAX, end: End { at: from, job: 0, point: 0 } }
+    let cx = std.num.clamp((from.x - n.lo.x) / n.cell, 0, n.nx - 1)
+    let cy = std.num.clamp((from.y - n.lo.y) / n.cell, 0, n.ny - 1)
+    let rings = std.num.max(n.nx, n.ny)
+    let visited: u64 = 0
+    for r in 0..=rings {
+        // Every cell of ring r is at least r - 1 cells away.
+        let reach = std.num.max(r - 1, 0) * n.cell
+        if best.d != std.i64.MAX && reach * reach > best.d { break }
+        // With few paths left, looking at all of them beats walking over empty cells.
+        if visited > 4 * n.left + 64 {
+            for k in 0..n.cells.len() { scan(mut n.cells, n.used, k, from, mut best) }
+            break
+        }
+        for y in std.num.max(cy - r, 0)..=std.num.min(cy + r, n.ny - 1) {
+            let edge = y == cy - r || y == cy + r
+            let step = if edge || r == 0 { 1 } else { 2 * r }
+            loop (x: i64 = cx - r) {
+                if x > cx + r { break }
+                if x >= 0 && x < n.nx {
+                    scan(mut n.cells, n.used, (y * n.nx + x).to_u64(), from, mut best)
+                    visited += 1
+                }
+                continue(x + step)
+            }
+        }
+    }
+    n.used[best.end.job.to_u64()] = true
+    n.left -= 1
+    best.end
+}
+
+priv fn reverse_path(mut p: path.Path) {
+    p.pts.reverse()
+    p.widths.reverse()
+}
+
+/// Starts an inner wall next to the seam of the outer wall that follows it, when one is within
+/// 2 mm, so that the hop between them is too short to need a retraction. Not when getting there
+/// is more than 5 mm further than getting to the loop at all, which would cost more than it saves.
+priv fn aim_at_seam(mut p: path.Path, from: geom.Pt, aims: [geom.Pt]) -> bool {
+    let best = 2000.0
+    let found: Option<(u64, geom.Pt)> = .None
+    for q in aims {
+        let (seg, at) = loop_nearest(p.pts, q)
+        let d = geom.dist(at, q)
+        if d < best {
+            best = d
+            found = .Some((seg, at))
+        }
+    }
+    if found is .Some(f) {
+        let (_, near) = loop_nearest(p.pts, from)
+        if geom.dist(from, f.1) > geom.dist(from, near) + 5000.0 { return false }
+        start_on(mut p, f.0, f.1)
+        return true
+    }
+    false
+}
+
+/// Turns and starts a chosen path as `point` says, and gives where the nozzle is after it.
+priv fn settle(mut p: path.Path, point: u64, from: geom.Pt, aims: [geom.Pt], s: conf.Settings) -> geom.Pt {
+    let n = p.pts.len()
+    if p.closed && n > 2 {
+        if p.role == .OuterWall {
+            if s.seam_position == .Nearest && !s.spiral_mode { seam_nearest(mut p, from) }
+        } else if !aim_at_seam(mut p, from, aims) && !monotonic(p.role) {
+            let k: u64 = 0
+            for i in 1..n { if geom.dist2(from, p.pts[i]) < geom.dist2(from, p.pts[k]) { k = i } }
+            start_at(mut p, k)
+        }
+        return p.pts[0]
+    }
+    if point != 0 { reverse_path(mut p) }
+    p.pts[p.pts.len() - 1]
+}
+
+/// The order of the paths `run` (all of one role), starting from `from`: each entry is a path and
+/// how to enter it.
+priv fn order_run(paths: [path.Path], run: [u64], from: geom.Pt, mut out: Vec<(u64, u64)>) {
+    if run.len() == 1 || monotonic(paths[run[0]].role) {
+        for k in run {
+            let p = paths[k]
+            let back = !monotonic(p.role) && !p.closed && geom.dist2(from, p.pts[p.pts.len() - 1]) < geom.dist2(from, p.pts[0])
+            out.push((k, if back { 1 } else { 0 }))
+        }
+        return
+    }
+    let ends: Vec<End> = []
+    for j in 0..run.len() {
+        let p = paths[run[j]]
+        let n = p.pts.len()
+        if p.closed && n > 2 {
+            let step = if p.role == .OuterWall { n } else { std.num.max(n / 8, 1) }
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                ends.push(End { at: p.pts[i], job: j.to_u32(), point: 0 })
+                continue(i + step)
+            }
+        } else {
+            ends.push(End { at: p.pts[0], job: j.to_u32(), point: 0 })
+            ends.push(End { at: p.pts[n - 1], job: j.to_u32(), point: 1 })
+        }
+    }
+    let near = near_new(ends, run.len())
+    let at = from
+    while near.left > 0 {
+        let e = near_take(mut near, at)
+        let k = run[e.job.to_u64()]
+        let p = paths[k]
+        out.push((k, e.point.to_u64()))
+        let n = p.pts.len()
+        at = if p.closed && n > 2 { e.at } else if e.point == 0 { p.pts[n - 1] } else { p.pts[0] }
+    }
+}
+
+/// Consecutive paths of one tool that belong to one part of one object.
+@derive(Copy)
+priv struct Group { from: u64, to: u64, part: u64 }
+
+/// No part: supports, skirts and the like stay where they are.
+const NO_PART: u64 = 0xFFFF_FFFF
+
+priv fn stays(r: path.Role) -> bool {
+    r == .Skirt || r == .Brim || r == .Support || r == .SupportInterface || r == .Raft || r == .PrimeTower
+}
+
+/// The separate parts of a layer's outline with their boxes. Empty when there are fewer than two.
+priv struct Parts { areas: Vec<geom.Polys>, boxes: Vec<geom.Box> }
+
+priv fn parts_of(outline: geom.Polys) -> Parts {
+    let outer: u64 = 0
+    for o in outline.loops { if o.area2() > 0 { outer += 1 } }
+    let areas: Vec<geom.Polys> = if outer < 2 { [] } else { geom.islands(outline) }
+    let boxes: Vec<geom.Box> = []
+    for a in areas { boxes.push(geom.bounds(a)) }
+    Parts { areas, boxes }
+}
+
+/// The part that `q` is in, trying `last` first.
+priv fn part_at(parts: Parts, q: geom.Pt, last: u64) -> u64 {
+    let n = parts.areas.len()
+    for k in 0..n + 1 {
+        let i = if k == 0 { last } else { k - 1 }
+        if i >= n { continue }
+        let b = parts.boxes[i]
+        if q.x < b.min.x || q.x > b.max.x || q.y < b.min.y || q.y > b.max.y { continue }
+        if parts.areas[i].contains(q) { return i }
+    }
+    NO_PART
+}
+
+/// The layer while its paths are moved over into printing order.
+priv struct Sorted {
+    paths: Vec<path.Path>
+    object: Vec<u32>
+    at: geom.Pt
+}
+
+/// Moves the paths `ids` of one group over, run by run of one role.
+priv fn order_group(mut l: path.Layer, ids: [u64], has_object: bool, mut out: Sorted, s: conf.Settings) {
+    let run: Vec<u64> = []
+    let picked: Vec<(u64, u64)> = []
+    let aims: Vec<geom.Pt> = []
+    loop (i: u64 = 0) {
+        if i >= ids.len() { break }
+        let role = l.paths[ids[i]].role
+        let owner = if has_object { l.object[ids[i]] } else { 0 }
+        run.clear()
+        let j = i
+        while j < ids.len() && l.paths[ids[j]].role == role && (!has_object || l.object[ids[j]] == owner) {
+            run.push(ids[j])
+            j += 1
+        }
+        aims.clear()
+        // Seams that do not depend on where the nozzle comes from are already in place.
+        if role == .InnerWall && (s.seam_position != .Nearest || s.spiral_mode) {
+            let k = j
+            while k < ids.len() && is_seamed(l.paths[ids[k]]) {
+                aims.push(l.paths[ids[k]].pts[0])
+                k += 1
+            }
+        }
+        picked.clear()
+        order_run(l.paths, run, out.at, mut picked)
+        for pick in picked {
+            let (k, point) = pick
+            let p = std.mem.replace(mut l.paths[k], path.Path { pts: [], role: .Skirt, width: 0 })
+            out.at = settle(mut p, point, out.at, aims, s)
+            out.paths.push(move p)
+            if has_object { out.object.push(owner) }
+        }
+        continue(j)
+    }
+}
+
+/// Moves over the groups `groups`, each in a different part, always the nearest one next.
+priv fn order_parts(mut l: path.Layer, waiting: [u64], groups: [Group], has_object: bool, mut out: Sorted, s: conf.Settings) {
+    if groups.len() < 3 {
+        for g in groups { order_group(mut l, waiting[g.from..g.to], has_object, mut out, s) }
+        return
+    }
+    let ends: Vec<End> = []
+    for j in 0..groups.len() {
+        let p = l.paths[waiting[groups[j].from]]
+        let step = std.num.max(p.pts.len() / 4, 1)
+        loop (i: u64 = 0) {
+            if i >= p.pts.len() { break }
+            ends.push(End { at: p.pts[i], job: j.to_u32(), point: 0 })
+            continue(i + step)
+        }
+    }
+    let near = near_new(ends, groups.len())
+    while near.left > 0 {
+        let g = groups[near_take(mut near, out.at).job.to_u64()]
+        order_group(mut l, waiting[g.from..g.to], has_object, mut out, s)
+    }
+}
+
+/// Reorders one layer: tools in the order `tools`, within a tool the parts of the model nearest
+/// first, and within a part the runs as they were given.
+priv fn order_layer(mut l: path.Layer, index: u64, start: geom.Pt, tools: [u8], s: conf.Settings) {
+    for p in mut l.paths {
+        if !is_seamed(p) || s.spiral_mode { continue }
+        if s.seam_position == .Back { seam_back(mut p) }
+        if s.seam_position == .Random { seam_random(mut p, index) }
+    }
+    let has_object = l.object.len() == l.paths.len()
+    let parts = parts_of(l.outline)
+    let out = Sorted { paths: Vec.with_capacity(l.paths.len()), object: [], at: start }
+    for tool in tools {
+        let waiting: Vec<u64> = []
+        for i in 0..l.paths.len() { if l.paths[i].tool == tool && !l.paths[i].pts.is_empty() { waiting.push(i) } }
+        let groups: Vec<Group> = []
+        let last = NO_PART
+        for i in 0..waiting.len() {
+            let p = l.paths[waiting[i]]
+            let part = if stays(p.role) { NO_PART } else { part_at(parts, p.pts[0], last) }
+            let n = groups.len()
+            if n > 0 && part == last && (!has_object || l.object[waiting[i]] == l.object[waiting[i - 1]]) {
+                groups[n - 1].to = i + 1
+            } else {
+                groups.push(Group { from: i, to: i + 1, part })
+            }
+            last = part
+        }
+        loop (i: u64 = 0) {
+            if i >= groups.len() { break }
+            if groups[i].part == NO_PART {
+                let g = groups[i]
+                order_group(mut l, waiting[g.from..g.to], has_object, mut out, s)
+                continue(i + 1)
+            }
+            let j = i
+            while j < groups.len() && groups[j].part != NO_PART { j += 1 }
+            order_parts(mut l, waiting, groups.view_of()[i..j], has_object, mut out, s)
+            continue(j)
+        }
+    }
+    let Sorted { paths, object, .. } = out
+    l.paths = paths
+    if has_object { l.object = object }
+}
+
+/// The tools of a layer in the order they first appear.
+priv fn tools_of(l: path.Layer) -> Vec<u8> {
+    let tools: Vec<u8> = []
+    for p in l.paths { if !p.pts.is_empty() && !tools.contains(p.tool) { tools.push(p.tool) } }
+    tools
+}
+
+/// Puts `first` at the front and a tool that the next layer also uses at the back, so that there
+/// are as few changes as can be.
+priv fn tool_order(here: [u8], first: u8, next: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for t in here { if t == first { out.push(t) } }
+    let last: Option<u8> = .None
+    for t in here { if t != first && last.is_none() && next.contains(t) { last = .Some(t) } }
+    for t in here {
+        if t == first { continue }
+        if last is .Some(x) && x == t { continue }
+        out.push(t)
+    }
+    if last is .Some(x) { out.push(x) }
+    out
+}
+
+/// Where to start a layer and in which order to use its tools.
+priv struct Start { at: geom.Pt, tools: Vec<u8> }
+
+/// What each layer starts from, known before any layer is reordered.
+priv fn layer_starts(layers: [path.Layer]) -> Vec<Start> {
+    let used: Vec<Vec<u8>> = []
+    for l in layers { used.push(tools_of(l)) }
+    let starts: Vec<Start> = []
+    let at = geom.pt(0, 0)
+    let tool: u8 = 0
+    let none: Vec<u8> = []
+    for i in 0..layers.len() {
+        let next = i + 1
+        while next < layers.len() && used[next].is_empty() { next += 1 }
+        let tools = tool_order(used[i], tool, if next < layers.len() { used[next] } else { none })
+        if !tools.is_empty() { tool = tools[tools.len() - 1] }
+        starts.push(Start { at, tools })
+        for k in 0..layers[i].paths.len() {
+            let p = layers[i].paths[layers[i].paths.len() - 1 - k]
+            if p.pts.is_empty() { continue }
+            at = if p.closed { p.pts[0] } else { p.pts[p.pts.len() - 1] }
+            break
+        }
+    }
+    starts
+}
+
+/// Puts the paths of every layer into printing order: picks directions and seams and keeps tool
+/// changes few. Paths with no points are dropped.
+pub fn gcode.order(mut plan: path.Plan, s: conf.Settings) needs { std.tasks.Tasks } {
+    // A vase needs its loops to start above one another to rise without a break.
+    if s.seam_position == .Aligned || s.spiral_mode { align_seams(mut plan.layers) }
+    let starts = layer_starts(plan.layers)
+    std.tasks.par_for_chunks_mut(mut plan.layers, 1, { i, mut chunk =>
+        for l in mut chunk { order_layer(mut l, i, starts[i].at, starts[i].tools, s) }
+    })
+}

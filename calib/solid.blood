@@ -1,0 +1,216 @@
+/// Solid pieces for the test prints: prisms of flat regions, with flat top and bottom caps. Regions are
+/// in whole micrometres; the corners that come out are in millimetres.
+namespace calib
+
+/// A length in micrometres as millimetres.
+priv fn solid_mm(v: i64) -> f32 { (v.to_f64() / 1000.0).to_f32() }
+
+/// The corner above plane point `p` at height `z`, both in micrometres.
+priv fn solid_corner(p: geom.Pt, z: i64) -> model.V3 {
+    model.v3(solid_mm(p.x), solid_mm(p.y), solid_mm(z))
+}
+
+/// Adds a triangle with corners `a`, `b`, `c`, in that order, to the corner list.
+priv fn solid_tri(mut out: Vec<model.V3>, a: model.V3, b: model.V3, c: model.V3) {
+    out.push(a)
+    out.push(b)
+    out.push(c)
+}
+
+/// Adds the two triangles of the side wall from `p` to `q`, where the material is on the left of
+/// the way from `p` to `q`.
+priv fn solid_wall(mut out: Vec<model.V3>, p: geom.Pt, q: geom.Pt, z0: i64, z1: i64) {
+    solid_tri(mut out, solid_corner(p, z0), solid_corner(q, z0), solid_corner(q, z1))
+    solid_tri(mut out, solid_corner(p, z0), solid_corner(q, z1), solid_corner(p, z1))
+}
+
+/// Whether `p` is inside or on the closed triangle `a`, `b`, `c`, which runs counterclockwise.
+priv fn solid_inside(a: geom.Pt, b: geom.Pt, c: geom.Pt, p: geom.Pt) -> bool {
+    geom.cross(a, b, p) >= 0 && geom.cross(b, c, p) >= 0 && geom.cross(c, a, p) >= 0
+}
+
+/// Whether the corner at position `k` of the ring `idx` can be cut off: it turns left, and no other
+/// corner of the ring lies in the triangle it makes with its two neighbours.
+priv fn solid_is_ear(pts: [geom.Pt], idx: [u64], k: u64) -> bool {
+    let n = idx.len()
+    let p = idx[(k + n - 1) % n]
+    let c = idx[k]
+    let q = idx[(k + 1) % n]
+    if geom.cross(pts[p], pts[c], pts[q]) < 0 { return false }
+    for j in 0..n {
+        let v = idx[j]
+        if v == p || v == c || v == q { continue }
+        if solid_inside(pts[p], pts[c], pts[q], pts[v]) { return false }
+    }
+    true
+}
+
+/// Cuts a counterclockwise outline with no holes into triangles, by cutting off ears. The corners of
+/// the triangles are indexes into `pts`, counterclockwise.
+priv fn solid_ears(pts: [geom.Pt]) -> Vec<(u64, u64, u64)> fails { calib.Bad } {
+    let idx: Vec<u64> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() { idx.push(i) }
+    let tris: Vec<(u64, u64, u64)> = Vec.with_capacity(pts.len())
+    while idx.len() > 3 {
+        let n = idx.len()
+        let cut: u64 = n
+        for k in 0..n {
+            if cut == n && solid_is_ear(pts, idx, k) { cut = k }
+        }
+        if cut == n { fail calib.Bad { why: "A part of the shape has an outline that cannot be cut into triangles." } }
+        tris.push((idx[(cut + n - 1) % n], idx[cut], idx[(cut + 1) % n]))
+        let kept: Vec<u64> = Vec.with_capacity(n - 1)
+        for k in 0..n {
+            if k != cut { kept.push(idx[k]) }
+        }
+        idx = kept
+    }
+    tris.push((idx[0], idx[1], idx[2]))
+    tris
+}
+
+/// The angle of point `p` about (`cx`, `cy`), in radians from minus pi to pi.
+priv fn solid_angle(p: geom.Pt, cx: f64, cy: f64) -> f64 {
+    std.f64.atan2(p.y.to_f64() - cy, p.x.to_f64() - cx)
+}
+
+/// `a` moved by whole turns into the range from zero to a full turn.
+priv fn solid_sweep(a: f64) -> f64 {
+    let tp = 6.283185307179586
+    let b = a
+    if b < 0.0 { b += tp }
+    if b >= tp { b -= tp }
+    b
+}
+
+/// The sweep position of hole corner number `j` in the order the hole is walked, which starts at
+/// corner `j0`. One more than the last corner is the first corner, a full turn on.
+priv fn solid_next(uh: [f64], j0: u64, j: u64) -> f64 {
+    let n = uh.len()
+    if j >= n { return uh[j0] + 6.283185307179586 }
+    uh[(j0 + j) % n]
+}
+
+/// Joins a counterclockwise outer outline and a counterclockwise hole into triangles. Both are walked
+/// once round the hole's centre, by angle, and each step takes whichever loop has the next corner
+/// first. This needs the outer outline to be dense around the hole, so that each of its corners
+/// sees the part of the hole it is joined to: a circle of corners around a round hole does. The
+/// corners of the triangles are indexes into `outer` followed by `hole`, and every triangle runs
+/// counterclockwise.
+priv fn solid_zip(outer: [geom.Pt], hole: [geom.Pt]) -> Vec<(u64, u64, u64)> {
+    let m = outer.len()
+    let n = hole.len()
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    for p in hole {
+        cx += p.x.to_f64()
+        cy += p.y.to_f64()
+    }
+    cx = cx / n.to_f64()
+    cy = cy / n.to_f64()
+    let th0 = solid_angle(outer[0], cx, cy)
+    let uo: Vec<f64> = Vec.with_capacity(m + 1)
+    for k in 0..m { uo.push(solid_sweep(solid_angle(outer[k], cx, cy) - th0)) }
+    uo.push(6.283185307179586)
+    let uh: Vec<f64> = Vec.with_capacity(n)
+    for k in 0..n { uh.push(solid_sweep(solid_angle(hole[k], cx, cy) - th0)) }
+    let j0: u64 = 0
+    for k in 1..n {
+        if uh[k] < uh[j0] { j0 = k }
+    }
+    let tris: Vec<(u64, u64, u64)> = Vec.with_capacity(m + n)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i + j < m + n {
+        let take_outer = if i == m {
+            false
+        } else if j == n {
+            true
+        } else {
+            uo[i + 1] <= solid_next(uh, j0, j + 1)
+        }
+        if take_outer {
+            tris.push((i % m, (i + 1) % m, m + (j0 + j) % n))
+            i += 1
+        } else {
+            tris.push((m + (j0 + j) % n, i % m, m + (j0 + j + 1) % n))
+            j += 1
+        }
+    }
+    tris
+}
+
+/// Adds the walls of a loop, whose material is on its left.
+priv fn solid_walls(mut out: Vec<model.V3>, pts: [geom.Pt], z0: i64, z1: i64) {
+    let n = pts.len()
+    for k in 0..n { solid_wall(mut out, pts[k], pts[(k + 1) % n], z0, z1) }
+}
+
+/// Adds the top cap, at `z1`, and the bottom cap, at `z0`, of the triangles over `pts`.
+priv fn solid_caps(mut out: Vec<model.V3>, pts: [geom.Pt], tris: [(u64, u64, u64)], z0: i64, z1: i64) {
+    for t in tris {
+        solid_tri(mut out, solid_corner(pts[t.0], z1), solid_corner(pts[t.1], z1), solid_corner(pts[t.2], z1))
+        solid_tri(mut out, solid_corner(pts[t.0], z0), solid_corner(pts[t.2], z0), solid_corner(pts[t.1], z0))
+    }
+}
+
+/// The corners of the prism of `shape` from height `z0` to `z1`, both in micrometres, as triples for
+/// `model.weld`. The shape is one or more outlines counterclockwise, with at most one hole, clockwise,
+/// in one outline. Fails when the shape has more holes than that, or several outlines with a hole.
+pub fn calib.prism(shape: geom.Polys, z0: i64, z1: i64) -> Vec<model.V3> fails { calib.Bad } {
+    let out: Vec<model.V3> = Vec.with_capacity(64)
+    let holes: u64 = 0
+    let outers: u64 = 0
+    for l in shape.loops {
+        if l.area2() < 0 { holes += 1 } else { outers += 1 }
+    }
+    if holes > 1 || (holes == 1 && outers != 1) {
+        fail calib.Bad { why: "The shape has a hole it cannot be printed with." }
+    }
+    if holes == 0 {
+        for l in shape.loops {
+            let tris = solid_ears(l.pts)?
+            solid_walls(mut out, l.pts, z0, z1)
+            solid_caps(mut out, l.pts, tris, z0, z1)
+        }
+        return out
+    }
+    let outer: Vec<geom.Pt> = []
+    let hole: Vec<geom.Pt> = []
+    for l in shape.loops {
+        if l.area2() < 0 { hole = l.pts.clone() } else { outer = l.pts.clone() }
+    }
+    let turned = calib.reversed(geom.Loop { pts: hole.clone() }).pts
+    let all: Vec<geom.Pt> = Vec.with_capacity(outer.len() + turned.len())
+    for p in outer { all.push(p) }
+    for p in turned { all.push(p) }
+    let tris = solid_zip(outer, turned)
+    solid_walls(mut out, outer, z0, z1)
+    solid_walls(mut out, hole, z0, z1)
+    solid_caps(mut out, all, tris, z0, z1)
+    out
+}
+
+/// A rectangle in micrometres, counterclockwise.
+pub fn calib.rect(x0: i64, y0: i64, x1: i64, y1: i64) -> geom.Loop {
+    geom.Loop { pts: [geom.pt(x0, y0), geom.pt(x1, y0), geom.pt(x1, y1), geom.pt(x0, y1)] }
+}
+
+/// A regular polygon with `n` corners on a circle of radius `r` about (`cx`, `cy`), all in
+/// micrometres, counterclockwise. Its corners are at the same angles for every radius, so a hole and
+/// a pin made with the same `n` keep a gap that is the same all the way round.
+pub fn calib.disc(cx: i64, cy: i64, r: i64, n: u64) -> geom.Loop {
+    let pts: Vec<geom.Pt> = Vec.with_capacity(n)
+    for k in 0..n {
+        let a = 6.283185307179586 * k.to_f64() / n.to_f64()
+        pts.push(geom.pt(cx + (r.to_f64() * std.f64.cos(a)).round().to_i64(), cy + (r.to_f64() * std.f64.sin(a)).round().to_i64()))
+    }
+    geom.Loop { pts }
+}
+
+/// A loop with its corners in the reverse order, which turns it round.
+pub fn calib.reversed(l: geom.Loop) -> geom.Loop {
+    let pts: Vec<geom.Pt> = Vec.with_capacity(l.pts.len())
+    for k in 0..l.pts.len() { pts.push(l.pts[l.pts.len() - 1 - k]) }
+    geom.Loop { pts }
+}

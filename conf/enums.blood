@@ -1,0 +1,269 @@
+/// The spellings of the enum settings. `name` gives the canonical spelling that profiles and
+/// `get` use; `from_name` takes a canonical spelling back to the value.
+namespace conf
+
+/// The canonical spelling of a firmware flavour.
+pub fn conf.Flavor.name(f: conf.Flavor) -> str {
+    match f {
+        .Marlin => "marlin",
+        .Klipper => "klipper",
+        .RepRap => "reprapfirmware",
+        .Bambu => "bambu",
+    }
+}
+
+/// The flavour with a canonical spelling; any other text gives Marlin.
+pub fn conf.Flavor.from_name(t: str) -> conf.Flavor {
+    match t {
+        "klipper" => .Klipper,
+        "reprapfirmware" => .RepRap,
+        "bambu" => .Bambu,
+        _ => .Marlin,
+    }
+}
+
+/// The canonical spelling of an infill or surface pattern.
+pub fn conf.Pattern.name(p: conf.Pattern) -> str {
+    match p {
+        .Grid => "grid",
+        .Lines => "line",
+        .Triangles => "triangles",
+        .TriHexagon => "tri-hexagon",
+        .Cubic => "cubic",
+        .AdaptiveCubic => "adaptivecubic",
+        .Gyroid => "gyroid",
+        .Honeycomb => "honeycomb",
+        .Concentric => "concentric",
+        .Rectilinear => "zig-zag",
+        .AlignedRectilinear => "alignedrectilinear",
+        .Monotonic => "monotonic",
+        .MonotonicLine => "monotonicline",
+        .CrossHatch => "crosshatch",
+        .Lightning => "lightning",
+        .HilbertCurve => "hilbertcurve",
+        .ArchimedeanChords => "archimedeanchords",
+        .ZigZag => "zigzag",
+        .QuarterCubic => "quartercubic",
+        .SupportCubic => "supportcubic",
+        .Honeycomb3D => "3dhoneycomb",
+        .LateralHoneycomb => "lateral-honeycomb",
+        .LateralLattice => "lateral-lattice",
+        .TpmsD => "tpmsd",
+        .TpmsFK => "tpmsfk",
+    }
+}
+
+/// The pattern with a canonical spelling; any other text gives grid.
+pub fn conf.Pattern.from_name(t: str) -> conf.Pattern {
+    match t {
+        "line" => .Lines,
+        "triangles" => .Triangles,
+        "tri-hexagon" => .TriHexagon,
+        "cubic" => .Cubic,
+        "adaptivecubic" => .AdaptiveCubic,
+        "gyroid" => .Gyroid,
+        "honeycomb" => .Honeycomb,
+        "concentric" => .Concentric,
+        "zig-zag" => .Rectilinear,
+        "alignedrectilinear" => .AlignedRectilinear,
+        "monotonic" => .Monotonic,
+        "monotonicline" => .MonotonicLine,
+        "crosshatch" => .CrossHatch,
+        "lightning" => .Lightning,
+        "hilbertcurve" => .HilbertCurve,
+        "archimedeanchords" => .ArchimedeanChords,
+        "zigzag" => .ZigZag,
+        "quartercubic" => .QuarterCubic,
+        "supportcubic" => .SupportCubic,
+        "3dhoneycomb" => .Honeycomb3D,
+        "lateral-honeycomb" => .LateralHoneycomb,
+        "lateral-lattice" => .LateralLattice,
+        "tpmsd" => .TpmsD,
+        "tpmsfk" => .TpmsFK,
+        _ => .Grid,
+    }
+}
+
+/// The canonical spelling of a seam slope type.
+pub fn conf.Scarf.name(s: conf.Scarf) -> str {
+    match s {
+        .None => "none",
+        .External => "external",
+        .All => "all",
+    }
+}
+
+/// The seam slope type with a canonical spelling; any other text gives none.
+pub fn conf.Scarf.from_name(t: str) -> conf.Scarf {
+    match t {
+        "external" => .External,
+        "all" => .All,
+        _ => .None,
+    }
+}
+
+/// The canonical spelling of a wall generator.
+pub fn conf.WallGenerator.name(g: conf.WallGenerator) -> str {
+    match g {
+        .Classic => "classic",
+        .Arachne => "arachne",
+    }
+}
+
+/// The wall generator with a canonical spelling; any other text gives arachne.
+pub fn conf.WallGenerator.from_name(t: str) -> conf.WallGenerator {
+    match t {
+        "classic" => .Classic,
+        _ => .Arachne,
+    }
+}
+
+/// The canonical spelling of an order of walls.
+pub fn conf.WallOrder.name(o: conf.WallOrder) -> str {
+    match o {
+        .InnerOuter => "inner wall/outer wall",
+        .OuterInner => "outer wall/inner wall",
+        .InnerOuterInner => "inner-outer-inner wall",
+    }
+}
+
+/// The order of walls with a canonical spelling; any other text gives inner walls first.
+pub fn conf.WallOrder.from_name(t: str) -> conf.WallOrder {
+    match t {
+        "outer wall/inner wall" => .OuterInner,
+        "inner-outer-inner wall" => .InnerOuterInner,
+        _ => .InnerOuter,
+    }
+}
+
+/// The canonical spelling of a seam position.
+pub fn conf.Seam.name(s: conf.Seam) -> str {
+    match s {
+        .Nearest => "nearest",
+        .Aligned => "aligned",
+        .Back => "back",
+        .Random => "random",
+    }
+}
+
+/// The seam position with a canonical spelling; any other text gives aligned.
+pub fn conf.Seam.from_name(t: str) -> conf.Seam {
+    match t {
+        "nearest" => .Nearest,
+        "back" => .Back,
+        "random" => .Random,
+        _ => .Aligned,
+    }
+}
+
+/// The canonical spelling of a support type.
+pub fn conf.SupportType.name(t: conf.SupportType) -> str {
+    match t {
+        .NormalAuto => "normal(auto)",
+        .TreeAuto => "tree(auto)",
+    }
+}
+
+/// The support type with a canonical spelling; any other text gives tree.
+pub fn conf.SupportType.from_name(t: str) -> conf.SupportType {
+    match t {
+        "normal(auto)" => .NormalAuto,
+        _ => .TreeAuto,
+    }
+}
+
+/// The canonical spelling of a brim.
+pub fn conf.Brim.name(b: conf.Brim) -> str {
+    match b {
+        .Auto => "auto_brim",
+        .None => "no_brim",
+        .Outer => "outer_only",
+        .Inner => "inner_only",
+        .OuterAndInner => "outer_and_inner",
+        .Ears => "brim_ears",
+    }
+}
+
+/// The brim with a canonical spelling; any other text gives no brim.
+pub fn conf.Brim.from_name(t: str) -> conf.Brim {
+    match t {
+        "auto_brim" => .Auto,
+        "outer_only" => .Outer,
+        "inner_only" => .Inner,
+        "outer_and_inner" => .OuterAndInner,
+        "brim_ears" => .Ears,
+        _ => .None,
+    }
+}
+
+/// The canonical spelling of fuzzy skin.
+pub fn conf.Fuzzy.name(f: conf.Fuzzy) -> str {
+    match f {
+        .None => "none",
+        .External => "external",
+        .All => "allwalls",
+    }
+}
+
+/// The fuzzy skin with a canonical spelling; any other text gives no fuzzy skin.
+pub fn conf.Fuzzy.from_name(t: str) -> conf.Fuzzy {
+    match t {
+        "external" => .External,
+        "allwalls" => .All,
+        _ => .None,
+    }
+}
+
+/// The canonical spelling of an ironing type.
+pub fn conf.Ironing.name(i: conf.Ironing) -> str {
+    match i {
+        .None => "no ironing",
+        .Top => "top",
+        .Topmost => "topmost",
+        .AllSolid => "solid",
+    }
+}
+
+/// The ironing type with a canonical spelling; any other text gives no ironing.
+pub fn conf.Ironing.from_name(t: str) -> conf.Ironing {
+    match t {
+        "top" => .Top,
+        "topmost" => .Topmost,
+        "solid" => .AllSolid,
+        _ => .None,
+    }
+}
+
+/// The canonical spelling of a z hop style.
+pub fn conf.ZHop.name(z: conf.ZHop) -> str {
+    match z {
+        .Normal => "normal",
+        .Slope => "slope",
+        .Spiral => "spiral",
+    }
+}
+
+/// The z hop style with a canonical spelling; any other text gives normal.
+pub fn conf.ZHop.from_name(t: str) -> conf.ZHop {
+    match t {
+        "slope" => .Slope,
+        "spiral" => .Spiral,
+        _ => .Normal,
+    }
+}
+
+/// Spellings that profile files use for a choice, mapped to the canonical choice. Text that is not
+/// listed here is returned as it is.
+priv fn conf.canonical_choice(move t: str) -> str {
+    match t {
+        "marlin2" => "marlin",
+        "rectilinear" => "zig-zag",
+        "lines" => "line",
+        _ => t,
+    }
+}
+
+/// A yes or no value as 1 or 0.
+priv fn conf.bool_text(b: bool) -> str {
+    if b { "1" } else { "0" }
+}
