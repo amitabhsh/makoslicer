@@ -1,0 +1,263 @@
+/// Tests for automatic build-plate orientation evaluation and ranking.
+namespace engine
+
+priv fn orient_add_box(mut c: Vec<model.V3>, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) {
+    let p: Vec<model.V3> = [
+        model.v3(x0, y0, z0), model.v3(x1, y0, z0), model.v3(x1, y1, z0), model.v3(x0, y1, z0),
+        model.v3(x0, y0, z1), model.v3(x1, y0, z1), model.v3(x1, y1, z1), model.v3(x0, y1, z1),
+    ]
+    let t: Vec<u64> = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
+    for i in t { c.push(p[i]) }
+}
+
+priv fn orient_box_scene(dx: f32, dy: f32, dz: f32) -> model.Scene {
+    let c: Vec<model.V3> = []
+    orient_add_box(mut c, 0.0, 0.0, 0.0, dx, dy, dz)
+    model.Scene { objects: [model.Object { name: "box", mesh: model.weld(c) }] }
+}
+
+/// Builds a closed wedge with a large tilted planar face whose normal is rotated 35° off -Z.
+priv fn orient_tilted_prism_scene() -> model.Scene {
+    let base = orient_box_scene(20.0, 20.0, 20.0)
+    let t = model.Transform.identity().rotate_x(35.0).rotate_y(20.0)
+    let tilted = base.objects[0].mesh.transformed(t)
+    model.drop_to_plate(mut tilted)
+    model.Scene { objects: [model.Object { name: "prism", mesh: move tilted }] }
+}
+
+/// Appends a quad `(a, b, c, d)` wound counterclockwise seen from outside.
+priv fn orient_add_quad(mut c: Vec<model.V3>, a: model.V3, b: model.V3, d: model.V3, e: model.V3) {
+    c.push(a)
+    c.push(b)
+    c.push(d)
+    c.push(a)
+    c.push(d)
+    c.push(e)
+}
+
+/// Builds a closed manifold T-shaped bracket: upright has 120 mm² overhang, upside-down has 0 mm².
+priv fn orient_tee_scene() -> model.Scene {
+    let c: Vec<model.V3> = []
+    let y0: f32 = 0.0
+    let y1: f32 = 10.0
+    // Front face (y = 0, normal -Y): stem + left/middle/right cap rectangles.
+    orient_add_quad(mut c, model.v3(6.0, y0, 0.0), model.v3(14.0, y0, 0.0), model.v3(14.0, y0, 10.0), model.v3(6.0, y0, 10.0))
+    orient_add_quad(mut c, model.v3(0.0, y0, 10.0), model.v3(6.0, y0, 10.0), model.v3(6.0, y0, 14.0), model.v3(0.0, y0, 14.0))
+    orient_add_quad(mut c, model.v3(6.0, y0, 10.0), model.v3(14.0, y0, 10.0), model.v3(14.0, y0, 14.0), model.v3(6.0, y0, 14.0))
+    orient_add_quad(mut c, model.v3(14.0, y0, 10.0), model.v3(20.0, y0, 10.0), model.v3(20.0, y0, 14.0), model.v3(14.0, y0, 14.0))
+    // Back face (y = 10, normal +Y).
+    orient_add_quad(mut c, model.v3(14.0, y1, 0.0), model.v3(6.0, y1, 0.0), model.v3(6.0, y1, 10.0), model.v3(14.0, y1, 10.0))
+    orient_add_quad(mut c, model.v3(6.0, y1, 10.0), model.v3(0.0, y1, 10.0), model.v3(0.0, y1, 14.0), model.v3(6.0, y1, 14.0))
+    orient_add_quad(mut c, model.v3(14.0, y1, 10.0), model.v3(6.0, y1, 10.0), model.v3(6.0, y1, 14.0), model.v3(14.0, y1, 14.0))
+    orient_add_quad(mut c, model.v3(20.0, y1, 10.0), model.v3(14.0, y1, 10.0), model.v3(14.0, y1, 14.0), model.v3(20.0, y1, 14.0))
+    // Outer perimeter walls around the 10-edge profile matching the split top-cap vertices (zero T-junctions).
+    let pts: [(f32, f32); 10] = [
+        (6.0, 0.0), (14.0, 0.0), (14.0, 10.0), (20.0, 10.0),
+        (20.0, 14.0), (14.0, 14.0), (6.0, 14.0), (0.0, 14.0),
+        (0.0, 10.0), (6.0, 10.0),
+    ]
+    for i in 0..10 {
+        let p = pts[i]
+        let q = pts[(i + 1) % 10]
+        orient_add_quad(
+            mut c,
+            model.v3(p.0, y0, p.1),
+            model.v3(p.0, y1, p.1),
+            model.v3(q.0, y1, q.1),
+            model.v3(q.0, y0, q.1),
+        )
+    }
+    let mesh = model.weld(c)
+    assert mesh.open_edges() == 0
+    model.Scene { objects: [model.Object { name: "tee", mesh: move mesh }] }
+}
+
+priv fn orient_settings() -> conf.Settings {
+    conf.Settings.default()
+}
+
+priv fn orient_check_normal_maps_down(nx: f64, ny: f64, nz: f64) {
+    let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+    let (ux, uy, uz) = (nx / len, ny / len, nz / len)
+    let rot = orient_normal_to_rot(ux, uy, uz)
+    let t = model.Transform.identity().rotate_x(rot[0]).rotate_y(rot[1]).rotate_z(rot[2])
+    let mapped = t.point(model.v3(ux.to_f32(), uy.to_f32(), uz.to_f32()))
+    let dx = mapped.x.to_f64()
+    let dy = mapped.y.to_f64()
+    let dz = mapped.z.to_f64() + 1.0
+    let err = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    assert err < 0.01
+    assert rot[2] == 0.0
+}
+
+test "orient_goal parses and formats canonical names" {
+    let goals: [(str, engine.OrientGoal); 5] = [
+        ("balanced", .Balanced),
+        ("min_supports", .MinSupports),
+        ("max_adhesion", .MaxAdhesion),
+        ("min_height", .MinHeight),
+        ("fastest", .Fastest),
+    ]
+    for pair in goals {
+        let parsed = engine.orient_goal(pair.0)
+        assert parsed is .Some(g) && g == pair.1 && g.name() == pair.0
+    }
+    assert engine.orient_goal("  FASTEST ") is .Some(g) && g == .Fastest
+    assert engine.orient_goal("unknown") is .None
+    assert engine.orient_goal("") is .None
+}
+
+test "normal to rotation maps axis and tilted normals to -Z" {
+    orient_check_normal_maps_down(0.0, 0.0, -1.0)
+    orient_check_normal_maps_down(0.0, 0.0, 1.0)
+    orient_check_normal_maps_down(1.0, 0.0, 0.0)
+    orient_check_normal_maps_down(-1.0, 0.0, 0.0)
+    orient_check_normal_maps_down(0.0, 1.0, 0.0)
+    orient_check_normal_maps_down(0.0, -1.0, 0.0)
+    orient_check_normal_maps_down(0.3, -0.5, 0.81)
+    orient_check_normal_maps_down(-0.7, 0.2, -0.68)
+    orient_check_normal_maps_down(1.0, 0.0, 1.0e-10)
+    assert orient_round_deg(-0.0) == 0.0
+    assert orient_round_deg(-180.0) == 180.0
+    assert orient_round_deg(45.04) == 45.0
+}
+
+test "orient_candidates deduplicates box faces and adds tilted planar faces" {
+    let box_cands = engine.orient_candidates(orient_box_scene(20.0, 30.0, 40.0))
+    assert box_cands.len() == 6
+
+    let prism = orient_tilted_prism_scene()
+    let cands1 = engine.orient_candidates(prism)
+    let cands2 = engine.orient_candidates(prism)
+    assert cands1.len() > 6 && cands1.len() <= 12
+    assert cands1.len() == cands2.len()
+    for i in 0..cands1.len() {
+        assert cands1[i].0[0] == cands2[i].0[0]
+        assert cands1[i].0[1] == cands2[i].0[1]
+        assert cands1[i].1 == cands2[i].1
+    }
+    // Verify the rotated cube's original bottom face normal is matched by one candidate.
+    let fwd = model.Transform.identity().rotate_x(35.0).rotate_y(20.0)
+    let face_n = fwd.point(model.v3(0.0, 0.0, -1.0))
+    let matched = false
+    for c in cands1 {
+        let t = model.Transform.identity().rotate_x(c.0[0]).rotate_y(c.0[1]).rotate_z(c.0[2])
+        let out = t.point(face_n)
+        if out.z.to_f64() < -0.995 { matched = true }
+    }
+    assert matched
+}
+
+test "find_orientation ranks tall tower lying down for min_height and max_adhesion" {
+    provide { std.tasks.PoolTasks } {
+        let tower = orient_box_scene(10.0, 10.0, 60.0)
+        let s = orient_settings()
+
+        let by_height = engine.find_orientation(tower, s, .MinHeight, 6, [], false)
+        assert by_height.len() == 6
+        assert by_height[0].rank == 1
+        assert by_height[0].fits_bed
+        assert std.f64.abs(by_height[0].height_mm - 10.0) < 0.05
+        // Default elefant_foot_compensation is 0.1 mm per side: 59.8 * 9.8 = 586.04 mm².
+        assert std.f64.abs(by_height[0].bed_contact_area_mm2 - 586.04) < 1.0
+        assert std.f64.abs(by_height[0].stability_ratio - (10.0 / 9.8)) < 0.05
+
+        let by_adh = engine.find_orientation(tower, s, .MaxAdhesion, 6, [], false)
+        assert std.f64.abs(by_adh[0].bed_contact_area_mm2 - 586.04) < 1.0
+        assert std.f64.abs(by_adh[by_adh.len() - 1].bed_contact_area_mm2 - 96.04) < 1.0
+        assert std.f64.abs(by_adh[by_adh.len() - 1].stability_ratio - (60.0 / 9.8)) < 0.05
+    }
+}
+
+test "find_orientation ranks zero-overhang tee first for min_supports" {
+    provide { std.tasks.PoolTasks } {
+        let tee = orient_tee_scene()
+        let s = orient_settings()
+        let res = engine.find_orientation(tee, s, .MinSupports, 6, [], false)
+        assert res.len() == 6
+        assert res[0].fits_bed
+        assert res[0].overhang_area_mm2 < 1.0
+        let custom = engine.find_orientation(tee, s, .MinSupports, 6, [[0.0, 0.0, 0.0], [180.0, 0.0, 0.0]], false)
+        assert custom.len() == 2
+        assert custom[0].rotate[0] == 180.0
+        assert custom[0].overhang_area_mm2 < 1.0
+        assert custom[1].rotate[0] == 0.0
+        assert std.f64.abs(custom[1].overhang_area_mm2 - 120.0) < 1.0
+    }
+}
+
+test "find_orientation penalizes orientations exceeding printable height" {
+    provide { std.tasks.PoolTasks } {
+        let bar = orient_box_scene(20.0, 20.0, 240.0)
+        let s = orient_settings()
+        s.printable_height = 200.0
+        let res = engine.find_orientation(bar, s, .Balanced, 6, [], false)
+        assert res.len() == 6
+        assert res[0].fits_bed
+        assert res[0].height_mm < 25.0
+        let saw_non_fit = false
+        for r in res {
+            if !r.fits_bed {
+                saw_non_fit = true
+                assert r.score < -900.0
+                assert r.height_mm > 200.0
+            }
+        }
+        assert saw_non_fit
+    }
+}
+
+test "find_orientation handles empty scene and clamps top_n" {
+    provide { std.tasks.PoolTasks } {
+        let s = orient_settings()
+        let empty = model.Scene { objects: [] }
+        assert engine.find_orientation(empty, s, .Balanced, 5, [], false).is_empty()
+
+        let box_s = orient_box_scene(20.0, 20.0, 20.0)
+        assert engine.find_orientation(box_s, s, .Balanced, 0, [], false).len() == 1
+        assert engine.find_orientation(box_s, s, .Balanced, 3, [], false).len() == 3
+        let prism = orient_tilted_prism_scene()
+        assert engine.find_orientation(prism, s, .Balanced, 99, [], false).len() <= 12
+    }
+}
+
+test "find_orientation evaluates slices for min_supports and fastest" {
+    provide { std.tasks.PoolTasks } {
+        let tee = orient_tee_scene()
+        let s = orient_settings()
+
+        let min_sup = engine.find_orientation(tee, s, .MinSupports, 2, [[0.0, 0.0, 0.0], [180.0, 0.0, 0.0]], true)
+        assert min_sup.len() == 2
+        assert min_sup[0].sliced && min_sup[1].sliced
+        assert min_sup[0].rotate[0] == 180.0
+        assert min_sup[0].print_seconds > 0.0
+        assert min_sup[0].filament_g > 0.0
+        assert min_sup[0].layers > 0
+        assert min_sup[0].support_g < 0.01
+        assert min_sup[1].support_g > min_sup[0].support_g
+
+        let fast = engine.find_orientation(orient_box_scene(10.0, 10.0, 30.0), s, .Fastest, 2, [], true)
+        assert fast.len() == 2
+        assert fast[0].sliced && fast[1].sliced
+        assert fast[0].print_seconds <= fast[1].print_seconds
+        assert fast[0].rank == 1 && fast[1].rank == 2
+    }
+}
+
+test "find_orientation combines contact area across multiple objects" {
+    provide { std.tasks.PoolTasks } {
+        let a: Vec<model.V3> = []
+        let b: Vec<model.V3> = []
+        orient_add_box(mut a, 0.0, 0.0, 0.0, 10.0, 10.0, 10.0)
+        orient_add_box(mut b, 20.0, 0.0, 0.0, 35.0, 10.0, 10.0)
+        let scene = model.Scene { objects: [
+            model.Object { name: "a", mesh: model.weld(a) },
+            model.Object { name: "b", mesh: model.weld(b) },
+        ] }
+        let res = engine.find_orientation(scene, orient_settings(), .MaxAdhesion, 1, [[0.0, 0.0, 0.0]], false)
+        assert res.len() == 1
+        assert res[0].fits_bed
+        // Default elefant_foot_compensation is 0.1 mm per side: 9.8*9.8 + 14.8*9.8 = 241.08 mm².
+        assert std.f64.abs(res[0].bed_contact_area_mm2 - 241.08) < 1.0
+    }
+}
