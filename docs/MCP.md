@@ -156,7 +156,7 @@ printf '%s\n' \
 Two replies come back. The notification gets none. Then the input ends and the server exits.
 
 ```text
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{},"resources":{}},"serverInfo":{"name":"makoslicer","title":"MakoSlicer","version":"0.1.0"},"instructions":"MakoSlicer turns 3D models (STL, 3MF, OBJ) into G-code. …"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{},"resources":{}},"serverInfo":{"name":"makoslicer","title":"MakoSlicer","version":"0.2.0"},"instructions":"MakoSlicer turns 3D models (STL, 3MF, OBJ) into G-code. …"}}
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"objects\":[{\"file\":\"cube20.stl\",\"name\":\"cube20\",\"size_mm\":[20.00,20.00,20.00],\"volume_cm3\":8.00,\"triangles\":12,\"closed\":true,\"open_edges\":0}]}"}],"structuredContent":{"objects":[{"file":"cube20.stl","name":"cube20","size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles\":12,\"closed\":true,\"open_edges\":0}]},"isError":false}}
 ```
 
@@ -603,7 +603,7 @@ makoslicer mcp --http 0.0.0.0:7374 --token "$MAKOSLICER_MCP_TOKEN" --allow-dir /
 - **Bind address (`--http HOST:PORT`)**: supports `127.0.0.1:7374`, `localhost:7374`, `:7374`, `[::1]:7374`, `0.0.0.0:7374`, `[::]:7374`, and other valid IPv4/IPv6 `HOST:PORT` pairs.
 - **Authentication (`--token SECRET` or `MAKOSLICER_MCP_TOKEN`)**: required when binding to a non-loopback address (startup refuses non-loopback binds without a non-empty token). Passing `--token` without `--http` is also refused at startup.
 - **Endpoints**:
-  - `GET /health`: returns `200 OK` with `{"ok":true,"server":"makoslicer","version":"0.1.0","read_only":false,"sandboxed":false,"tools":12}` (`tools` is `8` with `--read-only`). Other methods return `405` with `Allow: GET`.
+  - `GET /health`: returns `200 OK` with `{"ok":true,"server":"makoslicer","version":"0.2.0","read_only":false,"sandboxed":false,"tools":12}` (`tools` is `8` with `--read-only`). Other methods return `405` with `Allow: GET`.
   - `POST /mcp`: accepts one JSON-RPC message (`Content-Type: application/json`) and returns `200 OK` with a JSON-RPC reply, or `202 Accepted` with an empty body for notifications.
 - **HTTP status checks**:
   - `401` (`WWW-Authenticate: Bearer`) when a token is configured and `Authorization: Bearer ...` is missing or mismatches (constant-time comparison).
@@ -747,7 +747,7 @@ A new G-code file gets the usual permissions of your system. A replaced file kee
 
 | What you see | What to do |
 |---|---|
-| Client says the server failed to start | Use an absolute path. Run `/your/path/makoslicer --version`; it should print `makoslicer 0.1.0`. Arguments must be `["mcp"]` |
+| Client says the server failed to start | Use an absolute path. Run `/your/path/makoslicer --version`; it should print `makoslicer 0.2.0`. Arguments must be `["mcp"]` |
 | Typing `makoslicer mcp` shows nothing | Normal. It is waiting for a message. End with Ctrl-D |
 | `can't read benchy.stl` | Wrong path or no permission. Use the full path |
 | `plain is not a model file; the name has to end in .stl, .3mf, .obj.` | Name a model file, not a folder |

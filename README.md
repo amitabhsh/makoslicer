@@ -24,8 +24,8 @@ sh tools/install.sh
 Or download the archive manually from [Releases](../../releases) (macOS 15+ Apple silicon, Linux x86-64 or arm64):
 
 ```sh
-tar xzf makoslicer-0.1.0-*.tar.gz
-cd makoslicer-0.1.0-*/
+tar xzf makoslicer-0.2.0-*.tar.gz
+cd makoslicer-0.2.0-*/
 xattr -d com.apple.quarantine makoslicer    # Mac only: the program isn't signed by Apple
 ./makoslicer --version
 ```

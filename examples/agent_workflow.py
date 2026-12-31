@@ -325,7 +325,7 @@ def run_workflow(args: argparse.Namespace) -> int:
             {
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": {"name": "makoslicer-agent-workflow", "version": "0.1.0"},
+                "clientInfo": {"name": "makoslicer-agent-workflow", "version": "0.2.0"},
             },
         )
         client.notify("notifications/initialized")

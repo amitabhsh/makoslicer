@@ -3,7 +3,7 @@
   "name": "io.github.amitabhsh/makoslicer",
   "title": "MakoSlicer",
   "description": "Headless 3D-printing slicer MCP server for model analysis, orientation, preview, and G-code.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "repository": {
     "url": "https://github.com/amitabhsh/makoslicer",
@@ -12,8 +12,8 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/amitabhsh/makoslicer:0.1.0",
-      "version": "0.1.0",
+      "identifier": "ghcr.io/amitabhsh/makoslicer:0.2.0",
+      "version": "0.2.0",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"

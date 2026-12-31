@@ -9,7 +9,7 @@ priv const MCP_HTTP_MAX_HELD: u64 = 64_000_000
 priv const MCP_HTTP_MAX_CALLS: u64 = 64
 priv const MCP_HTTP_IDLE_NS: u64 = 30_000_000_000
 priv const MCP_HTTP_LISTENER: u64 = 0xffff_ffff
-priv const MCP_HTTP_VERSION: str = "0.1.0"
+priv const MCP_HTTP_VERSION: str = "0.2.0"
 
 /// Parsed bind target for the MCP HTTP listener.
 priv struct McpBind {
