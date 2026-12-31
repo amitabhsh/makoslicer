@@ -1,5 +1,5 @@
 """Tests `makoslicer mcp` from the outside: python3 tools/test_mcp.py ./makoslicer MODEL.stl"""
-import base64, binascii, json, os, pathlib, shutil, struct, subprocess, sys, tempfile, zlib
+import base64, binascii, http.client, json, os, pathlib, re, select, shutil, struct, subprocess, sys, tempfile, zlib
 
 mako, model = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 failed = 0
@@ -13,8 +13,8 @@ def check(what, ok, got=""):
 
 
 class Server:
-    def __init__(self, cwd, env=None):
-        self.p = subprocess.Popen([mako, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=env)
+    def __init__(self, cwd, env=None, args=None):
+        self.p = subprocess.Popen([mako, "mcp", *(args or [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=env)
         self.n = 0
 
     def raw(self, data):
@@ -34,6 +34,21 @@ class Server:
         assert r["id"] == self.n, r
         return r
 
+    def ask_with_progress(self, method, params=None, meta=None):
+        self.n += 1
+        m = {"jsonrpc": "2.0", "id": self.n, "method": method, "params": dict(params or {})}
+        if meta:
+            m["params"]["_meta"] = meta
+        self.raw(json.dumps(m).encode() + b"\n")
+        notes = []
+        while True:
+            msg = self.line()
+            if msg.get("method") == "notifications/progress" and "id" not in msg:
+                notes.append(msg)
+                continue
+            assert msg["id"] == self.n, (msg, notes)
+            return msg, notes
+
     def tool_raw(self, name, **args):
         r = self.ask("tools/call", {"name": name, "arguments": args})["result"]
         if not r.get("isError"):
@@ -45,6 +60,83 @@ class Server:
         if r.get("isError"):
             return None, r["content"][0]["text"]
         return r["structuredContent"], ""
+
+    def close(self):
+        try:
+            if self.p.stdin and not self.p.stdin.closed:
+                self.p.stdin.close()
+        except OSError:
+            pass
+        if self.p.poll() is None:
+            try:
+                self.p.wait(5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait(5)
+        err = b""
+        if self.p.stderr:
+            try:
+                err = self.p.stderr.read()
+            except OSError:
+                pass
+        return self.p.returncode, err
+
+
+class HttpServer:
+    def __init__(self, cwd, addr, args=None, env=None):
+        self.p = subprocess.Popen(
+            [mako, "mcp", "--http", addr, *(args or [])],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+        )
+        self.port = None
+        self.startup_line = ""
+        try:
+            ready, _, _ = select.select([self.p.stdout], [], [], 5.0)
+            if not ready:
+                raise RuntimeError("HTTP server did not print startup banner within 5s")
+            raw_line = self.p.stdout.readline().decode("utf-8", errors="replace")
+            self.startup_line = raw_line.strip()
+            m = re.search(r"http://[^:\s]+:(\d+)/mcp\b", self.startup_line)
+            if not m:
+                err = self.p.stderr.read().decode("utf-8", errors="replace") if self.p.stderr else ""
+                raise RuntimeError(f"Could not parse HTTP port from {self.startup_line!r}; stderr={err!r}")
+            self.port = int(m.group(1))
+        except Exception:
+            self.close()
+            raise
+
+    def req(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            hdrs = dict(headers or {})
+            if body is not None and not isinstance(body, (bytes, bytearray)):
+                body = body.encode("utf-8")
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_hdrs, data
+        finally:
+            conn.close()
+
+    def close(self):
+        if self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait(5)
+        for pipe in (self.p.stdout, self.p.stderr):
+            if pipe:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
 
 def write_boxes_stl(path, boxes):
@@ -148,14 +240,34 @@ def validate_png(raw, exp_w=None, exp_h=None):
 def main():
     d = tempfile.mkdtemp()
     s = Server(d)
+    try:
+        return run_tests(d, s)
+    finally:
+        s.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def run_tests(d, s):
     # The older way of starting, then the newer one, on one connection.
     r = s.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})["result"]
-    check("initialize agrees on the client's version", r["protocolVersion"] == "2025-06-18" and "tools" in r["capabilities"], r)
+    check(
+        "initialize agrees on the client's version",
+        r["protocolVersion"] == "2025-06-18" and all(k in r["capabilities"] for k in ("tools", "prompts", "resources")),
+        r,
+    )
     check("an unknown old version gets the newest old one", s.ask("initialize", {"protocolVersion": "1999-01-01"})["result"]["protocolVersion"] == "2025-11-25")
     s.raw(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
     check("a notification gets no answer, ping does", s.ask("ping")["result"] == {})
     r = s.ask("server/discover", meta=META)["result"]
-    check("discover names the new version", r["supportedVersions"] == ["2026-07-28"] and r["resultType"] == "complete" and "ttlMs" in r and "cacheScope" in r, r)
+    check(
+        "discover names the new version",
+        r["supportedVersions"] == ["2026-07-28"]
+        and r["resultType"] == "complete"
+        and "ttlMs" in r
+        and "cacheScope" in r
+        and all(k in r["capabilities"] for k in ("tools", "prompts", "resources")),
+        r,
+    )
     e = s.ask("tools/list", meta={**META, "io.modelcontextprotocol/protocolVersion": "1900-01-01"})["error"]
     check("a version it can't serve is refused", e["code"] == -32022 and e["data"] == {"supported": ["2026-07-28"], "requested": "1900-01-01"}, e)
     old, new = s.ask("tools/list")["result"], s.ask("tools/list", meta=META)["result"]
@@ -179,7 +291,7 @@ def main():
     check("nonsense is a parse error", s.line()["error"]["code"] == -32700)
     s.raw(b"[1]\n")
     check("a list is an invalid request", s.line()["error"]["code"] == -32600)
-    check("an unknown method is refused", s.ask("resources/list")["error"]["code"] == -32601)
+    check("an unknown method is refused", s.ask("bogus/method")["error"]["code"] == -32601)
     check("an unknown tool is refused", s.ask("tools/call", {"name": "rm"})["error"]["code"] == -32602)
     s.raw(b'{"jsonrpc":"2.0","id":"a\\"b","method":"pi')
     s.raw(b'ng"}\n{"jsonrpc":"2.0","id":7,"method":"ping"}\r\n')
@@ -733,8 +845,453 @@ endsolid invtet
         cli_png_msg if not cli_png_ok else (p.stderr or p.stdout),
     )
 
-    s.p.stdin.close()
-    check("it ends when the input closes, with nothing on stderr", s.p.wait(5) == 0 and s.p.stderr.read() == b"")
+    # Milestone 3A: Prompts (prompts/list, prompts/get).
+    p_old = s.ask("prompts/list")["result"]
+    p_new = s.ask("prompts/list", meta=META)["result"]
+    expected_prompts = [
+        "prepare-for-print",
+        "fix-printability",
+        "optimize-for-speed",
+        "optimize-for-strength",
+        "calibrate-filament",
+    ]
+    check(
+        "prompts/list returns 5 prompts in deterministic order in both envelopes",
+        [p["name"] for p in p_old.get("prompts", [])] == expected_prompts
+        and p_new.get("prompts") == p_old.get("prompts")
+        and p_new.get("resultType") == "complete"
+        and "ttlMs" in p_new
+        and "cacheScope" in p_new
+        and "resultType" not in p_old,
+        (p_old, p_new),
+    )
+
+    prompt_cases = [
+        ("prepare-for-print", {"model": "part.stl", "printer": "Generic Klipper 250", "material": "PETG"}, ["part.stl", "Generic Klipper 250", "PETG"]),
+        ("fix-printability", {"model": "bracket.stl", "printer": "Generic Marlin 250"}, ["bracket.stl", "Generic Marlin 250"]),
+        ("optimize-for-speed", {"model": "benchy.stl", "max_minutes": "42", "printer": "Generic Klipper 250", "material": "PLA"}, ["benchy.stl", "42", "Generic Klipper 250", "PLA"]),
+        ("optimize-for-strength", {"model": "hook.stl", "printer": "Generic Klipper 250", "material": "ASA"}, ["hook.stl", "Generic Klipper 250", "ASA"]),
+        ("calibrate-filament", {"material": "TPU", "printer": "Generic Marlin 250"}, ["TPU", "Generic Marlin 250"]),
+    ]
+    for pname, pargs, needles in prompt_cases:
+        pg = s.ask("prompts/get", {"name": pname, "arguments": pargs})["result"]
+        msgs = pg.get("messages", [])
+        msg_text = msgs[0].get("content", {}).get("text", "") if msgs else ""
+        check(
+            f"prompts/get succeeds for {pname}",
+            isinstance(pg.get("description"), str)
+            and bool(pg["description"])
+            and len(msgs) == 1
+            and msgs[0].get("role") == "user"
+            and msgs[0].get("content", {}).get("type") == "text"
+            and all(needle in msg_text for needle in needles),
+            pg,
+        )
+    pg_meta = s.ask("prompts/get", {"name": "prepare-for-print", "arguments": {"model": "m.stl"}}, meta=META)["result"]
+    check("prompts/get honors 2026-07-28 META envelope", pg_meta.get("resultType") == "complete" and "m.stl" in pg_meta["messages"][0]["content"]["text"], pg_meta)
+    check("prompts/get rejects unknown prompt with -32602", s.ask("prompts/get", {"name": "unknown-prompt"})["error"]["code"] == -32602)
+    check("prompts/get rejects missing model on prepare-for-print with -32602", s.ask("prompts/get", {"name": "prepare-for-print", "arguments": {}})["error"]["code"] == -32602)
+    check("prompts/get rejects missing material on calibrate-filament with -32602", s.ask("prompts/get", {"name": "calibrate-filament", "arguments": {}})["error"]["code"] == -32602)
+
+    # Milestone 3A: Resources (resources/list, resources/read).
+    res_old = s.ask("resources/list")["result"]
+    res_new = s.ask("resources/list", meta=META)["result"]
+    expected_uris = [
+        "makoslicer://presets",
+        "makoslicer://variants",
+        "makoslicer://materials",
+        "makoslicer://settings",
+    ]
+    check(
+        "resources/list returns 4 resources in deterministic order in both envelopes",
+        [item["uri"] for item in res_old.get("resources", [])] == expected_uris
+        and res_new.get("resources") == res_old.get("resources")
+        and res_new.get("resultType") == "complete"
+        and "ttlMs" in res_new
+        and "cacheScope" in res_new
+        and "resultType" not in res_old,
+        (res_old, res_new),
+    )
+
+    def read_json_resource(uri):
+        rr = s.ask("resources/read", {"uri": uri})["result"]
+        contents = rr.get("contents", [])
+        assert len(contents) == 1 and contents[0]["uri"] == uri and contents[0]["mimeType"] == "application/json", rr
+        return json.loads(contents[0]["text"])
+
+    r_presets = read_json_resource("makoslicer://presets")
+    presets_list = r_presets.get("presets", [])
+    check(
+        "resources/read makoslicer://presets returns 3 presets with bed/flavor/limits",
+        len(presets_list) == 3
+        and all(
+            len(p.get("bed_size_mm", [])) == 3
+            and isinstance(p.get("gcode_flavor"), str)
+            and isinstance(p.get("max_speed_mm_s"), dict)
+            and isinstance(p.get("max_accel_mm_s2"), dict)
+            for p in presets_list
+        ),
+        r_presets,
+    )
+    r_variants = read_json_resource("makoslicer://variants")
+    variants_list = r_variants.get("variants", [])
+    check(
+        "resources/read makoslicer://variants returns 3 variants with overrides",
+        [x["name"] for x in variants_list] == ["0.12 Fine", "0.20 Standard", "0.28 Draft"]
+        and all(isinstance(x.get("overrides"), dict) for x in variants_list),
+        r_variants,
+    )
+    r_materials = read_json_resource("makoslicer://materials")
+    materials_list = r_materials.get("materials", [])
+    check(
+        "resources/read makoslicer://materials returns 5 materials with overrides",
+        [x["name"] for x in materials_list] == ["PLA", "PETG", "ABS", "ASA", "TPU"]
+        and all(isinstance(x.get("overrides"), dict) for x in materials_list),
+        r_materials,
+    )
+    r_settings = read_json_resource("makoslicer://settings")
+    check(
+        "resources/read makoslicer://settings returns 177 settings and categories",
+        isinstance(r_settings.get("categories"), list)
+        and len(r_settings["categories"]) > 3
+        and r_settings.get("total") == 177
+        and len(r_settings.get("settings", [])) == 177,
+        (r_settings.get("total"), len(r_settings.get("settings", []))),
+    )
+    err_res = s.ask("resources/read", {"uri": "makoslicer://does-not-exist"})["error"]
+    check(
+        "resources/read returns -32002 with data.uri for unknown URI",
+        err_res["code"] == -32002 and err_res.get("data", {}).get("uri") == "makoslicer://does-not-exist",
+        err_res,
+    )
+
+    # Milestone 3A: Progress Notifications (notifications/progress) over stdio.
+    cmp_variants = [{"name": "fine", "settings": {"layer_height": 0.12}}, {"name": "std", "settings": {"layer_height": 0.2}}, {"name": "draft", "settings": {"layer_height": 0.28}}]
+    resp_cmp_p, notes_cmp = s.ask_with_progress(
+        "tools/call",
+        {"name": "compare_settings", "arguments": {"models": [model], "variants": cmp_variants}},
+        meta={"progressToken": "cmp-1"},
+    )
+    check(
+        "compare_settings with string progressToken emits 1 monotonic progress notification per variant",
+        not resp_cmp_p["result"].get("isError")
+        and len(notes_cmp) == len(cmp_variants)
+        and [n["params"]["progress"] for n in notes_cmp] == [1, 2, 3]
+        and all(n["params"]["total"] == 3 and n["params"]["progressToken"] == "cmp-1" and bool(n["params"].get("message")) for n in notes_cmp),
+        notes_cmp,
+    )
+    resp_or_p, notes_or = s.ask_with_progress(
+        "tools/call",
+        {"name": "find_orientation", "arguments": {"models": [model], "top_n": 3}},
+        meta={"progressToken": 42},
+    )
+    or_progress = [n["params"]["progress"] for n in notes_or]
+    check(
+        "find_orientation with numeric progressToken emits monotonic progress notifications",
+        not resp_or_p["result"].get("isError")
+        and len(notes_or) >= 2
+        and or_progress == list(range(1, len(notes_or) + 1))
+        and all(n["params"]["progressToken"] == 42 and n["params"]["total"] == len(notes_or) and bool(n["params"].get("message")) for n in notes_or),
+        notes_or,
+    )
+    resp_cmp_np, notes_cmp_np = s.ask_with_progress(
+        "tools/call",
+        {"name": "compare_settings", "arguments": {"models": [model], "variants": cmp_variants[:2]}},
+    )
+    resp_or_np, notes_or_np = s.ask_with_progress(
+        "tools/call",
+        {"name": "find_orientation", "arguments": {"models": [model], "top_n": 2}},
+    )
+    check(
+        "compare_settings and find_orientation without progressToken emit zero notifications",
+        not resp_cmp_np["result"].get("isError")
+        and not resp_or_np["result"].get("isError")
+        and notes_cmp_np == []
+        and notes_or_np == [],
+        (notes_cmp_np, notes_or_np),
+    )
+
+    # Milestone 3A: Filesystem Sandbox (--allow-dir).
+    sb_root = tempfile.mkdtemp()
+    try:
+        allow_dir = os.path.join(sb_root, "allow")
+        allow2_dir = os.path.join(sb_root, "allow2")
+        outside_dir = os.path.join(sb_root, "outside")
+        os.makedirs(allow_dir)
+        os.makedirs(allow2_dir)
+        os.makedirs(outside_dir)
+
+        missing_allow = os.path.join(sb_root, "does_not_exist")
+        p_miss = subprocess.run([mako, "mcp", "--allow-dir", missing_allow], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        check("mcp --allow-dir fails fast on non-existent path", p_miss.returncode != 0 and bool(p_miss.stderr.strip()), (p_miss.returncode, p_miss.stderr))
+
+        file_allow = os.path.join(sb_root, "regular.txt")
+        pathlib.Path(file_allow).write_text("hi")
+        p_reg = subprocess.run([mako, "mcp", "--allow-dir", file_allow], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        check("mcp --allow-dir fails fast on regular file", p_reg.returncode != 0 and bool(p_reg.stderr.strip()), (p_reg.returncode, p_reg.stderr))
+
+        allow_stl = os.path.join(allow_dir, "cube.stl")
+        allow2_stl = os.path.join(allow2_dir, "cube.stl")
+        outside_stl = os.path.join(outside_dir, "cube.stl")
+        shutil.copyfile(model, allow_stl)
+        shutil.copyfile(model, allow2_stl)
+        shutil.copyfile(model, outside_stl)
+
+        outside_prof = os.path.join(outside_dir, "prof.json")
+        pathlib.Path(outside_prof).write_text('{"layer_height": "0.16"}')
+        outside_gc = os.path.join(outside_dir, "a.gcode")
+        pathlib.Path(outside_gc).write_text("M109 S200\nM83\nG1 X5 Y5 Z0.2 F1200 E1\n")
+        allow_gc = os.path.join(allow_dir, "ok.gcode")
+        shutil.copyfile(outside_gc, allow_gc)
+
+        escape_read_stl = os.path.join(allow_dir, "escape_read.stl")
+        os.symlink(outside_stl, escape_read_stl)
+        escape_prof = os.path.join(allow_dir, "escape_prof.json")
+        os.symlink(outside_prof, escape_prof)
+        escape_gc = os.path.join(allow_dir, "escape_gc.gcode")
+        os.symlink(outside_gc, escape_gc)
+        linkdir = os.path.join(allow_dir, "linkdir")
+        os.symlink(outside_dir, linkdir)
+        outside_target = os.path.join(outside_dir, "target.gcode")
+        pathlib.Path(outside_target).write_text("KEEP_ME\n")
+        live_link = os.path.join(allow_dir, "linkout_live.gcode")
+        os.symlink(outside_target, live_link)
+        outside_dangling = os.path.join(outside_dir, "dangling.gcode")
+        dang_link = os.path.join(allow_dir, "linkout_dangling.gcode")
+        os.symlink(outside_dangling, dang_link)
+
+        sb = Server(allow_dir, args=["--allow-dir", allow_dir])
+        try:
+            r_sb_info, why_sb_info = sb.tool("model_info", models=[allow_stl])
+            check("sandboxed model_info inside allow/ succeeds", r_sb_info and r_sb_info["objects"][0]["triangles"] > 0, why_sb_info or r_sb_info)
+            allow_out = os.path.join(allow_dir, "inside.gcode")
+            r_sb_sl, why_sb_sl = sb.tool("slice", models=[allow_stl], output=allow_out)
+            check("sandboxed slice writing inside allow/ succeeds", r_sb_sl and os.path.exists(allow_out) and r_sb_sl["layers"] > 0, why_sb_sl or r_sb_sl)
+
+            for label, bad_path in (
+                ("allow2/ prefix-boundary trap", allow2_stl),
+                ("outside/", outside_stl),
+                ("allow/../outside/ traversal", os.path.join(allow_dir, "..", "outside", "cube.stl")),
+                ("symlink escape_read.stl", escape_read_stl),
+            ):
+                r_bad, why_bad = sb.tool("model_info", models=[bad_path])
+                check(f"sandbox refuses reading {label}", r_bad is None and "outside the allowed" in why_bad, r_bad or why_bad)
+
+            r_ep, why_ep = sb.tool("slice", models=[allow_stl], profiles=[escape_prof], output="ep.gcode")
+            check("sandbox refuses reading profile symlink", r_ep is None and "outside the allowed" in why_ep, r_ep or why_ep)
+
+            for label, bad_gc in (("outside/a.gcode", outside_gc), ("symlink escape_gc.gcode", escape_gc)):
+                r_egc, why_egc = sb.tool("check_gcode", file=bad_gc)
+                check(f"sandbox refuses check_gcode on {label}", r_egc is None and "outside the allowed" in why_egc, r_egc or why_egc)
+
+            for label, bad_out in (
+                ("allow2/out.gcode prefix-boundary trap", os.path.join(allow2_dir, "out.gcode")),
+                ("outside/out.gcode", os.path.join(outside_dir, "out.gcode")),
+                ("allow/../outside/out.gcode traversal", os.path.join(allow_dir, "..", "outside", "out.gcode")),
+                ("symlinked subdir allow/linkdir/out.gcode", os.path.join(linkdir, "out.gcode")),
+            ):
+                r_wo, why_wo = sb.tool("slice", models=[allow_stl], output=bad_out, overwrite=True)
+                check(f"sandbox refuses writing {label}", r_wo is None and "outside the allowed" in why_wo and not os.path.exists(bad_out), r_wo or why_wo)
+
+            for label, sym_out in (("live symlink", live_link), ("dangling symlink", dang_link)):
+                for ow in (False, True):
+                    r_sym, why_sym = sb.tool("slice", models=[allow_stl], output=sym_out, overwrite=ow)
+                    check(
+                        f"sandbox refuses writing {label} (overwrite={ow}) and leaves outside untouched",
+                        r_sym is None and "symlink" in why_sym and pathlib.Path(outside_target).read_text() == "KEEP_ME\n" and not os.path.exists(outside_dangling),
+                        r_sym or why_sym,
+                    )
+
+            _, why_ext1 = sb.tool("model_info", models=["/etc/passwd"])
+            _, why_ext2 = sb.tool("slice", models=[allow_stl], output="~/.zshrc", overwrite=True)
+            check("sandbox still fails extension check first", "has to end in" in why_ext1 and "has to end in" in why_ext2, (why_ext1, why_ext2))
+
+            rc_sb, err_sb = sb.close()
+            check("sandboxed server exits cleanly", rc_sb == 0 and err_sb == b"", (rc_sb, err_sb))
+        finally:
+            sb.close()
+
+        # Repeatable --allow-dir: read from allow/ and write to allow2/.
+        sb2 = Server(sb_root, args=["--allow-dir", allow_dir, "--allow-dir", allow2_dir])
+        try:
+            cross_out = os.path.join(allow2_dir, "cross.gcode")
+            r_cross, why_cross = sb2.tool("slice", models=[allow_stl], output=cross_out)
+            r_cross_bad, why_cross_bad = sb2.tool("slice", models=[allow_stl], output=os.path.join(outside_dir, "no.gcode"))
+            check(
+                "repeatable --allow-dir allows reading allow/ and writing allow2/ while refusing outside/",
+                r_cross and os.path.exists(cross_out) and r_cross_bad is None and "outside the allowed" in why_cross_bad,
+                why_cross or why_cross_bad,
+            )
+            rc_sb2, err_sb2 = sb2.close()
+            check("multi-allow-dir server exits cleanly", rc_sb2 == 0 and err_sb2 == b"", (rc_sb2, err_sb2))
+        finally:
+            sb2.close()
+
+        # Milestone 3A: Read-Only Mode (--read-only --allow-dir <allow>).
+        ro = Server(allow_dir, args=["--read-only", "--allow-dir", allow_dir])
+        try:
+            ro_tools = [t["name"] for t in ro.ask("tools/list")["result"]["tools"]]
+            check(
+                "read-only tools/list returns 7 tools omitting slice, calibrate, convert_model",
+                ro_tools == [
+                    "compare_settings",
+                    "list_settings",
+                    "model_info",
+                    "check_gcode",
+                    "analyze_printability",
+                    "find_orientation",
+                    "render_preview",
+                ],
+                ro_tools,
+            )
+            ro_sl_out = os.path.join(allow_dir, "ro_slice.gcode")
+            ro_cal_out = os.path.join(allow_dir, "ro_cal.gcode")
+            ro_cv_out = os.path.join(allow_dir, "ro_conv.3mf")
+            ro_pre_out = os.path.join(allow_dir, "ro_prev.png")
+            for tname, targs, out_file in (
+                ("slice", dict(models=[allow_stl], output=ro_sl_out), ro_sl_out),
+                ("calibrate", dict(kind="flow", output=ro_cal_out), ro_cal_out),
+                ("convert_model", dict(models=[allow_stl], output=ro_cv_out), ro_cv_out),
+                ("render_preview", dict(models=[allow_stl], output=ro_pre_out), ro_pre_out),
+            ):
+                r_ro, why_ro = ro.tool(tname, **targs)
+                check(
+                    f"read-only refuses {tname} writing to disk",
+                    r_ro is None and "read-only" in why_ro and not os.path.exists(out_file),
+                    r_ro or why_ro,
+                )
+
+            res_ro_pre = ro.tool_raw("render_preview", models=[allow_stl])
+            ro_png_ok, ro_png_msg = (False, "missing image block")
+            if not res_ro_pre.get("isError") and len(res_ro_pre.get("content", [])) == 2:
+                ro_png_ok, ro_png_msg = validate_png(base64.b64decode(res_ro_pre["content"][1]["data"], validate=True), exp_w=640, exp_h=480)
+            check("read-only render_preview without output succeeds and returns inline PNG", ro_png_ok, ro_png_msg)
+
+            r_ro_info, _ = ro.tool("model_info", models=[allow_stl])
+            r_ro_an, _ = ro.tool("analyze_printability", models=[allow_stl])
+            r_ro_or, _ = ro.tool("find_orientation", models=[allow_stl], evaluate_slice=False)
+            r_ro_cmp, _ = ro.tool("compare_settings", models=[allow_stl], variants=[{"settings": {"layer_height": 0.2}}])
+            r_ro_lst, _ = ro.tool("list_settings")
+            r_ro_chk, _ = ro.tool("check_gcode", file=allow_gc)
+            check(
+                "read-only allows all read-only analysis tools",
+                bool(r_ro_info and r_ro_an and r_ro_or and r_ro_cmp and r_ro_lst and r_ro_chk and r_ro_chk["ok"]),
+                (r_ro_info, r_ro_an, r_ro_or, r_ro_cmp, r_ro_lst, r_ro_chk),
+            )
+            rc_ro, err_ro = ro.close()
+            check("read-only server exits cleanly", rc_ro == 0 and err_ro == b"", (rc_ro, err_ro))
+        finally:
+            ro.close()
+
+        # Milestone 3A: Streamable HTTP Transport (--http + --token / MAKOSLICER_MCP_TOKEN).
+        clean_env = {k: v for k, v in os.environ.items() if k != "MAKOSLICER_MCP_TOKEN"}
+        p_nonloop = subprocess.run([mako, "mcp", "--http", "0.0.0.0:0"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=clean_env)
+        check(
+            "http non-loopback 0.0.0.0:0 without token exits non-zero naming --token and MAKOSLICER_MCP_TOKEN",
+            p_nonloop.returncode != 0 and "--token" in p_nonloop.stderr and "MAKOSLICER_MCP_TOKEN" in p_nonloop.stderr,
+            (p_nonloop.returncode, p_nonloop.stderr),
+        )
+        p_tok_only = subprocess.run([mako, "mcp", "--token", "secret-123"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=clean_env)
+        check(
+            "--token without --http exits non-zero cleanly",
+            p_tok_only.returncode != 0 and "--http" in p_tok_only.stderr,
+            (p_tok_only.returncode, p_tok_only.stderr),
+        )
+
+        hs1 = HttpServer(allow_dir, "127.0.0.1:0", args=["--token", "secret-123", "--allow-dir", allow_dir], env=clean_env)
+        try:
+            st, hdrs, body = hs1.req("GET", "/health")
+            health1 = json.loads(body) if st == 200 else None
+            check(
+                "HTTP GET /health returns expected JSON",
+                st == 200 and health1 == {"ok": True, "server": "makoslicer", "version": "0.1.0", "read_only": False, "sandboxed": True, "tools": 10},
+                (st, body),
+            )
+
+            init_payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+            st_noauth, hdrs_noauth, _ = hs1.req("POST", "/mcp", body=init_payload, headers={"Content-Type": "application/json"})
+            check(
+                "HTTP POST /mcp without Authorization returns 401 + WWW-Authenticate: Bearer",
+                st_noauth == 401 and hdrs_noauth.get("www-authenticate") == "Bearer",
+                (st_noauth, hdrs_noauth),
+            )
+
+            st_badauth, _, _ = hs1.req("POST", "/mcp", body=init_payload, headers={"Content-Type": "application/json", "Authorization": "Bearer wrong"})
+            check("HTTP POST /mcp with wrong token returns 401", st_badauth == 401, st_badauth)
+
+            auth_hdrs = {"Content-Type": "application/json", "Authorization": "Bearer secret-123"}
+            st_init, _, b_init = hs1.req("POST", "/mcp", body=init_payload, headers=auth_hdrs)
+            j_init = json.loads(b_init)["result"] if st_init == 200 else {}
+            check(
+                "HTTP initialize returns 200 with tools, prompts, resources capabilities",
+                st_init == 200 and all(k in j_init.get("capabilities", {}) for k in ("tools", "prompts", "resources")),
+                (st_init, b_init),
+            )
+
+            notif_payload = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            st_notif, _, b_notif = hs1.req("POST", "/mcp", body=notif_payload, headers=auth_hdrs)
+            check("HTTP notification returns 202 with empty body", st_notif == 202 and b_notif == b"", (st_notif, b_notif))
+
+            list_payload = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            st_tl, _, b_tl = hs1.req("POST", "/mcp", body=list_payload, headers=auth_hdrs)
+            j_tl = json.loads(b_tl)["result"] if st_tl == 200 else {}
+            check("HTTP tools/list returns 200 with 10 tools", st_tl == 200 and len(j_tl.get("tools", [])) == 10, (st_tl, b_tl))
+
+            mi_in_payload = json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "model_info", "arguments": {"models": [allow_stl]}}})
+            st_mi1, _, b_mi1 = hs1.req("POST", "/mcp", body=mi_in_payload, headers=auth_hdrs)
+            j_mi1 = json.loads(b_mi1)["result"] if st_mi1 == 200 else {}
+            check("HTTP tools/call model_info inside allow/ succeeds", st_mi1 == 200 and not j_mi1.get("isError") and j_mi1["structuredContent"]["objects"][0]["triangles"] > 0, (st_mi1, b_mi1))
+
+            mi_out_payload = json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "model_info", "arguments": {"models": [outside_stl]}}})
+            st_mi2, _, b_mi2 = hs1.req("POST", "/mcp", body=mi_out_payload, headers=auth_hdrs)
+            j_mi2 = json.loads(b_mi2)["result"] if st_mi2 == 200 else {}
+            check("HTTP tools/call model_info outside allow/ returns 200 JSON-RPC isError=true", st_mi2 == 200 and j_mi2.get("isError") is True, (st_mi2, b_mi2))
+
+            st_orig, _, _ = hs1.req("POST", "/mcp", body=init_payload, headers={**auth_hdrs, "Origin": "http://evil.example"})
+            check("HTTP POST /mcp with evil Origin returns 403", st_orig == 403, st_orig)
+
+            st_host, _, _ = hs1.req("POST", "/mcp", body=init_payload, headers={**auth_hdrs, "Host": "evil.example"})
+            check("HTTP POST /mcp with evil Host returns 403", st_host == 403, st_host)
+
+            st_ct, _, _ = hs1.req("POST", "/mcp", body=init_payload, headers={"Authorization": "Bearer secret-123", "Content-Type": "text/plain"})
+            check("HTTP POST /mcp with text/plain Content-Type returns 415", st_ct == 415, st_ct)
+
+            st_get_mcp, hdrs_get_mcp, _ = hs1.req("GET", "/mcp")
+            check("HTTP GET /mcp returns 405 + Allow: POST", st_get_mcp == 405 and hdrs_get_mcp.get("allow") == "POST", (st_get_mcp, hdrs_get_mcp))
+
+            st_404, _, _ = hs1.req("GET", "/does-not-exist")
+            check("HTTP GET /does-not-exist returns 404", st_404 == 404, st_404)
+        finally:
+            hs1.close()
+
+        hs2 = HttpServer(allow_dir, "127.0.0.1:0", args=["--read-only"], env={**clean_env, "MAKOSLICER_MCP_TOKEN": "env-tok-99"})
+        try:
+            st2, _, b2 = hs2.req("GET", "/health")
+            h2 = json.loads(b2) if st2 == 200 else None
+            check(
+                "HTTP read-only + env token GET /health reports read_only=true, sandboxed=false, tools=7",
+                st2 == 200 and h2 == {"ok": True, "server": "makoslicer", "version": "0.1.0", "read_only": True, "sandboxed": False, "tools": 7},
+                (st2, b2),
+            )
+            list_payload = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
+            st_wrong, _, _ = hs2.req("POST", "/mcp", body=list_payload, headers={"Content-Type": "application/json", "Authorization": "Bearer wrong"})
+            st_ok, _, b_ok = hs2.req("POST", "/mcp", body=list_payload, headers={"Content-Type": "application/json", "Authorization": "Bearer env-tok-99"})
+            j_ok = json.loads(b_ok)["result"] if st_ok == 200 else {}
+            sl_payload = json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "slice", "arguments": {"models": [allow_stl], "output": os.path.join(allow_dir, "env_ro.gcode")}}})
+            st_sl, _, b_sl = hs2.req("POST", "/mcp", body=sl_payload, headers={"Content-Type": "application/json", "Authorization": "Bearer env-tok-99"})
+            j_sl = json.loads(b_sl)["result"] if st_sl == 200 else {}
+            check(
+                "HTTP env token auth, 7 tools, and read-only slice refusal",
+                st_wrong == 401 and st_ok == 200 and len(j_ok.get("tools", [])) == 7 and st_sl == 200 and j_sl.get("isError") is True,
+                (st_wrong, st_ok, b_ok, st_sl, b_sl),
+            )
+        finally:
+            hs2.close()
+    finally:
+        shutil.rmtree(sb_root, ignore_errors=True)
+
+    rc, err = s.close()
+    check("it ends when the input closes, with nothing on stderr", rc == 0 and err == b"")
     print("all passed" if not failed else "%d failed" % failed)
     return failed > 0
 
