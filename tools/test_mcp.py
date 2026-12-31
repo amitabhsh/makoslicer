@@ -49,13 +49,13 @@ class Server:
             assert msg["id"] == self.n, (msg, notes)
             return msg, notes
 
-    def tool_raw(self, name, **args):
+    def tool_raw(self, name, /, **args):
         r = self.ask("tools/call", {"name": name, "arguments": args})["result"]
         if not r.get("isError"):
             assert json.loads(r["content"][0]["text"]) == r["structuredContent"]
         return r
 
-    def tool(self, name, **args):
+    def tool(self, name, /, **args):
         r = self.tool_raw(name, **args)
         if r.get("isError"):
             return None, r["content"][0]["text"]
@@ -237,6 +237,39 @@ def validate_png(raw, exp_w=None, exp_h=None):
     return True, f"{width}x{height} colors={len(colors)} non_bg={non_bg}"
 
 
+def extract_gcode_thumbnail(text):
+    """Parse `; thumbnail begin WxH LEN` ... `; thumbnail end` at the top of G-code."""
+    lines = text.splitlines()
+    if not lines:
+        return None, "empty G-code"
+    m = re.match(r"^; thumbnail begin (\d+)x(\d+) (\d+)$", lines[0])
+    if not m:
+        return None, f"missing thumbnail header on line 0: {lines[0]!r}"
+    width, height, expected_len = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    chunks = []
+    ended = False
+    for line in lines[1:]:
+        if line == "; thumbnail end":
+            ended = True
+            break
+        if not line.startswith("; "):
+            return None, f"thumbnail payload line missing '; ' prefix: {line[:40]!r}"
+        chunk = line[2:]
+        if len(chunk) > 78:
+            return None, f"thumbnail base64 chunk length {len(chunk)} exceeds 78"
+        chunks.append(chunk)
+    if not ended:
+        return None, "missing '; thumbnail end' line"
+    b64 = "".join(chunks)
+    if len(b64) != expected_len:
+        return None, f"base64 length {len(b64)} != header length {expected_len}"
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        return None, f"base64 decode failed: {exc}"
+    return (width, height, raw), ""
+
+
 def main():
     d = tempfile.mkdtemp()
     s = Server(d)
@@ -272,7 +305,7 @@ def run_tests(d, s):
     check("a version it can't serve is refused", e["code"] == -32022 and e["data"] == {"supported": ["2026-07-28"], "requested": "1900-01-01"}, e)
     old, new = s.ask("tools/list")["result"], s.ask("tools/list", meta=META)["result"]
     check(
-        "ten tools in order",
+        "twelve tools in order",
         [t["name"] for t in old["tools"]] == [
             "slice",
             "compare_settings",
@@ -284,6 +317,8 @@ def run_tests(d, s):
             "analyze_printability",
             "find_orientation",
             "render_preview",
+            "inspect_profile",
+            "save_profile",
         ],
     )
     check("new results say that they are complete", new["resultType"] == "complete" and "resultType" not in old and new["tools"] == old["tools"])
@@ -1132,7 +1167,7 @@ endsolid invtet
         try:
             ro_tools = [t["name"] for t in ro.ask("tools/list")["result"]["tools"]]
             check(
-                "read-only tools/list returns 7 tools omitting slice, calibrate, convert_model",
+                "read-only tools/list returns 8 tools omitting slice, calibrate, convert_model, save_profile",
                 ro_tools == [
                     "compare_settings",
                     "list_settings",
@@ -1141,6 +1176,7 @@ endsolid invtet
                     "analyze_printability",
                     "find_orientation",
                     "render_preview",
+                    "inspect_profile",
                 ],
                 ro_tools,
             )
@@ -1148,11 +1184,13 @@ endsolid invtet
             ro_cal_out = os.path.join(allow_dir, "ro_cal.gcode")
             ro_cv_out = os.path.join(allow_dir, "ro_conv.3mf")
             ro_pre_out = os.path.join(allow_dir, "ro_prev.png")
+            ro_prof_out = os.path.join(allow_dir, "ro_prof.json")
             for tname, targs, out_file in (
                 ("slice", dict(models=[allow_stl], output=ro_sl_out), ro_sl_out),
                 ("calibrate", dict(kind="flow", output=ro_cal_out), ro_cal_out),
                 ("convert_model", dict(models=[allow_stl], output=ro_cv_out), ro_cv_out),
                 ("render_preview", dict(models=[allow_stl], output=ro_pre_out), ro_pre_out),
+                ("save_profile", dict(output=ro_prof_out, name="blocked"), ro_prof_out),
             ):
                 r_ro, why_ro = ro.tool(tname, **targs)
                 check(
@@ -1173,10 +1211,11 @@ endsolid invtet
             r_ro_cmp, _ = ro.tool("compare_settings", models=[allow_stl], variants=[{"settings": {"layer_height": 0.2}}])
             r_ro_lst, _ = ro.tool("list_settings")
             r_ro_chk, _ = ro.tool("check_gcode", file=allow_gc)
+            r_ro_insp, _ = ro.tool("inspect_profile", settings={"layer_height": 0.16})
             check(
                 "read-only allows all read-only analysis tools",
-                bool(r_ro_info and r_ro_an and r_ro_or and r_ro_cmp and r_ro_lst and r_ro_chk and r_ro_chk["ok"]),
-                (r_ro_info, r_ro_an, r_ro_or, r_ro_cmp, r_ro_lst, r_ro_chk),
+                bool(r_ro_info and r_ro_an and r_ro_or and r_ro_cmp and r_ro_lst and r_ro_chk and r_ro_chk["ok"] and r_ro_insp and r_ro_insp["ok"]),
+                (r_ro_info, r_ro_an, r_ro_or, r_ro_cmp, r_ro_lst, r_ro_chk, r_ro_insp),
             )
             rc_ro, err_ro = ro.close()
             check("read-only server exits cleanly", rc_ro == 0 and err_ro == b"", (rc_ro, err_ro))
@@ -1204,7 +1243,7 @@ endsolid invtet
             health1 = json.loads(body) if st == 200 else None
             check(
                 "HTTP GET /health returns expected JSON",
-                st == 200 and health1 == {"ok": True, "server": "makoslicer", "version": "0.1.0", "read_only": False, "sandboxed": True, "tools": 10},
+                st == 200 and health1 == {"ok": True, "server": "makoslicer", "version": "0.1.0", "read_only": False, "sandboxed": True, "tools": 12},
                 (st, body),
             )
 
@@ -1235,7 +1274,7 @@ endsolid invtet
             list_payload = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             st_tl, _, b_tl = hs1.req("POST", "/mcp", body=list_payload, headers=auth_hdrs)
             j_tl = json.loads(b_tl)["result"] if st_tl == 200 else {}
-            check("HTTP tools/list returns 200 with 10 tools", st_tl == 200 and len(j_tl.get("tools", [])) == 10, (st_tl, b_tl))
+            check("HTTP tools/list returns 200 with 12 tools", st_tl == 200 and len(j_tl.get("tools", [])) == 12, (st_tl, b_tl))
 
             mi_in_payload = json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "model_info", "arguments": {"models": [allow_stl]}}})
             st_mi1, _, b_mi1 = hs1.req("POST", "/mcp", body=mi_in_payload, headers=auth_hdrs)
@@ -1269,8 +1308,8 @@ endsolid invtet
             st2, _, b2 = hs2.req("GET", "/health")
             h2 = json.loads(b2) if st2 == 200 else None
             check(
-                "HTTP read-only + env token GET /health reports read_only=true, sandboxed=false, tools=7",
-                st2 == 200 and h2 == {"ok": True, "server": "makoslicer", "version": "0.1.0", "read_only": True, "sandboxed": False, "tools": 7},
+                "HTTP read-only + env token GET /health reports read_only=true, sandboxed=false, tools=8",
+                st2 == 200 and h2 == {"ok": True, "server": "makoslicer", "version": "0.1.0", "read_only": True, "sandboxed": False, "tools": 8},
                 (st2, b2),
             )
             list_payload = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
@@ -1281,14 +1320,500 @@ endsolid invtet
             st_sl, _, b_sl = hs2.req("POST", "/mcp", body=sl_payload, headers={"Content-Type": "application/json", "Authorization": "Bearer env-tok-99"})
             j_sl = json.loads(b_sl)["result"] if st_sl == 200 else {}
             check(
-                "HTTP env token auth, 7 tools, and read-only slice refusal",
-                st_wrong == 401 and st_ok == 200 and len(j_ok.get("tools", [])) == 7 and st_sl == 200 and j_sl.get("isError") is True,
+                "HTTP env token auth, 8 tools, and read-only slice refusal",
+                st_wrong == 401 and st_ok == 200 and len(j_ok.get("tools", [])) == 8 and st_sl == 200 and j_sl.get("isError") is True,
                 (st_wrong, st_ok, b_ok, st_sl, b_sl),
             )
         finally:
             hs2.close()
+
+        # Milestone 3B: Sandbox enforcement for profile inherits and save_profile.
+        secret_parent = os.path.join(outside_dir, "secret_parent.json")
+        pathlib.Path(secret_parent).write_text(json.dumps({"name": "secret_parent", "wall_loops": "9", "sparse_infill_density": "75%"}))
+        sym_parent = os.path.join(allow_dir, "secret_parent.json")
+        os.symlink(secret_parent, sym_parent)
+        child_sym = os.path.join(allow_dir, "child_sym.json")
+        pathlib.Path(child_sym).write_text(json.dumps({"name": "child_sym", "inherits": "secret_parent", "layer_height": "0.16"}))
+        child_trav = os.path.join(allow_dir, "child_trav.json")
+        pathlib.Path(child_trav).write_text(json.dumps({"name": "child_trav", "inherits": "../outside/secret_parent", "layer_height": "0.12"}))
+        sb_save_out = os.path.join(outside_dir, "escaped_save.json")
+        sb_save_link = os.path.join(allow_dir, "save_link.json")
+        os.symlink(os.path.join(outside_dir, "save_target.json"), sb_save_link)
+
+        sb3b = Server(allow_dir, args=["--allow-dir", allow_dir])
+        try:
+            r_out_pdir, why_out_pdir = sb3b.tool("inspect_profile", profiles=[child_sym], profile_dirs=[outside_dir])
+            check(
+                "sandbox refuses outside profile_dirs",
+                r_out_pdir is None and "outside the allowed" in why_out_pdir,
+                r_out_pdir or why_out_pdir,
+            )
+
+            r_sym_inh, why_sym_inh = sb3b.tool("inspect_profile", profiles=[child_sym])
+            check(
+                "sandbox does not follow symlinked inherited parent outside allow-dir",
+                r_sym_inh
+                and r_sym_inh["missing_inherits"] == ["secret_parent"]
+                and r_sym_inh["effective_settings"].get("layer_height") == "0.16"
+                and "wall_loops" not in r_sym_inh["effective_settings"]
+                and "sparse_infill_density" not in r_sym_inh["effective_settings"]
+                and any("secret_parent" in n for n in r_sym_inh["notes"]),
+                why_sym_inh or r_sym_inh,
+            )
+
+            r_trav_inh, why_trav_inh = sb3b.tool("inspect_profile", profiles=[child_trav])
+            check(
+                "sandbox does not read ../ traversal in inherits",
+                r_trav_inh
+                and r_trav_inh["missing_inherits"] == ["../outside/secret_parent"]
+                and r_trav_inh["effective_settings"].get("layer_height") == "0.12"
+                and "wall_loops" not in r_trav_inh["effective_settings"]
+                and "sparse_infill_density" not in r_trav_inh["effective_settings"]
+                and any("../outside/secret_parent" in n for n in r_trav_inh["notes"]),
+                why_trav_inh or r_trav_inh,
+            )
+
+            r_sp_out, why_sp_out = sb3b.tool("save_profile", output=sb_save_out, name="escape")
+            check(
+                "sandbox refuses save_profile outside allow-dir",
+                r_sp_out is None and "outside the allowed" in why_sp_out and not os.path.exists(sb_save_out),
+                r_sp_out or why_sp_out,
+            )
+            r_sp_sym, why_sp_sym = sb3b.tool("save_profile", output=sb_save_link, overwrite=True, name="escape_sym")
+            check(
+                "sandbox refuses save_profile targeting symlink",
+                r_sp_sym is None and "symlink" in why_sp_sym and not os.path.exists(os.path.join(outside_dir, "save_target.json")),
+                r_sp_sym or why_sp_sym,
+            )
+            rc_sb3b, err_sb3b = sb3b.close()
+            check("milestone 3B sandbox server exits cleanly", rc_sb3b == 0 and err_sb3b == b"", (rc_sb3b, err_sb3b))
+        finally:
+            sb3b.close()
     finally:
         shutil.rmtree(sb_root, ignore_errors=True)
+
+    # Milestone 3B: Profile `inherits` resolution (MCP + CLI).
+    pdir_gp = os.path.join(d, "prof_gp")
+    pdir_par = os.path.join(d, "prof_par")
+    pdir_child = os.path.join(d, "prof_child")
+    os.makedirs(pdir_gp)
+    os.makedirs(pdir_par)
+    os.makedirs(pdir_child)
+    gp_path = os.path.join(pdir_gp, "grandparent.json")
+    par_path = os.path.join(pdir_par, "parent.json")
+    child_path = os.path.join(pdir_child, "child.json")
+    pathlib.Path(gp_path).write_text(json.dumps({
+        "name": "grandparent",
+        "layer_height": "0.28",
+        "wall_loops": "4",
+        "sparse_infill_density": "35%",
+    }))
+    pathlib.Path(par_path).write_text(json.dumps({
+        "name": "parent",
+        "inherits": "grandparent",
+        "layer_height": "0.16",
+        "wall_loops": "3",
+    }))
+    pathlib.Path(child_path).write_text(json.dumps({
+        "name": "child",
+        "inherits": "parent",
+        "layer_height": "0.12",
+    }))
+    expected_chain = [os.path.realpath(gp_path), os.path.realpath(par_path), os.path.realpath(child_path)]
+
+    r_inh_insp, why_inh_insp = s.tool("inspect_profile", profiles=[child_path], profile_dirs=[pdir_par, pdir_gp])
+    eff_inh = r_inh_insp["effective_settings"] if r_inh_insp else {}
+    check(
+        "inspect_profile resolves 3-level inherits chain parent-before-child",
+        r_inh_insp
+        and r_inh_insp["ok"] is True
+        and r_inh_insp["resolved_profiles"] == expected_chain
+        and r_inh_insp["missing_inherits"] == []
+        and eff_inh.get("layer_height") == "0.12"
+        and eff_inh.get("wall_loops") == "3"
+        and eff_inh.get("sparse_infill_density") == "35%",
+        why_inh_insp or r_inh_insp,
+    )
+
+    inh_out = os.path.join(d, "inh_slice.gcode")
+    r_inh_sl, why_inh_sl = s.tool("slice", models=[model], profiles=[child_path], profile_dirs=[pdir_par, pdir_gp], output=inh_out)
+    inh_gcode = pathlib.Path(inh_out).read_text() if r_inh_sl and os.path.exists(inh_out) else ""
+    check(
+        "slice resolves 3-level inherits chain and applies effective settings",
+        r_inh_sl
+        and r_inh_sl["resolved_profiles"] == expected_chain
+        and "HEIGHT:0.12" in inh_gcode,
+        why_inh_sl or r_inh_sl,
+    )
+
+    # CLI --profile-dir across slice, analyze, orient, preview, calibrate.
+    cli_pdir_args = ["-p", child_path, "--profile-dir", pdir_par, "--profile-dir", pdir_gp]
+    p_cs = cli("slice", model, *cli_pdir_args, "-o", "cli_inh.gcode", "--json")
+    j_cs = json.loads(p_cs.stdout) if p_cs.returncode == 0 else None
+    cli_inh_gc = pathlib.Path(d, "cli_inh.gcode").read_text() if p_cs.returncode == 0 else ""
+    check(
+        "cli slice accepts --profile-dir and resolves inherits chain",
+        p_cs.returncode == 0 and j_cs and j_cs.get("resolved_profiles") == expected_chain and "HEIGHT:0.12" in cli_inh_gc,
+        p_cs.stderr or p_cs.stdout,
+    )
+    p_ca = cli("analyze", model, *cli_pdir_args, "--json")
+    j_ca = json.loads(p_ca.stdout) if p_ca.returncode == 0 else None
+    check(
+        "cli analyze accepts --profile-dir and resolves inherits chain",
+        p_ca.returncode == 0 and j_ca and j_ca.get("resolved_profiles") == expected_chain,
+        p_ca.stderr or p_ca.stdout,
+    )
+    p_co = cli("orient", model, *cli_pdir_args, "--no-slice", "--json")
+    j_co = json.loads(p_co.stdout) if p_co.returncode == 0 else None
+    check(
+        "cli orient accepts --profile-dir and resolves inherits chain",
+        p_co.returncode == 0 and j_co and j_co.get("resolved_profiles") == expected_chain,
+        p_co.stderr or p_co.stdout,
+    )
+    p_cp = cli("preview", model, *cli_pdir_args, "-o", "cli_inh.png", "--json")
+    j_cp = json.loads(p_cp.stdout) if p_cp.returncode == 0 else None
+    check(
+        "cli preview accepts --profile-dir and resolves inherits chain",
+        p_cp.returncode == 0 and j_cp and j_cp.get("resolved_profiles") == expected_chain,
+        p_cp.stderr or p_cp.stdout,
+    )
+    p_cc = cli("calibrate", "flow", *cli_pdir_args, "-o", "cli_inh_cal.gcode", "--json")
+    j_cc = json.loads(p_cc.stdout) if p_cc.returncode == 0 else None
+    check(
+        "cli calibrate accepts --profile-dir and resolves inherits chain",
+        p_cc.returncode == 0 and j_cc and j_cc.get("resolved_profiles") == expected_chain,
+        p_cc.stderr or p_cc.stdout,
+    )
+
+    # Cycle (A -> B -> A) and missing inherited parent.
+    cyc_dir = os.path.join(d, "prof_cyc")
+    os.makedirs(cyc_dir)
+    cyc_a = os.path.join(cyc_dir, "A.json")
+    cyc_b = os.path.join(cyc_dir, "B.json")
+    pathlib.Path(cyc_a).write_text(json.dumps({"name": "A", "inherits": "B"}))
+    pathlib.Path(cyc_b).write_text(json.dumps({"name": "B", "inherits": "A"}))
+    r_cyc, why_cyc = s.tool("inspect_profile", profiles=[cyc_a])
+    check("profile inherits cycle A->B->A fails with 'cycle'", r_cyc is None and "cycle" in why_cyc.lower(), r_cyc or why_cyc)
+
+    miss_prof = os.path.join(d, "missing_parent_child.json")
+    pathlib.Path(miss_prof).write_text(json.dumps({"name": "orphan", "inherits": "does_not_exist_parent", "wall_loops": "5"}))
+    r_miss, why_miss = s.tool("inspect_profile", profiles=[miss_prof])
+    check(
+        "missing inherited parent populates missing_inherits and notes while applying child settings",
+        r_miss
+        and r_miss["missing_inherits"] == ["does_not_exist_parent"]
+        and any("does_not_exist_parent" in n for n in r_miss["notes"])
+        and r_miss["effective_settings"].get("wall_loops") == "5",
+        why_miss or r_miss,
+    )
+
+    # Milestone 3B: inspect_profile & save_profile.
+    r_ip_diff, why_ip_diff = s.tool("inspect_profile", settings={"layer_height": 0.16, "wall_loops": 4})
+    r_ip_all, why_ip_all = s.tool("inspect_profile", only_changed=False)
+    check(
+        "inspect_profile only_changed=True returns diffs and only_changed=False returns 177 keys",
+        r_ip_diff
+        and r_ip_diff["ok"] is True
+        and r_ip_diff["effective_settings"] == {"layer_height": "0.16", "wall_loops": "4"}
+        and r_ip_all
+        and r_ip_all["ok"] is True
+        and len(r_ip_all["effective_settings"]) == 177,
+        why_ip_diff or why_ip_all or (r_ip_diff, r_ip_all and len(r_ip_all["effective_settings"])),
+    )
+
+    r_ip_bad, why_ip_bad = s.tool("inspect_profile", settings={"layer_height": 0.38})
+    check(
+        "inspect_profile flags invalid layer_height=0.38 on 0.4 nozzle in problems/ok",
+        r_ip_bad and r_ip_bad["ok"] is False and len(r_ip_bad["problems"]) > 0,
+        why_ip_bad or r_ip_bad,
+    )
+
+    saved_prof = os.path.join(d, "saved_roundtrip.json")
+    r_sp, why_sp = s.tool(
+        "save_profile",
+        profiles=[child_path],
+        profile_dirs=[pdir_par, pdir_gp],
+        settings={"wall_loops": 5},
+        name="RoundTripProfile",
+        output=saved_prof,
+    )
+    saved_json = json.loads(pathlib.Path(saved_prof).read_text()) if r_sp and os.path.exists(saved_prof) else {}
+    check(
+        "save_profile writes named .json profile with resolved_profiles",
+        r_sp
+        and os.path.samefile(r_sp["file"], saved_prof)
+        and r_sp["name"] == "RoundTripProfile"
+        and r_sp["bytes"] > 0
+        and r_sp["ok"] is True
+        and r_sp["resolved_profiles"] == expected_chain
+        and saved_json.get("name") == "RoundTripProfile",
+        why_sp or r_sp,
+    )
+
+    r_sp_rt, why_sp_rt = s.tool("inspect_profile", profiles=[saved_prof])
+    r_sp_sl, why_sp_sl = s.tool("slice", models=[model], profiles=[saved_prof], output="saved_rt.gcode")
+    sp_gc = pathlib.Path(d, "saved_rt.gcode").read_text() if r_sp_sl else ""
+    check(
+        "save_profile output round-trips cleanly via inspect_profile and slice",
+        r_sp_rt
+        and r_sp_rt["ok"] is True
+        and r_sp_rt["effective_settings"].get("layer_height") == "0.12"
+        and r_sp_rt["effective_settings"].get("wall_loops") == "5"
+        and r_sp_rt["effective_settings"].get("sparse_infill_density") == "35%"
+        and r_sp_sl
+        and "HEIGHT:0.12" in sp_gc,
+        why_sp_rt or why_sp_sl or r_sp_rt,
+    )
+
+    r_sp_dup, why_sp_dup = s.tool("save_profile", output=saved_prof, name="Dup")
+    check("save_profile refuses overwrite unless overwrite=True", r_sp_dup is None and "exists already" in why_sp_dup, r_sp_dup or why_sp_dup)
+    r_sp_ow, why_sp_ow = s.tool("save_profile", output=saved_prof, overwrite=True, name="Overwritten")
+    check("save_profile overwrites when overwrite=True", r_sp_ow and r_sp_ow["name"] == "Overwritten", why_sp_ow or r_sp_ow)
+    r_sp_rc, why_sp_rc = s.tool("save_profile", output="~/.zshrc", overwrite=True)
+    check("save_profile refuses ~/.zshrc before ~/ expansion", r_sp_rc is None and "has to end in" in why_sp_rc, r_sp_rc or why_sp_rc)
+
+    # Milestone 3B: Multi-object `objects` plates + 90-degree Z-rotation packing.
+    plate_objs = [
+        {"path": model, "filament": 1, "settings": {"sparse_infill_density": "10%"}},
+        {"path": model, "filament": 2, "copies": 2, "rotate": [0, 0, 45], "scale": 0.8, "settings": {"sparse_infill_density": "50%"}},
+    ]
+    multi_out = os.path.join(d, "multi_obj.gcode")
+    r_mo, why_mo = s.tool("slice", objects=plate_objs, output=multi_out)
+    mo_text = pathlib.Path(multi_out).read_text() if r_mo and os.path.exists(multi_out) else ""
+    mo_chk, why_mo_chk = s.tool("check_gcode", file=multi_out, bed=[250, 250, 250]) if r_mo else (None, "slice failed")
+    check(
+        "slice with multi-object objects plate uses 2 tools (T0 and T1) and passes check_gcode",
+        r_mo
+        and len(r_mo["filament_g_by_tool"]) >= 2
+        and r_mo["filament_g_by_tool"][0] > 0
+        and r_mo["filament_g_by_tool"][1] > 0
+        and re.search(r"^T0\b", mo_text, re.M) is not None
+        and re.search(r"^T1\b", mo_text, re.M) is not None
+        and mo_chk
+        and mo_chk["ok"] is True,
+        why_mo or why_mo_chk or (r_mo, mo_chk),
+    )
+
+    r_mo_cmp, why_mo_cmp = s.tool("compare_settings", objects=plate_objs, variants=[{"name": "std", "settings": {"layer_height": 0.2}}])
+    check("compare_settings supports objects plate", r_mo_cmp and len(r_mo_cmp["variants"]) == 1 and r_mo_cmp["variants"][0]["layers"] > 0, why_mo_cmp or r_mo_cmp)
+    r_mo_an, why_mo_an = s.tool("analyze_printability", objects=plate_objs)
+    check("analyze_printability supports objects plate", r_mo_an and len(r_mo_an["objects"]) == 3 and r_mo_an["fits_bed"] is True, why_mo_an or r_mo_an)
+    res_mo_pre = s.tool_raw("render_preview", objects=plate_objs)
+    mo_pre_ok, mo_pre_msg = (False, "missing image block")
+    if not res_mo_pre.get("isError") and len(res_mo_pre.get("content", [])) == 2:
+        mo_pre_ok, mo_pre_msg = validate_png(base64.b64decode(res_mo_pre["content"][1]["data"], validate=True), exp_w=640, exp_h=480)
+    check("render_preview supports objects plate", mo_pre_ok, mo_pre_msg)
+    r_mo_cv, why_mo_cv = s.tool("convert_model", objects=plate_objs, output="multi_obj.3mf")
+    check("convert_model supports objects plate", r_mo_cv and r_mo_cv["objects"] == 3 and r_mo_cv["bytes"] > 0, why_mo_cv or r_mo_cv)
+
+    obj_guard_bad = [
+        ("both models and objects", dict(models=[model], objects=[{"path": model}], output="gb.gcode"), "not both"),
+        ("neither models nor objects", dict(output="gb.gcode"), "either models or objects"),
+        ("top-level scale with objects", dict(objects=[{"path": model}], scale=2, output="gb.gcode"), "each object"),
+        ("top-level rotate with objects", dict(objects=[{"path": model}], rotate=[0, 0, 90], output="gb.gcode"), "each object"),
+        ("top-level copies with objects", dict(objects=[{"path": model}], copies=2, output="gb.gcode"), "each object"),
+        ("total copies > 200", dict(objects=[{"path": model, "copies": 150}, {"path": model, "copies": 51}], output="gb.gcode"), "200"),
+        ("invalid per-object setting", dict(objects=[{"path": model, "settings": {"bogus_key": 1}}], output="gb.gcode"), "no setting called"),
+    ]
+    for what, args, part in obj_guard_bad:
+        rg, why_g = s.tool("slice", **args)
+        check("objects guard rail refuses " + what, rg is None and part in why_g, rg or why_g)
+
+    bar_stl = os.path.join(d, "long_bar.stl")
+    write_boxes_stl(bar_stl, [(0, 0, 0, 180, 30, 10)])
+    bar_out = os.path.join(d, "bar_rot90.gcode")
+    r_bar, why_bar = s.tool("slice", models=[bar_stl], settings={"bed_size_x": 100, "bed_size_y": 220}, output=bar_out)
+    bar_chk, why_bar_chk = s.tool("check_gcode", file=bar_out, bed=[100, 220, 250]) if r_bar else (None, "bar slice failed")
+    check(
+        "90-degree Z-rotation packing fits 180x30x10 bar onto 100x220 bed and passes check_gcode",
+        r_bar and r_bar["layers"] > 0 and bar_chk and bar_chk["ok"] is True,
+        why_bar or why_bar_chk or (r_bar, bar_chk),
+    )
+
+    # Milestone 3B: Goal-directed compare_settings.
+    tall_cmp_stl = os.path.join(d, "tall_cmp.stl")
+    write_boxes_stl(tall_cmp_stl, [(0, 0, 0, 10, 10, 40)])
+    r_gd, why_gd = s.tool("compare_settings", models=[tall_cmp_stl], variants=[
+        {"name": "flat", "rotate": [90, 0, 0]},
+        {"name": "upright"},
+        {"name": "petg_draft", "variant": "0.28 Draft", "material": "PETG", "scale": 0.5},
+    ])
+    gd_rows = r_gd["variants"] if r_gd else []
+    check(
+        "compare_settings per-variant rotate/variant/material/scale leaves cached upright session unmutated",
+        r_gd
+        and len(gd_rows) == 3
+        and gd_rows[0]["layers"] < gd_rows[1]["layers"] * 0.4
+        and gd_rows[1]["layers"] >= 190
+        and gd_rows[2]["layers"] > 0,
+        why_gd or gd_rows,
+    )
+
+    sort_variants = [
+        {"name": "fine", "settings": {"layer_height": 0.12}},
+        {"name": "bad", "settings": {"nope_key": 1}},
+        {"name": "draft", "settings": {"layer_height": 0.28}},
+        {"name": "std", "settings": {"layer_height": 0.20}},
+    ]
+    for metric in ("print_seconds", "filament_g", "cost"):
+        r_sr, why_sr = s.tool("compare_settings", models=[model], variants=sort_variants, sort_by=metric)
+        sr_rows = r_sr["variants"] if r_sr else []
+        ok_rows = sr_rows[:3]
+        metric_vals = [x[metric] for x in ok_rows if metric in x]
+        check(
+            f"compare_settings sort_by={metric} sorts ascending with error last and sets best_variant",
+            r_sr
+            and len(sr_rows) == 4
+            and "error" in sr_rows[3]
+            and sr_rows[3]["name"] == "bad"
+            and len(metric_vals) == 3
+            and metric_vals[0] <= metric_vals[1] <= metric_vals[2]
+            and r_sr.get("best_variant") == sr_rows[0]["name"],
+            why_sr or r_sr,
+        )
+
+    r_bud, why_bud = s.tool(
+        "compare_settings",
+        models=[model],
+        variants=[
+            {"name": "fine", "settings": {"layer_height": 0.12}},
+            {"name": "draft", "settings": {"layer_height": 0.28}},
+            {"name": "bad", "settings": {"nope_key": 1}},
+        ],
+        sort_by="print_seconds",
+        max_minutes=30,
+        max_grams=50,
+    )
+    bud_rows = r_bud["variants"] if r_bud else []
+    check(
+        "compare_settings max_minutes/max_grams sets within_budget on non-error variants and picks best_variant",
+        r_bud
+        and len(bud_rows) == 3
+        and all("within_budget" in row for row in bud_rows[:2])
+        and "error" in bud_rows[2]
+        and "within_budget" not in bud_rows[2]
+        and r_bud.get("best_variant") == next((row["name"] for row in bud_rows[:2] if row["within_budget"]), None),
+        why_bud or r_bud,
+    )
+
+    r_tiny_bud, why_tiny_bud = s.tool(
+        "compare_settings",
+        models=[model],
+        variants=[{"name": "std", "settings": {"layer_height": 0.2}}],
+        max_minutes=0.001,
+    )
+    check(
+        "compare_settings sets best_variant to null when budget is impossibly tiny",
+        r_tiny_bud
+        and r_tiny_bud["variants"][0]["within_budget"] is False
+        and r_tiny_bud["best_variant"] is None,
+        why_tiny_bud or r_tiny_bud,
+    )
+
+    resp_sb_prog, notes_sb_prog = s.ask_with_progress(
+        "tools/call",
+        {
+            "name": "compare_settings",
+            "arguments": {
+                "models": [model],
+                "variants": sort_variants,
+                "sort_by": "print_seconds",
+                "max_minutes": 60,
+            },
+        },
+        meta={"progressToken": "cmp-3b"},
+    )
+    check(
+        "sorted/budgeted compare_settings still emits monotonic progress notifications",
+        not resp_sb_prog["result"].get("isError")
+        and len(notes_sb_prog) == 4
+        and [n["params"]["progress"] for n in notes_sb_prog] == [1, 2, 3, 4]
+        and all(n["params"]["total"] == 4 and n["params"]["progressToken"] == "cmp-3b" for n in notes_sb_prog),
+        notes_sb_prog,
+    )
+
+    # Milestone 3B: Embedded G-code PNG thumbnails (MCP + CLI).
+    thumb_sl_out = os.path.join(d, "thumb_slice.gcode")
+    r_ts, why_ts = s.tool("slice", models=[model], output=thumb_sl_out, thumbnail=True, thumbnail_size=160)
+    ts_text = pathlib.Path(thumb_sl_out).read_text() if r_ts and os.path.exists(thumb_sl_out) else ""
+    ts_ext, ts_ext_msg = extract_gcode_thumbnail(ts_text) if r_ts else (None, why_ts)
+    ts_png_ok, ts_png_msg = validate_png(ts_ext[2], exp_w=160, exp_h=160) if ts_ext else (False, ts_ext_msg)
+    ts_chk, why_ts_chk = s.tool("check_gcode", file=thumb_sl_out) if r_ts else (None, "slice failed")
+    check(
+        "mcp slice embeds valid 160x160 PNG thumbnail matching thumbnail_bytes and passes check_gcode",
+        r_ts
+        and r_ts["thumbnail_bytes"] > 0
+        and ts_ext is not None
+        and ts_ext[0] == 160
+        and ts_ext[1] == 160
+        and len(ts_ext[2]) == r_ts["thumbnail_bytes"]
+        and ts_png_ok
+        and ts_chk
+        and ts_chk["ok"] is True,
+        ts_png_msg if not ts_png_ok else (why_ts or why_ts_chk or r_ts),
+    )
+
+    thumb_cal_out = os.path.join(d, "thumb_cal.gcode")
+    r_tc, why_tc = s.tool("calibrate", kind="flow", output=thumb_cal_out, thumbnail=True, thumbnail_size=128)
+    tc_text = pathlib.Path(thumb_cal_out).read_text() if r_tc and os.path.exists(thumb_cal_out) else ""
+    tc_ext, tc_ext_msg = extract_gcode_thumbnail(tc_text) if r_tc else (None, why_tc)
+    tc_png_ok, tc_png_msg = validate_png(tc_ext[2], exp_w=128, exp_h=128) if tc_ext else (False, tc_ext_msg)
+    tc_chk, why_tc_chk = s.tool("check_gcode", file=thumb_cal_out) if r_tc else (None, "calibrate failed")
+    check(
+        "mcp calibrate embeds valid 128x128 PNG thumbnail matching thumbnail_bytes and passes check_gcode",
+        r_tc
+        and r_tc["thumbnail_bytes"] > 0
+        and tc_ext is not None
+        and tc_ext[0] == 128
+        and tc_ext[1] == 128
+        and len(tc_ext[2]) == r_tc["thumbnail_bytes"]
+        and tc_png_ok
+        and tc_chk
+        and tc_chk["ok"] is True,
+        tc_png_msg if not tc_png_ok else (why_tc or why_tc_chk or r_tc),
+    )
+
+    for bad_sz in (64, 600):
+        rb, why_bs = s.tool("slice", models=[model], output="bad_thumb.gcode", thumbnail=True, thumbnail_size=bad_sz)
+        check(f"mcp slice rejects out-of-range thumbnail_size={bad_sz}", rb is None and "96 to 512" in why_bs, rb or why_bs)
+
+    cli_ts_out = os.path.join(d, "cli_thumb_slice.gcode")
+    p_cts = cli("slice", model, "-o", cli_ts_out, "--thumbnail", "--json")
+    j_cts = json.loads(p_cts.stdout) if p_cts.returncode == 0 else None
+    cts_ext, cts_ext_msg = extract_gcode_thumbnail(pathlib.Path(cli_ts_out).read_text()) if j_cts else (None, p_cts.stderr or p_cts.stdout)
+    cts_png_ok, cts_png_msg = validate_png(cts_ext[2], exp_w=300, exp_h=300) if cts_ext else (False, cts_ext_msg)
+    p_cts_chk = cli("check", cli_ts_out) if j_cts else None
+    check(
+        "cli slice --thumbnail --json embeds valid 300x300 PNG and passes makoslicer check",
+        p_cts.returncode == 0
+        and j_cts
+        and j_cts["thumbnail_bytes"] > 0
+        and cts_ext is not None
+        and len(cts_ext[2]) == j_cts["thumbnail_bytes"]
+        and cts_png_ok
+        and p_cts_chk
+        and p_cts_chk.returncode == 0,
+        cts_png_msg if not cts_png_ok else (p_cts.stderr or (p_cts_chk and p_cts_chk.stderr) or p_cts.stdout),
+    )
+
+    cli_tc_out = os.path.join(d, "cli_thumb_cal.gcode")
+    p_ctc = cli("calibrate", "flow", "-o", cli_tc_out, "--thumbnail", "--json")
+    j_ctc = json.loads(p_ctc.stdout) if p_ctc.returncode == 0 else None
+    ctc_ext, ctc_ext_msg = extract_gcode_thumbnail(pathlib.Path(cli_tc_out).read_text()) if j_ctc else (None, p_ctc.stderr or p_ctc.stdout)
+    ctc_png_ok, ctc_png_msg = validate_png(ctc_ext[2], exp_w=300, exp_h=300) if ctc_ext else (False, ctc_ext_msg)
+    p_ctc_chk = cli("check", cli_tc_out) if j_ctc else None
+    check(
+        "cli calibrate flow --thumbnail --json embeds valid 300x300 PNG and passes makoslicer check",
+        p_ctc.returncode == 0
+        and j_ctc
+        and j_ctc["thumbnail_bytes"] > 0
+        and ctc_ext is not None
+        and len(ctc_ext[2]) == j_ctc["thumbnail_bytes"]
+        and ctc_png_ok
+        and p_ctc_chk
+        and p_ctc_chk.returncode == 0,
+        ctc_png_msg if not ctc_png_ok else (p_ctc.stderr or (p_ctc_chk and p_ctc_chk.stderr) or p_ctc.stdout),
+    )
 
     rc, err = s.close()
     check("it ends when the input closes, with nothing on stderr", rc == 0 and err == b"")

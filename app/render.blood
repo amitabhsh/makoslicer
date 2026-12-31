@@ -766,3 +766,41 @@ pub fn makoslicer.render_plan(plan: path.Plan, s: conf.Settings, opts: makoslice
         legend,
     }
 }
+
+/// Renders an isometric PNG thumbnail of `plan` and formats it as a G-code thumbnail comment block,
+/// returning `(block_bytes, png_byte_len)`. Passing `size == 0` selects 300 px; values are clamped
+/// to `[96, 512]`.
+pub fn makoslicer.gcode_thumbnail_block(plan: path.Plan, s: conf.Settings, size: u64) -> (Vec<u8>, u64) {
+    let sz = if size == 0 { 300 } else { std.num.clamp(size, 96, 512) }
+    let rendered = makoslicer.render_plan(plan, s, makoslicer.RenderOpts { view: .Isometric, width: sz, height: sz }, false)
+    let png_len = rendered.png.len()
+    let b64 = std.enc.base64_str(rendered.png.view_of(), .Standard)
+    let b64_bytes = std.bytes.of_str(b64)
+    let total = b64_bytes.len()
+    let out = std.bytes.Bytes.with_capacity(64 + total + (total / 78 + 1) * 3)
+    out.push_str("; thumbnail begin ")
+    out.push_u64(sz)
+    out.push_byte('x')
+    out.push_u64(sz)
+    out.push_byte(' ')
+    out.push_u64(total)
+    out.push_byte('\n')
+    let pos: u64 = 0
+    while pos < total {
+        let end = std.num.min(pos + 78, total)
+        out.push_str("; ")
+        out.push_bytes(b64_bytes.view_of()[pos..end])
+        out.push_byte('\n')
+        pos = end
+    }
+    out.push_str("; thumbnail end\n\n")
+    (std.bytes.Bytes.into_vec(move out), png_len)
+}
+
+/// Concatenates `head` and `tail` into a single newly allocated byte vector.
+pub fn makoslicer.prepend_bytes(head: [u8], tail: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(head.len() + tail.len())
+    out.push_bytes(head)
+    out.push_bytes(tail)
+    std.bytes.Bytes.into_vec(move out)
+}

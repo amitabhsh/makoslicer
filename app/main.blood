@@ -18,15 +18,17 @@ MakoSlicer 0.1 - a 3D-printing slicer
   makoslicer convert MODEL... -o FILE write the plate as one 3MF or STL file
 
 Options for slice, analyze, orient, preview and serve
-  -p, --profile FILE   read settings from a JSON profile (may be repeated)
-  -s, --set KEY=VALUE  change one setting (may be repeated)
-      --preset NAME    start from one of MakoSlicer's printers
-      --variant NAME   apply a process variant: 0.12 Fine, 0.20 Standard or 0.28 Draft
-      --material NAME  apply a filament: PLA, PETG, ABS, ASA or TPU
-      --json           print the result as one line of JSON
-      --scale N        make the models N times as large
-      --rotate X,Y,Z   turn the models, in degrees (not used by orient)
-      --copies N       put every model on the plate N times
+  -p, --profile FILE     read settings from a JSON profile (may be repeated)
+      --profile-dir DIR  search DIR for inherited profiles (may be repeated)
+  -s, --set KEY=VALUE    change one setting (may be repeated)
+      --preset NAME      start from one of MakoSlicer's printers
+      --variant NAME     apply a process variant: 0.12 Fine, 0.20 Standard or 0.28 Draft
+      --material NAME    apply a filament: PLA, PETG, ABS, ASA or TPU
+      --json             print the result as one line of JSON
+      --scale N          make the models N times as large
+      --rotate X,Y,Z     turn the models, in degrees (not used by orient)
+      --copies N         put every model on the plate N times
+      --thumbnail        embed a 300x300 PNG thumbnail in the G-code header (slice, calibrate)
 
 Options for orient
       --goal NAME      balanced, min_supports, max_adhesion, min_height or fastest
@@ -69,6 +71,8 @@ priv struct SliceArgs {
     output: Option<str>,
     @cli.Command(short: "p", value_name: "FILE", help: "Profile to read")
     profile: Vec<str>,
+    @cli.Command(value_name: "DIR", help: "Directory to search for inherited profiles")
+    profile_dir: Vec<str>,
     @cli.Command(short: "s", value_name: "KEY=VALUE", help: "Setting to change")
     set: Vec<str>,
     @cli.Command(value_name: "NAME", help: "Printer to start from")
@@ -93,6 +97,8 @@ priv struct SliceArgs {
     to: Option<f64>,
     @cli.Command(value_name: "N", help: "Difference between values")
     step: Option<f64>,
+    @cli.Command(help: "Embed a 300x300 PNG thumbnail in the G-code header")
+    thumbnail: bool,
 }
 
 @derive(cli.Command)
@@ -139,6 +145,8 @@ priv struct OrientArgs {
     material: Option<str>,
     @cli.Command(short: "p", value_name: "FILE", help: "Profile to read")
     profile: Vec<str>,
+    @cli.Command(value_name: "DIR", help: "Directory to search for inherited profiles")
+    profile_dir: Vec<str>,
     @cli.Command(short: "s", value_name: "KEY=VALUE", help: "Setting to change")
     set: Vec<str>,
     @cli.Command(value_name: "N", help: "Size factor")
@@ -177,6 +185,8 @@ priv struct PreviewArgs {
     material: Option<str>,
     @cli.Command(short: "p", value_name: "FILE", help: "Profile to read")
     profile: Vec<str>,
+    @cli.Command(value_name: "DIR", help: "Directory to search for inherited profiles")
+    profile_dir: Vec<str>,
     @cli.Command(short: "s", value_name: "KEY=VALUE", help: "Setting to change")
     set: Vec<str>,
     @cli.Command(value_name: "N", help: "Size factor")
@@ -250,23 +260,23 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs
 /// The largest file that is read, in bytes.
 priv const MAX_FILE: u64 = 2_000_000_000
 
-/// Reads an ordinary file. A device or a pipe could go on for ever.
-priv fn read_file(p: str) -> Vec<u8> needs { std.sys.Fs } fails { makoslicer.Stop } {
+/// Reads an ordinary file up to `max_bytes` bytes. A device or a pipe could go on for ever.
+priv fn read_file_capped(p: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { makoslicer.Stop } {
     try {
         let resolved = std.sys.Fs.resolve(p)?
         let st = std.sys.Fs.stat(resolved)?
         if st.kind != .File { fail makoslicer.Stop { why: "$p is not a file" } }
-        if st.len > MAX_FILE { fail makoslicer.Stop { why: "$p is larger than 2 GB" } }
+        if st.len > max_bytes { fail makoslicer.Stop { why: "$p is larger than $max_bytes bytes" } }
         let fd = std.sys.Fs.open(resolved, .ReadNonBlock)?
         defer std.sys.Fs.close_quiet(move fd)
         let fst = std.sys.Fs.stat_fd(fd)?
         if fst.kind != .File { fail makoslicer.Stop { why: "$p is not a file" } }
-        if fst.len > MAX_FILE { fail makoslicer.Stop { why: "$p is larger than 2 GB" } }
+        if fst.len > max_bytes { fail makoslicer.Stop { why: "$p is larger than $max_bytes bytes" } }
         let buf = std.bytes.Bytes.with_capacity(std.num.min(fst.len, 16_777_216))
         while true {
             let n = std.sys.Fs.read_some(fd, mut buf)?
             if n == 0 { break }
-            if buf.len() > MAX_FILE { fail makoslicer.Stop { why: "$p is larger than 2 GB" } }
+            if buf.len() > max_bytes { fail makoslicer.Stop { why: "$p is larger than $max_bytes bytes" } }
         }
         std.bytes.Bytes.into_vec(move buf)
     } catch {
@@ -275,17 +285,35 @@ priv fn read_file(p: str) -> Vec<u8> needs { std.sys.Fs } fails { makoslicer.Sto
     }
 }
 
+/// Reads an ordinary file up to 2 GB. A device or a pipe could go on for ever.
+priv fn read_file(p: str) -> Vec<u8> needs { std.sys.Fs } fails { makoslicer.Stop } {
+    read_file_capped(p, MAX_FILE)?
+}
+
 /// The settings that the options ask for, applied in this order: preset, variant, material, profiles,
-/// then `--set`. `notes` gets what the user should know about them, and `ignored` the names of the
-/// profile settings that MakoSlicer does not have, each once.
-priv fn settings_from(a: SliceArgs, mut notes: Vec<str>, mut ignored: Vec<str>) -> conf.Settings needs { std.sys.Fs } fails { makoslicer.Stop } {
+/// then `--set`. Validates `profile_dir` against `policy` and resolves `inherits` chains into `outcome`.
+priv fn settings_from_policy(a: SliceArgs, policy: McpPolicy, expand_dirs: bool, mut notes: Vec<str>, mut ignored: Vec<str>, mut outcome: ProfileOutcome) -> conf.Settings needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+    let dirs = check_profile_dirs(a.profile_dir, policy, expand_dirs)?
     let s = conf.Settings.default()
     if a.preset is .Some(name) { s = preset_named(name)? }
     if a.variant is .Some(name) { apply_variant(mut s, name)? }
     if a.material is .Some(name) { apply_material(mut s, name)? }
-    for p in a.profile { apply_profile(mut s, p, mut notes, mut ignored)? }
+    for p in a.profile { apply_profile_chain(mut s, p, dirs, policy, mut notes, mut ignored, mut outcome)? }
     for kv in a.set { set_pair(mut s, kv)? }
     s
+}
+
+/// The settings that the options ask for, applied in this order: preset, variant, material, profiles,
+/// then `--set`. `notes` gets what the user should know about them, and `ignored` the names of the
+/// profile settings that MakoSlicer does not have, each once.
+priv fn settings_from(a: SliceArgs, mut notes: Vec<str>, mut ignored: Vec<str>) -> conf.Settings needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+    let outcome = profile_outcome_new()
+    settings_from_policy(a, mcp_policy_open(), false, mut notes, mut ignored, mut outcome)?
+}
+
+/// JSON member fragment `,"resolved_profiles":[...]` when non-empty, else empty.
+priv fn resolved_profiles_part(resolved: [str]) -> str {
+    if resolved.is_empty() { "" } else { ",\"resolved_profiles\":${list_of(resolved)}" }
 }
 
 priv fn preset_named(name: str) -> conf.Settings fails { makoslicer.Stop } {
@@ -305,15 +333,6 @@ priv fn apply_material(mut s: conf.Settings, name: str) fails { makoslicer.Stop 
         conf.Unknown { .. } => fail makoslicer.Stop { why: "there is no material called $name; the materials are ${std.text.join(conf.materials(), ", ")}" },
         conf.BadValue { message } => fail makoslicer.Stop { why: message },
     }
-}
-
-/// Reads one profile into `s`.
-priv fn apply_profile(mut s: conf.Settings, p: str, mut notes: Vec<str>, mut ignored: Vec<str>) needs { std.sys.Fs } fails { makoslicer.Stop } {
-    let bytes = read_file(p)?
-    let report = conf.load_profile(mut s, bytes) catch { conf.BadProfile { message } => fail makoslicer.Stop { why: "$p is not a profile: $message" } }
-    if !report.inherits.is_empty() { notes.push("$p builds on the profile \"${report.inherits}\", which is not read. Export the whole profile, or give that one first.") }
-    if !report.ignored.is_empty() { notes.push("$p: ${report.applied.len()} settings read, ${report.ignored.len()} not supported") }
-    for k in report.ignored { if !ignored.contains(k) { ignored.push(k.clone()) } }
 }
 
 /// Makes the change KEY=VALUE.
@@ -396,30 +415,32 @@ pub fn makoslicer.place(mut scene: model.Scene, s: conf.Settings) -> bool {
     model.arrange(mut scene, s.bed_size_x, s.bed_size_y, 5.0)
 }
 
-priv fn slice_command(a: SliceArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+priv fn slice_command(a: SliceArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
     if a.models.is_empty() { fail makoslicer.Stop { why: "name a model to slice" } }
     let begin = std.perf.now_ns()
     let notes: Vec<str> = []
     let ignored: Vec<str> = []
-    let s = settings_from(a, mut notes, mut ignored)?
+    let profile_out = profile_outcome_new()
+    let s = settings_from_policy(a, mcp_policy_open(), false, mut notes, mut ignored, mut profile_out)?
     let scene = scene_from(a, s, mut notes)?
     say(notes)
     let read_ms = (std.perf.now_ns() - begin).to_f64() / 1.0e6
-    finish(a, engine.Session.new(move scene), s, notes, ignored, begin, read_ms)?
+    finish(a, engine.Session.new(move scene), s, notes, ignored, profile_out.resolved, begin, read_ms)?
 }
 
-priv fn analyze_command(a: SliceArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+priv fn analyze_command(a: SliceArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
     if a.models.is_empty() { fail makoslicer.Stop { why: "name a model to analyze" } }
     let begin = std.perf.now_ns()
     let notes: Vec<str> = []
     let ignored: Vec<str> = []
-    let s = settings_from(a, mut notes, mut ignored)?
+    let profile_out = profile_outcome_new()
+    let s = settings_from_policy(a, mcp_policy_open(), false, mut notes, mut ignored, mut profile_out)?
     let scene = scene_from(a, s, mut notes)?
     say(notes)
     let session = engine.Session.new(move scene)
     let analysis = session.analyze(s, false) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
     if a.json {
-        std.sys.Stdio.write_out("${analysis_json(analysis, notes, ignored, ms_since(begin))}\n")?
+        std.sys.Stdio.write_out("${analysis_json(analysis, notes, ignored, profile_out.resolved, ms_since(begin))}\n")?
         return
     }
     let fit = if analysis.fits_bed { "fits bed" } else { "does not fit (${analysis.fit_reason})" }
@@ -432,7 +453,7 @@ priv fn analyze_command(a: SliceArgs) needs { std.sys.Fs, std.sys.Stdio, std.tas
     }
 }
 
-priv fn orient_command(move a: OrientArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+priv fn orient_command(move a: OrientArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
     if a.models.is_empty() { fail makoslicer.Stop { why: "name a model to orient" } }
     let goal = if a.goal is .Some(name) { parse_orient_goal(name)? } else { engine.OrientGoal.Balanced }
     let top_n = a.top ?? 5
@@ -443,6 +464,7 @@ priv fn orient_command(move a: OrientArgs) needs { std.sys.Fs, std.sys.Stdio, st
         variant: move a.variant,
         material: move a.material,
         profile: move a.profile,
+        profile_dir: move a.profile_dir,
         set: move a.set,
         scale: a.scale,
         copies: a.copies,
@@ -452,14 +474,15 @@ priv fn orient_command(move a: OrientArgs) needs { std.sys.Fs, std.sys.Stdio, st
     let begin = std.perf.now_ns()
     let notes: Vec<str> = []
     let ignored: Vec<str> = []
-    let s = settings_from(slice_a, mut notes, mut ignored)?
+    let profile_out = profile_outcome_new()
+    let s = settings_from_policy(slice_a, mcp_policy_open(), false, mut notes, mut ignored, mut profile_out)?
     let wrong = s.problems()
     if !wrong.is_empty() { fail makoslicer.Stop { why: wrong[0].clone() } }
     let scene = objects_from(slice_a)?
     say(notes)
     let results = engine.find_orientation(scene, s, goal, top_n, [], !a.no_slice)
     if a.json {
-        std.sys.Stdio.write_out("${orient_json(goal, results, notes, ignored, ms_since(begin))}\n")?
+        std.sys.Stdio.write_out("${orient_json(goal, results, notes, ignored, profile_out.resolved, ms_since(begin))}\n")?
         return
     }
     std.sys.Stdio.write_out("Orientations (goal: ${engine.OrientGoal.name(goal)}):\n")?
@@ -471,7 +494,7 @@ priv fn orient_command(move a: OrientArgs) needs { std.sys.Fs, std.sys.Stdio, st
     }
 }
 
-priv fn preview_command(move a: PreviewArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+priv fn preview_command(move a: PreviewArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
     if a.models.is_empty() { fail makoslicer.Stop { why: "name a model to preview" } }
     let .Some(raw_file) = a.output else { fail makoslicer.Stop { why: "name the file to write with -o FILE.png or -o FILE.svg" } }
     let file = raw_file.clone()
@@ -490,6 +513,7 @@ priv fn preview_command(move a: PreviewArgs) needs { std.sys.Fs, std.sys.Stdio, 
         variant: move a.variant,
         material: move a.material,
         profile: move a.profile,
+        profile_dir: move a.profile_dir,
         set: move a.set,
         scale: a.scale,
         rotate: move a.rotate,
@@ -500,7 +524,8 @@ priv fn preview_command(move a: PreviewArgs) needs { std.sys.Fs, std.sys.Stdio, 
     let begin = std.perf.now_ns()
     let notes: Vec<str> = []
     let ignored: Vec<str> = []
-    let s = settings_from(slice_a, mut notes, mut ignored)?
+    let profile_out = profile_outcome_new()
+    let s = settings_from_policy(slice_a, mcp_policy_open(), false, mut notes, mut ignored, mut profile_out)?
     let scene = scene_from(slice_a, s, mut notes)?
     say(notes)
     let session = engine.Session.new(move scene)
@@ -518,7 +543,7 @@ priv fn preview_command(move a: PreviewArgs) needs { std.sys.Fs, std.sys.Stdio, 
         save(file, png_bytes)?
     }
     if a.json {
-        std.sys.Stdio.write_out("${preview_json(.Some(file), rendered, bytes, made.reused, notes, ignored, ms_since(begin))}\n")?
+        std.sys.Stdio.write_out("${preview_json(.Some(file), rendered, bytes, made.reused, notes, ignored, profile_out.resolved, ms_since(begin))}\n")?
         return
     }
     std.sys.Stdio.write_out("$file: ${rendered.view} ${rendered.width}x${rendered.height}, layers ${rendered.layer_from}..${rendered.layer_to} of ${rendered.total_layers}, ${rendered.segments_drawn} segments, $bytes bytes\n")?
@@ -558,7 +583,7 @@ priv fn times_json(read_ms: f64, ms: engine.Times, all_ms: f64) -> str {
 }
 
 /// Slices, writes the file and says how it went.
-priv fn finish(a: SliceArgs, move session: engine.Session, s: conf.Settings, notes: [str], ignored: [str], begin: u64, read_ms: f64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+priv fn finish(a: SliceArgs, move session: engine.Session, s: conf.Settings, notes: [str], ignored: [str], resolved: [str], begin: u64, read_ms: f64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
     let file = a.output ?? "${if a.models.is_empty() { "print" } else { a.models[0] }}.gcode"
     let low = std.text.ascii_lower_str(file)
     if low.ends_with(".stl") || low.ends_with(".3mf") || low.ends_with(".obj") { fail makoslicer.Stop { why: "$file has the name of a model; G-code goes into a file such as model.gcode" } }
@@ -568,11 +593,21 @@ priv fn finish(a: SliceArgs, move session: engine.Session, s: conf.Settings, not
         std.sys.Stdio.eprintln("Note: $w")
         warnings.push(w.clone())
     }
-    let bytes = made.out.text.len()
+    let thumb_block: Vec<u8> = []
+    let thumb_png_bytes: u64 = 0
+    if a.thumbnail {
+        let (blk, png_len) = makoslicer.gcode_thumbnail_block(made.plan, s, 300)
+        thumb_block = move blk
+        thumb_png_bytes = png_len
+    }
     let stats = made.out.stats.clone()
     let ms = made.ms
     let engine.Sliced { out, .. } = move made
     let gcode.Out { text, .. } = move out
+    if a.thumbnail {
+        text = makoslicer.prepend_bytes(thumb_block.view_of(), text.view_of())
+    }
+    let bytes = text.len()
     save(file, text)?
     let all_ms = (std.perf.now_ns() - begin).to_f64() / 1.0e6
     let grams = 0.0
@@ -580,7 +615,9 @@ priv fn finish(a: SliceArgs, move session: engine.Session, s: conf.Settings, not
     let length = 0.0
     for f in stats.filament_mm { length += f }
     if a.json {
-        std.sys.Stdio.write_out("{\"file\":${std.json.encode(file)},\"bytes\":$bytes,\"layers\":${stats.layers},\"seconds\":${fixed(stats.seconds, 1)},\"filament_mm\":${fixed(length, 1)},\"filament_g\":${fixed(grams, 2)},\"ms\":${times_json(read_ms, ms, all_ms)},${stats_json(stats)},\"warnings\":${list_of(warnings)},\"ignored_settings\":${list_of(ignored)}}\n")?
+        let thumb_part = if a.thumbnail { ",\"thumbnail_bytes\":$thumb_png_bytes" } else { "" }
+        let resolved_part = resolved_profiles_part(resolved)
+        std.sys.Stdio.write_out("{\"file\":${std.json.encode(file)},\"bytes\":$bytes,\"layers\":${stats.layers},\"seconds\":${fixed(stats.seconds, 1)},\"filament_mm\":${fixed(length, 1)},\"filament_g\":${fixed(grams, 2)},\"ms\":${times_json(read_ms, ms, all_ms)},${stats_json(stats)},\"warnings\":${list_of(warnings)},\"ignored_settings\":${list_of(ignored)}$thumb_part$resolved_part}\n")?
         return
     }
     std.sys.Stdio.write_out("$file: ${stats.layers} layers, ${clock(stats.seconds)}, ${fixed(grams, 1)} g (${fixed(length / 1000.0, 2)} m), sliced in ${fixed(all_ms, 0)} ms\n")?
@@ -609,12 +646,13 @@ priv fn list_calibrations(json: bool) needs { std.sys.Stdio } fails { std.sys.Io
     std.sys.Stdio.write_out("{\"kinds\":[${std.text.join(rows, ",")}]}\n")?
 }
 
-priv fn calibrate_command(a: SliceArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+priv fn calibrate_command(a: SliceArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
     let begin = std.perf.now_ns()
     if a.models.is_empty() { return list_calibrations(a.json)? }
     let notes: Vec<str> = []
     let ignored: Vec<str> = []
-    let s = settings_from(a, mut notes, mut ignored)?
+    let profile_out = profile_outcome_new()
+    let s = settings_from_policy(a, mcp_policy_open(), false, mut notes, mut ignored, mut profile_out)?
     say(notes)
     for k in calib.kinds() {
         if k.0 != a.models[0] { continue }
@@ -624,7 +662,7 @@ priv fn calibrate_command(a: SliceArgs) needs { std.sys.Fs, std.sys.Stdio, std.t
         let _ = makoslicer.place(mut scene, s)
         let session = engine.Session.new(move scene)
         session.steps = move steps
-        finish(a, move session, s, notes, ignored, begin, 0.0)?
+        finish(a, move session, s, notes, ignored, profile_out.resolved, begin, 0.0)?
         return
     }
     fail makoslicer.Stop { why: "there is no test print called ${a.models[0]}; run makoslicer calibrate to list them" }
@@ -775,7 +813,7 @@ priv fn mcp_command(move a: McpArgs) needs { std.sys.Clock, std.sys.Env, std.sys
     mcp_stdio(policy)?
 }
 
-priv fn serve_command(a: SliceArgs) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+priv fn serve_command(a: SliceArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
     let notes: Vec<str> = []
     let ignored: Vec<str> = []
     let s = settings_from(a, mut notes, mut ignored)?

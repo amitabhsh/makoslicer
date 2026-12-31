@@ -5,13 +5,48 @@ namespace makoslicer
 /// How many sessions are kept.
 priv const MAX_CACHE: u64 = 3
 
+/// Maximum total object copies allowed across a plate.
+priv const MAX_PLATE_OBJECTS: u64 = 200
+
+/// One object entry on a plate, with its own copy count, transform, 1-based filament (0 keeps
+/// the model's default tool), and per-object setting overrides.
+priv struct ObjectSpec {
+    path: str
+    copies: u64 = 1
+    rotate: str = ""
+    scale: f64 = 1.0
+    filament: u8 = 0
+    settings: Vec<(str, str)> = []
+}
+
+/// Full specification of everything placed on the plate.
+priv struct PlateSpec {
+    objects: Vec<ObjectSpec>
+    explicit_objects: bool = false
+}
+
 /// What a file looked like when it was read. Any change to it makes a different stamp.
 @derive(std.Eq)
 priv struct FileStamp { input: str, path: str, len: u64, modified_ns: i64, changed_ns: i64, inode: u64, inode_hi: u64, dev: u64 }
 
-/// Everything that decides what is on the plate: the files, how they are changed, and the bed.
+/// Everything that decides what one object on the plate produces.
 @derive(std.Eq)
-priv struct CacheKey { models: Vec<FileStamp>, scale_bits: u64, rotate: str, copies: u64, bed_x_um: i64, bed_y_um: i64 }
+priv struct CacheItem {
+    file: FileStamp
+    copies: u64
+    scale_bits: u64
+    rotate: str
+    filament: u8
+    settings: Vec<(str, str)>
+}
+
+/// Everything that decides what is on the plate: the per-object items and the bed.
+@derive(std.Eq)
+priv struct CacheKey {
+    items: Vec<CacheItem>
+    bed_x_um: i64
+    bed_y_um: i64
+}
 
 priv struct CacheEntry { key: CacheKey, session: engine.Session, place_notes: Vec<str> }
 
@@ -34,10 +69,134 @@ priv fn stamp_of(f: str) -> FileStamp needs { std.sys.Fs } fails { makoslicer.St
     }
 }
 
-priv fn key_of(a: SliceArgs, s: conf.Settings) -> CacheKey needs { std.sys.Fs } fails { makoslicer.Stop } {
-    let models: Vec<FileStamp> = []
-    for f in a.models { models.push(stamp_of(f)?) }
-    CacheKey { models, scale_bits: (a.scale ?? 1.0).to_bits(), rotate: (a.rotate ?? "").clone(), copies: a.copies ?? 1, bed_x_um: conf.um(s.bed_size_x), bed_y_um: conf.um(s.bed_size_y) }
+/// Converts legacy `SliceArgs` into a uniform `PlateSpec` after validating its transform and copy count.
+priv fn plate_from_slice_args(a: SliceArgs) -> PlateSpec fails { makoslicer.Stop } {
+    let _ = transform_from(a)?
+    let copies = check_copies(a)?
+    let rotate = (a.rotate ?? "").clone()
+    let scale = a.scale ?? 1.0
+    let objects: Vec<ObjectSpec> = []
+    for m in a.models {
+        objects.push(ObjectSpec { path: m.clone(), copies, rotate: rotate.clone(), scale, filament: 0, settings: [] })
+    }
+    PlateSpec { objects, explicit_objects: false }
+}
+
+/// Builds an object transform from per-object `scale` and `"rx,ry,rz"` degree string, or `.None`
+/// when both are at their identity defaults.
+priv fn transform_for_spec(scale: f64, rotate: str) -> Option<model.Transform> fails { makoslicer.Stop } {
+    if scale == 1.0 && rotate.is_empty() { return .None }
+    if !(scale.is_finite() && scale > 0.0 && scale <= 1000.0) {
+        fail makoslicer.Stop { why: "scale takes a number above 0 and up to 1000" }
+    }
+    let t = model.Transform.identity()
+    if !rotate.is_empty() {
+        let parts = rotate.split(",")
+        if parts.len() != 3 { fail makoslicer.Stop { why: "write rotate as X,Y,Z in degrees, such as 90,0,0" } }
+        let turn: Vec<f64> = []
+        for p in parts {
+            let v = std.num.parse_f64(p.trim()) catch { _ => fail makoslicer.Stop { why: "$p is not a number of degrees" } }
+            if !v.is_finite() { fail makoslicer.Stop { why: "$p is not a number of degrees" } }
+            turn.push(v)
+        }
+        t = t.rotate_x(turn[0]).rotate_y(turn[1]).rotate_z(turn[2])
+    }
+    .Some(t.scale(scale, scale, scale))
+}
+
+/// Expands `s.filaments` so every 1-based `spec.filament` on the plate has an extruder entry.
+priv fn ensure_plate_filaments(mut s: conf.Settings, plate: PlateSpec) {
+    let max_fil: u64 = 0
+    for spec in plate.objects {
+        let f = spec.filament.to_u64()
+        if f > max_fil { max_fil = f }
+    }
+    let target = std.num.min(max_fil, conf.MAX_EXTRUDERS)
+    while s.filaments.len() < target {
+        let next = if s.filaments.is_empty() { conf.Filament {} } else { s.filaments[0].clone() }
+        s.filaments.push(move next)
+    }
+}
+
+/// Validates all object specs, copy totals, filament indices, transforms, and per-object settings
+/// before any model files are read.
+priv fn validate_plate(plate: PlateSpec, base: conf.Settings) fails { makoslicer.Stop } {
+    if plate.objects.is_empty() { fail makoslicer.Stop { why: "name at least one model on the plate" } }
+    let total_copies: u64 = 0
+    for spec in plate.objects {
+        if spec.copies == 0 || spec.copies > MAX_PLATE_OBJECTS {
+            fail makoslicer.Stop { why: "copies takes 1 to 200" }
+        }
+        if total_copies > MAX_PLATE_OBJECTS - spec.copies {
+            fail makoslicer.Stop { why: "Total object copies across the plate cannot exceed 200." }
+        }
+        total_copies += spec.copies
+        if spec.filament.to_u64() > conf.MAX_EXTRUDERS {
+            fail makoslicer.Stop { why: "filament takes a whole number from 1 to 16." }
+        }
+        let _ = transform_for_spec(spec.scale, spec.rotate)?
+        if !spec.settings.is_empty() {
+            let trial = base.clone()
+            for kv in spec.settings {
+                trial.set(kv.0, kv.1) catch {
+                    conf.Unknown { key } => fail makoslicer.Stop { why: "there is no setting called $key" },
+                    conf.BadValue { message } => fail makoslicer.Stop { why: message },
+                }
+            }
+        }
+    }
+}
+
+/// Loads, transforms, tags, and duplicates every object in `plate`.
+priv fn objects_from_plate(plate: PlateSpec) -> model.Scene needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let objects: Vec<model.Object> = []
+    for spec in plate.objects {
+        let change = transform_for_spec(spec.scale, spec.rotate)?
+        let scene = load_model(spec.path)?
+        let model.Scene { objects: more } = move scene
+        for o in move more {
+            if change is .Some(t) {
+                let turned = o.mesh.transformed(t)
+                o.mesh = move turned
+            }
+            if spec.filament > 0 { o.tool = spec.filament - 1 }
+            for kv in spec.settings { o.settings.push((kv.0.clone(), kv.1.clone())) }
+            if spec.copies == 0 || spec.copies > MAX_PLATE_OBJECTS || objects.len() > MAX_PLATE_OBJECTS - spec.copies {
+                fail makoslicer.Stop { why: "Total object copies across the plate cannot exceed 200." }
+            }
+            for _ in 1..spec.copies { objects.push(o.clone()) }
+            objects.push(move o)
+        }
+    }
+    model.Scene { objects }
+}
+
+/// Builds and arranges a `model.Scene` for `plate` on the bed of `s`.
+priv fn scene_from_plate(plate: PlateSpec, s: conf.Settings, mut notes: Vec<str>) -> model.Scene needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let scene = objects_from_plate(plate)?
+    if !makoslicer.place(mut scene, s) {
+        if scene.objects.len() > 1 || plate.objects.len() > 1 {
+            fail makoslicer.Stop { why: "the models do not fit beside each other on the bed. Print fewer at a time, or make them smaller" }
+        }
+        notes.push("The models do not fit beside each other on the bed; they stay where the file puts them.")
+    }
+    scene
+}
+
+priv fn key_of_plate(plate: PlateSpec, s: conf.Settings) -> CacheKey needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let items: Vec<CacheItem> = []
+    for spec in plate.objects {
+        let settings: Vec<(str, str)> = [(kv.0.clone(), kv.1.clone()) for kv in spec.settings]
+        items.push(CacheItem {
+            file: stamp_of(spec.path)?,
+            copies: spec.copies,
+            scale_bits: spec.scale.to_bits(),
+            rotate: spec.rotate.clone(),
+            filament: spec.filament,
+            settings,
+        })
+    }
+    CacheKey { items, bed_x_um: conf.um(s.bed_size_x), bed_y_um: conf.um(s.bed_size_y) }
 }
 
 priv fn find_entry(entries: [CacheEntry], key: CacheKey) -> Option<u64> {
@@ -71,12 +230,11 @@ priv fn drop_oldest(mut cache: SessionCache) {
     cache.entries = move kept
 }
 
-/// The place in `cache.entries` of the session for these options, made when there is none. Notes
-/// about the placing go to `notes`, as for a first run. A bad option fails before any file is read.
-priv fn cache_slot(mut cache: SessionCache, a: SliceArgs, s: conf.Settings, mut notes: Vec<str>) -> u64 needs { std.sys.Fs } fails { makoslicer.Stop } {
-    let _ = transform_from(a)?
-    let _ = check_copies(a)?
-    let key = key_of(a, s)?
+/// The place in `cache.entries` of the session for `plate`, made when there is none. Notes
+/// about the placing go to `notes`, as for a first run. A bad spec fails before any file is read.
+priv fn cache_slot_plate(mut cache: SessionCache, plate: PlateSpec, s: conf.Settings, mut notes: Vec<str>) -> u64 needs { std.sys.Fs } fails { makoslicer.Stop } {
+    validate_plate(plate, s)?
+    let key = key_of_plate(plate, s)?
     if find_entry(cache.entries, key) is .Some(idx) {
         cache.hits += 1
         for n in cache.entries[idx].place_notes { notes.push(n.clone()) }
@@ -85,9 +243,16 @@ priv fn cache_slot(mut cache: SessionCache, a: SliceArgs, s: conf.Settings, mut 
     }
     cache.misses += 1
     let place_notes: Vec<str> = []
-    let scene = scene_from(a, s, mut place_notes)?
+    let scene = scene_from_plate(plate, s, mut place_notes)?
     for n in place_notes { notes.push(n.clone()) }
     if cache.entries.len() >= MAX_CACHE { drop_oldest(mut cache) }
     cache.entries.push(CacheEntry { key: move key, session: engine.Session.new(move scene), place_notes: move place_notes })
     cache.entries.len() - 1
+}
+
+/// The place in `cache.entries` of the session for these options, made when there is none. Notes
+/// about the placing go to `notes`, as for a first run. A bad option fails before any file is read.
+priv fn cache_slot(mut cache: SessionCache, a: SliceArgs, s: conf.Settings, mut notes: Vec<str>) -> u64 needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let plate = plate_from_slice_args(a)?
+    cache_slot_plate(mut cache, plate, s, mut notes)?
 }

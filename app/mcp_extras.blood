@@ -61,12 +61,12 @@ priv fn mcp_policy_from(raw_dirs: [str], read_only: bool) -> McpPolicy needs { s
 
 /// Returns true for MCP tools that always write files to disk.
 priv fn is_write_only_tool(name: str) -> bool {
-    name == "slice" || name == "calibrate" || name == "convert_model"
+    name == "slice" || name == "calibrate" || name == "convert_model" || name == "save_profile"
 }
 
 /// Number of tools exposed by `tools/list` under the given read-only setting.
 priv fn tool_count_for(read_only: bool) -> u64 {
-    if read_only { 7 } else { 10 }
+    if read_only { 8 } else { 12 }
 }
 
 /// Removes trailing `/` characters unless the path is root `"/"`.

@@ -226,3 +226,228 @@ test "session cache recovers cleanly after a refused slice" {
         }
     }
 }
+
+test "cache_slot_plate hits on identical multi-object plate and misses on per-object changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_cache_plate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pa = write_box_stl(dir, "a.stl", 10.0, 10.0, 10.0)?
+        let pb = write_box_stl(dir, "b.stl", 12.0, 12.0, 12.0)?
+        let s = conf.Settings.default()
+        let cache = session_cache_new()
+        let notes: Vec<str> = []
+
+        let base = PlateSpec {
+            objects: [
+                ObjectSpec { path: pa.clone(), copies: 1, rotate: "", scale: 1.0, filament: 1, settings: [("wall_loops", "3")] },
+                ObjectSpec { path: pb.clone(), copies: 1, rotate: "0,0,90", scale: 1.5, filament: 2, settings: [("sparse_infill_density", "25%")] },
+            ],
+            explicit_objects: true,
+        }
+        let _ = cache_slot_plate(mut cache, base, s, mut notes)?
+        assert cache.misses == 1 && cache.hits == 0
+
+        // Identical multi-object PlateSpec hits.
+        let again = PlateSpec {
+            objects: [
+                ObjectSpec { path: pa.clone(), copies: 1, rotate: "", scale: 1.0, filament: 1, settings: [("wall_loops", "3")] },
+                ObjectSpec { path: pb.clone(), copies: 1, rotate: "0,0,90", scale: 1.5, filament: 2, settings: [("sparse_infill_density", "25%")] },
+            ],
+            explicit_objects: true,
+        }
+        let _ = cache_slot_plate(mut cache, again, s, mut notes)?
+        assert cache.misses == 1 && cache.hits == 1
+
+        // Changing per-object filament misses.
+        let diff_fil = PlateSpec {
+            objects: [
+                ObjectSpec { path: pa.clone(), copies: 1, rotate: "", scale: 1.0, filament: 3, settings: [("wall_loops", "3")] },
+                ObjectSpec { path: pb.clone(), copies: 1, rotate: "0,0,90", scale: 1.5, filament: 2, settings: [("sparse_infill_density", "25%")] },
+            ],
+            explicit_objects: true,
+        }
+        let _ = cache_slot_plate(mut cache, diff_fil, s, mut notes)?
+        assert cache.misses == 2 && cache.hits == 1
+
+        // Changing per-object settings misses.
+        let diff_settings = PlateSpec {
+            objects: [
+                ObjectSpec { path: pa.clone(), copies: 1, rotate: "", scale: 1.0, filament: 1, settings: [("wall_loops", "4")] },
+                ObjectSpec { path: pb.clone(), copies: 1, rotate: "0,0,90", scale: 1.5, filament: 2, settings: [("sparse_infill_density", "25%")] },
+            ],
+            explicit_objects: true,
+        }
+        let _ = cache_slot_plate(mut cache, diff_settings, s, mut notes)?
+        assert cache.misses == 3 && cache.hits == 1
+
+        // Changing per-object rotate misses.
+        let diff_rotate = PlateSpec {
+            objects: [
+                ObjectSpec { path: pa.clone(), copies: 1, rotate: "0,0,45", scale: 1.0, filament: 1, settings: [("wall_loops", "3")] },
+                ObjectSpec { path: pb.clone(), copies: 1, rotate: "0,0,90", scale: 1.5, filament: 2, settings: [("sparse_infill_density", "25%")] },
+            ],
+            explicit_objects: true,
+        }
+        let _ = cache_slot_plate(mut cache, diff_rotate, s, mut notes)?
+        assert cache.misses == 4 && cache.hits == 1
+
+        // Changing per-object scale misses.
+        let diff_scale = PlateSpec {
+            objects: [
+                ObjectSpec { path: pa.clone(), copies: 1, rotate: "", scale: 2.0, filament: 1, settings: [("wall_loops", "3")] },
+                ObjectSpec { path: pb.clone(), copies: 1, rotate: "0,0,90", scale: 1.5, filament: 2, settings: [("sparse_infill_density", "25%")] },
+            ],
+            explicit_objects: true,
+        }
+        let _ = cache_slot_plate(mut cache, diff_scale, s, mut notes)?
+        assert cache.misses == 5 && cache.hits == 1
+
+        // Changing per-object copies misses.
+        let diff_copies = PlateSpec {
+            objects: [
+                ObjectSpec { path: pa.clone(), copies: 2, rotate: "", scale: 1.0, filament: 1, settings: [("wall_loops", "3")] },
+                ObjectSpec { path: pb.clone(), copies: 1, rotate: "0,0,90", scale: 1.5, filament: 2, settings: [("sparse_infill_density", "25%")] },
+            ],
+            explicit_objects: true,
+        }
+        let _ = cache_slot_plate(mut cache, diff_copies, s, mut notes)?
+        assert cache.misses == 6 && cache.hits == 1
+    }
+}
+
+test "objects_from_plate sets tool and settings and ensure_plate_filaments expands filaments" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_cache_obj")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pa = write_box_stl(dir, "a.stl", 10.0, 10.0, 10.0)?
+        let pb = write_box_stl(dir, "b.stl", 10.0, 10.0, 10.0)?
+
+        let plate = PlateSpec {
+            objects: [
+                ObjectSpec { path: pa, copies: 1, filament: 2, settings: [("sparse_infill_density", "40%"), ("wall_loops", "3")] },
+                ObjectSpec { path: pb, copies: 2, filament: 4, settings: [("layer_height", "0.2")] },
+            ],
+            explicit_objects: true,
+        }
+        let scene = objects_from_plate(plate)?
+        assert scene.objects.len() == 3
+        assert scene.objects[0].tool == 1
+        assert scene.objects[0].settings.len() == 2
+        assert scene.objects[0].settings[0].0 == "sparse_infill_density"
+        assert scene.objects[0].settings[0].1 == "40%"
+        assert scene.objects[0].settings[1].0 == "wall_loops"
+        assert scene.objects[0].settings[1].1 == "3"
+        assert scene.objects[1].tool == 3 && scene.objects[2].tool == 3
+        assert scene.objects[1].settings.len() == 1 && scene.objects[2].settings.len() == 1
+
+        let s = conf.Settings.default()
+        assert s.filaments.len() == 1
+        s.filaments[0].filament_type = "PETG"
+        ensure_plate_filaments(mut s, plate)
+        assert s.filaments.len() == 4
+        assert s.filaments[1].filament_type == "PETG"
+        assert s.filaments[3].filament_type == "PETG"
+    }
+}
+
+test "validate_plate rejects bad settings and copy totals over 200 before reading files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_cache_val")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let missing1 = dir.join("missing1.stl")?
+        let missing2 = dir.join("missing2.stl")?
+        let base = conf.Settings.default()
+        let cache = session_cache_new()
+        let notes: Vec<str> = []
+
+        // Unknown setting key fails before file read.
+        let bad_key = PlateSpec {
+            objects: [ObjectSpec { path: missing1.clone(), settings: [("no_such_key", "1")] }],
+            explicit_objects: true,
+        }
+        let r1 = try cache_slot_plate(mut cache, bad_key, base, mut notes)
+        assert r1.is_err()
+        if r1.err() is .Some(e) { assert e.why.contains("no_such_key") }
+
+        // Out-of-range setting value fails before file read.
+        let bad_val = PlateSpec {
+            objects: [ObjectSpec { path: missing1.clone(), settings: [("layer_height", "99.0")] }],
+            explicit_objects: true,
+        }
+        let r2 = try cache_slot_plate(mut cache, bad_val, base, mut notes)
+        assert r2.is_err()
+        if r2.err() is .Some(e) { assert e.why.contains("layer_height") }
+
+        // Total copies across multiple objects > 200 fails before file read.
+        let too_many_copies = PlateSpec {
+            objects: [
+                ObjectSpec { path: missing1.clone(), copies: 101 },
+                ObjectSpec { path: missing2.clone(), copies: 100 },
+            ],
+            explicit_objects: true,
+        }
+        let r3 = try cache_slot_plate(mut cache, too_many_copies, base, mut notes)
+        assert r3.is_err()
+        if r3.err() is .Some(e) { assert e.why.contains("200") }
+
+        // Filament > 16 fails before file read.
+        let bad_fil = PlateSpec {
+            objects: [ObjectSpec { path: missing1.clone(), filament: 17 }],
+            explicit_objects: true,
+        }
+        let r4 = try cache_slot_plate(mut cache, bad_fil, base, mut notes)
+        assert r4.is_err()
+        if r4.err() is .Some(e) { assert e.why.contains("filament") }
+
+        // Empty plate fails before file read.
+        let empty = PlateSpec { objects: [], explicit_objects: true }
+        let r5 = try cache_slot_plate(mut cache, empty, base, mut notes)
+        assert r5.is_err()
+
+        // Invalid rotate fails before file read.
+        let bad_rot = PlateSpec {
+            objects: [ObjectSpec { path: missing1, rotate: "10,20" }],
+            explicit_objects: true,
+        }
+        let r6 = try cache_slot_plate(mut cache, bad_rot, base, mut notes)
+        assert r6.is_err()
+
+        assert cache.misses == 0 && cache.hits == 0 && cache.entries.len() == 0
+    }
+}
+
+test "slicing multi-object plate with two filaments and per-object infill produces valid dual-tool G-code" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_cache_dual")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let p1 = write_box_stl(dir, "part1.stl", 15.0, 15.0, 6.0)?
+            let p2 = write_box_stl(dir, "part2.stl", 15.0, 15.0, 6.0)?
+
+            let plate = PlateSpec {
+                objects: [
+                    ObjectSpec { path: p1, copies: 1, filament: 1, settings: [("sparse_infill_density", "10%")] },
+                    ObjectSpec { path: p2, copies: 1, filament: 2, settings: [("sparse_infill_density", "60%")] },
+                ],
+                explicit_objects: true,
+            }
+
+            let s = conf.Settings.default()
+            ensure_plate_filaments(mut s, plate)
+            let cache = session_cache_new()
+            let notes: Vec<str> = []
+            let slot = cache_slot_plate(mut cache, plate, s, mut notes)?
+            let made = cache.entries[slot].session.slice(s, true)?
+            assert made.out.stats.layers == 30
+            assert made.out.stats.filament_g.len() == 2
+            assert made.out.stats.filament_g[0] > 0.0
+            assert made.out.stats.filament_g[1] > 0.0
+            // Part 2 has higher infill density (60% vs 10%) so it extrudes more filament.
+            assert made.out.stats.filament_g[1] > made.out.stats.filament_g[0]
+
+            let rev = makoslicer.review(made.out.text, (s.bed_size_x, s.bed_size_y, s.printable_height))
+            assert rev.problems.is_empty()
+            assert rev.tools.contains(0) && rev.tools.contains(1)
+        }
+    }
+}

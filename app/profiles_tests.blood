@@ -1,0 +1,265 @@
+/// Unit tests for profile directory validation, recursive `inherits` resolution, sandbox security,
+/// and `effective_settings_json`.
+namespace makoslicer
+
+/// Writes a UTF-8 profile JSON file into `dir` under `name` and returns its resolved path.
+priv fn write_profile_file(dir: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+    std.sys.Fs.resolve(path)?
+}
+
+test "apply_profile_chain resolves 3-level inheritance across own dir and profile_dirs" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_prof_chain")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let own_dir = root.join("own")?
+        let lib_dir = root.join("lib")?
+        std.sys.Fs.make_dir_all(own_dir)?
+        std.sys.Fs.make_dir_all(lib_dir)?
+
+        let gp = write_profile_file(lib_dir, "grandparent.json", "{\"name\":\"GP\",\"layer_height\":\"0.28\",\"wall_loops\":\"4\",\"sparse_infill_density\":\"40%\",\"unknown_gp\":\"x\"}")?
+        let par = write_profile_file(own_dir, "parent.json", "{\"name\":\"P\",\"inherits\":\"grandparent\",\"layer_height\":\"0.24\",\"wall_loops\":\"3\"}")?
+        let child = write_profile_file(own_dir, "child.json", "{\"name\":\"C\",\"inherits\":\"parent\",\"layer_height\":\"0.16\"}")?
+
+        let policy = mcp_policy_open()
+        let checked_dirs = check_profile_dirs([lib_dir.clone(), lib_dir.clone()], policy, false)?
+        assert checked_dirs.len() == 1
+
+        let s = conf.Settings.default()
+        let notes: Vec<str> = []
+        let ignored: Vec<str> = []
+        let outcome = profile_outcome_new()
+        apply_profile_chain(mut s, child, checked_dirs, policy, mut notes, mut ignored, mut outcome)?
+
+        assert (s.get("layer_height") ?? "") == "0.16"
+        assert (s.get("wall_loops") ?? "") == "3"
+        assert (s.get("sparse_infill_density") ?? "") == "40%"
+        assert outcome.missing.is_empty()
+        assert outcome.resolved.len() == 3
+        assert outcome.resolved[0] == gp
+        assert outcome.resolved[1] == par
+        assert outcome.resolved[2] == child
+        assert ignored.len() == 1 && ignored[0] == "unknown_gp"
+        assert notes.len() == 1
+    }
+}
+
+test "find_parent_profile prefers exact filename and falls back to sorted name match" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_prof_match")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("profiles")?
+        std.sys.Fs.make_dir_all(dir)?
+
+        let exact = write_profile_file(dir, "Base.json", "{\"name\":\"Other\",\"layer_height\":\"0.12\"}")?
+        let by_name_b = write_profile_file(dir, "b_named.json", "{\"name\":\"Base\",\"layer_height\":\"0.32\"}")?
+        let policy = mcp_policy_open()
+
+        let hit_exact = find_parent_profile("Base", [dir.clone()], policy)
+        assert hit_exact is .Some(p) && p == exact
+
+        // With two name matches and no exact filename match, sorted filename order picks a_named.json.
+        let by_name_a = write_profile_file(dir, "a_named.json", "{\"name\":\"SharedParent\",\"layer_height\":\"0.18\"}")?
+        let _ = write_profile_file(dir, "z_named.json", "{\"name\":\"SharedParent\",\"layer_height\":\"0.30\"}")?
+        let hit_sorted = find_parent_profile("SharedParent", [dir.clone()], policy)
+        assert hit_sorted is .Some(p) && p == by_name_a
+
+        // Confirm b_named is still discoverable by its own unique name.
+        let by_name_unique = write_profile_file(dir, "c_unique.JSON", "{\"name\":\"UpperExt\",\"wall_loops\":\"5\"}")?
+        let hit_upper = find_parent_profile("UpperExt", [dir], policy)
+        assert hit_upper is .Some(p) && p == by_name_unique
+        assert by_name_b.ends_with("b_named.json")
+    }
+}
+
+test "apply_profile_chain rejects direct and self inheritance cycles" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_prof_cyc")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("p")?
+        std.sys.Fs.make_dir_all(dir)?
+
+        let self_p = write_profile_file(dir, "self.json", "{\"name\":\"self\",\"inherits\":\"self\"}")?
+        let a_p = write_profile_file(dir, "a.json", "{\"name\":\"a\",\"inherits\":\"b\"}")?
+        let _ = write_profile_file(dir, "b.json", "{\"name\":\"b\",\"inherits\":\"a\"}")?
+
+        let policy = mcp_policy_open()
+        let s1 = conf.Settings.default()
+        let n1: Vec<str> = []
+        let i1: Vec<str> = []
+        let o1 = profile_outcome_new()
+        let r1 = try apply_profile_chain(mut s1, self_p, [], policy, mut n1, mut i1, mut o1)
+        assert r1 is .Err(Stop { why }) && why.contains("cycle")
+
+        let s2 = conf.Settings.default()
+        let n2: Vec<str> = []
+        let i2: Vec<str> = []
+        let o2 = profile_outcome_new()
+        let r2 = try apply_profile_chain(mut s2, a_p, [], policy, mut n2, mut i2, mut o2)
+        assert r2 is .Err(Stop { why }) && why.contains("cycle")
+    }
+}
+
+test "apply_profile_chain rejects inheritance chains deeper than MAX_INHERIT_DEPTH" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_prof_deep")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("deep")?
+        std.sys.Fs.make_dir_all(dir)?
+
+        // Create 18 profiles: p17 (root) <- p16 <- ... <- p0 (child), requiring 17 hops (> 16).
+        let _ = write_profile_file(dir, "p17.json", "{\"name\":\"p17\",\"layer_height\":\"0.28\"}")?
+        for idx in 0..17 {
+            let parent = idx + 1
+            let _ = write_profile_file(dir, "p$idx.json", "{\"name\":\"p$idx\",\"inherits\":\"p$parent\"}")?
+        }
+
+        let start = std.path.join(dir, "p0.json")
+        let s = conf.Settings.default()
+        let notes: Vec<str> = []
+        let ignored: Vec<str> = []
+        let outcome = profile_outcome_new()
+        let res = try apply_profile_chain(mut s, start, [], mcp_policy_open(), mut notes, mut ignored, mut outcome)
+        assert res is .Err(Stop { why }) && why.contains("depth")
+    }
+}
+
+test "apply_profile_chain records missing parent while applying child settings" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_prof_miss")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("m")?
+        std.sys.Fs.make_dir_all(dir)?
+
+        let child = write_profile_file(dir, "child.json", "{\"name\":\"Child\",\"inherits\":\"nonexistent\",\"wall_loops\":\"6\"}")?
+        let s = conf.Settings.default()
+        let notes: Vec<str> = []
+        let ignored: Vec<str> = []
+        let outcome = profile_outcome_new()
+        apply_profile_chain(mut s, child, [], mcp_policy_open(), mut notes, mut ignored, mut outcome)?
+
+        assert (s.get("wall_loops") ?? "") == "6"
+        assert outcome.missing.len() == 1 && outcome.missing[0] == "nonexistent"
+        assert outcome.resolved.len() == 1 && outcome.resolved[0] == child
+        assert notes.len() == 1 && notes[0].contains("nonexistent")
+    }
+}
+
+test "profile sandbox blocks outside profile_dirs, escaping symlinks, and traversal inherits" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_prof_sbx")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let allow_dir = root.join("allow")?
+        let outside_dir = root.join("outside")?
+        std.sys.Fs.make_dir_all(allow_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        let secret = write_profile_file(outside_dir, "secret.json", "{\"name\":\"secret\",\"wall_loops\":\"9\"}")?
+        let policy = mcp_policy_from([allow_dir.clone()], false)?
+
+        // Explicit profile_dir outside allow_dir fails immediately.
+        let bad_dir = try check_profile_dirs([outside_dir.clone()], policy, false)
+        assert bad_dir is .Err(Stop { why }) && why.contains("outside the allowed")
+
+        // Symlink inside allow_dir pointing to outside_dir/secret.json must never be read.
+        let sym_link = std.path.join(allow_dir, "secret.json")
+        std.sys.Fs.symlink(secret, sym_link)?
+        let child_sym = write_profile_file(allow_dir, "child_sym.json", "{\"name\":\"ChildSym\",\"inherits\":\"secret\",\"layer_height\":\"0.16\"}")?
+        let s1 = conf.Settings.default()
+        let n1: Vec<str> = []
+        let i1: Vec<str> = []
+        let o1 = profile_outcome_new()
+        apply_profile_chain(mut s1, child_sym, [], policy, mut n1, mut i1, mut o1)?
+        assert (s1.get("layer_height") ?? "") == "0.16"
+        assert (s1.get("wall_loops") ?? "") == "2"
+        assert o1.missing.len() == 1 && o1.missing[0] == "secret"
+
+        // Path traversal in inherits must never read outside_dir/secret.json.
+        let child_trav = write_profile_file(allow_dir, "child_trav.json", "{\"name\":\"ChildTrav\",\"inherits\":\"../outside/secret\",\"layer_height\":\"0.12\"}")?
+        let s2 = conf.Settings.default()
+        let n2: Vec<str> = []
+        let i2: Vec<str> = []
+        let o2 = profile_outcome_new()
+        apply_profile_chain(mut s2, child_trav, [], policy, mut n2, mut i2, mut o2)?
+        assert (s2.get("layer_height") ?? "") == "0.12"
+        assert (s2.get("wall_loops") ?? "") == "2"
+        assert o2.missing.len() == 1 && o2.missing[0] == "../outside/secret"
+    }
+}
+
+test "effective_settings_json emits diffs, full 177-key map, and multi-extruder arrays" {
+    let def = conf.Settings.default()
+    assert effective_settings_json(def, true) == "{}"
+
+    let full_json = effective_settings_json(def, false)
+    let full_val = std.json.Value.parse_bytes(std.bytes.of_str(full_json))?
+    let .Object { keys: full_keys, .. } = full_val else {
+        assert false
+        return
+    }
+    assert full_keys.len() == 177
+
+    let mod_s = conf.Settings.default()
+    mod_s.set("layer_height", "0.16")?
+    mod_s.set("wall_loops", "4")?
+    let diff_json = effective_settings_json(mod_s, true)
+    assert diff_json == "{\"layer_height\":\"0.16\",\"wall_loops\":\"4\"}"
+
+    // Multi-extruder modified filament key emits JSON array while unmodified filament keys are omitted.
+    let multi = conf.Settings.default()
+    multi.filaments.push(conf.Filament {})
+    multi.set("nozzle_temperature[0]", "210")?
+    multi.set("nozzle_temperature[1]", "235")?
+    let multi_json = effective_settings_json(multi, true)
+    assert multi_json == "{\"nozzle_temperature\":[\"210\",\"235\"]}"
+}
+
+test "shared inherited parent across multiple profiles is applied once without clobbering earlier child" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_prof_shared")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.join("base.json")?
+        let p1 = dir.join("p1.json")?
+        let p2 = dir.join("p2.json")?
+        std.sys.Fs.write(base, std.bytes.of_str("{\"name\":\"base\",\"wall_loops\":\"2\",\"layer_height\":\"0.20\"}"))?
+        std.sys.Fs.write(p1, std.bytes.of_str("{\"name\":\"p1\",\"inherits\":\"base\",\"wall_loops\":\"4\"}"))?
+        std.sys.Fs.write(p2, std.bytes.of_str("{\"name\":\"p2\",\"inherits\":\"base\",\"layer_height\":\"0.16\"}"))?
+
+        let s = conf.Settings.default()
+        let notes: Vec<str> = []
+        let ignored: Vec<str> = []
+        let out = profile_outcome_new()
+        let policy = mcp_policy_open()
+        apply_profile_chain(mut s, p1, [], policy, mut notes, mut ignored, mut out)?
+        apply_profile_chain(mut s, p2, [], policy, mut notes, mut ignored, mut out)?
+        assert s.wall_loops == 4
+        assert s.layer_height == 0.16
+        assert out.resolved.len() == 3
+        assert out.missing.is_empty()
+    }
+}
+
+test "exact 16-hop inheritance chain succeeds at MAX_INHERIT_DEPTH boundary" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_prof_exact16")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // 17 files = 16 parent hops (depth 0..=16), which must succeed.
+        let p0 = dir.join("h0.json")?
+        std.sys.Fs.write(p0, std.bytes.of_str("{\"name\":\"h0\",\"wall_loops\":\"3\"}"))?
+        for i in 1u64..=16u64 {
+            let pi = dir.join("h$i.json")?
+            let prev = i - 1
+            std.sys.Fs.write(pi, std.bytes.of_str("{\"name\":\"h$i\",\"inherits\":\"h$prev\"}"))?
+        }
+        let leaf = dir.join("h16.json")?
+        let s = conf.Settings.default()
+        let notes: Vec<str> = []
+        let ignored: Vec<str> = []
+        let out = profile_outcome_new()
+        apply_profile_chain(mut s, leaf, [], mcp_policy_open(), mut notes, mut ignored, mut out)?
+        assert s.wall_loops == 3
+        assert out.resolved.len() == 17
+        assert out.missing.is_empty()
+    }
+}

@@ -58,7 +58,7 @@ blood build makoslicer.main --release -o makoslicer
 ./makoslicer check model.gcode                              # look a G-code file over for mistakes
 ```
 
-Nothing is opened and nothing is asked; a failure ends with a sentence on standard error and a non-zero exit code. `--variant` and `--material` apply built-in process and filament presets, `-p` reads OrcaSlicer's JSON profiles too (and reports unsupported keys), and `--json` works across `slice`, `analyze`, `orient`, `preview`, `info`, `check`, `settings`, `convert` and `calibrate`.
+Nothing is opened and nothing is asked; a failure ends with a sentence on standard error and a non-zero exit code. `--variant` and `--material` apply built-in process and filament presets, `-p` reads OrcaSlicer's JSON profiles too (resolving `inherits` chains with `--profile-dir` and reporting unsupported keys), `--thumbnail` embeds a 300×300 PNG preview in G-code headers, and `--json` works across `slice`, `analyze`, `orient`, `preview`, `info`, `check`, `settings`, `convert` and `calibrate`.
 
 **[Headless guide](docs/HEADLESS.md)**: every command and option, JSON fields, profiles, recipes for scripts and pipelines.
 
@@ -70,7 +70,7 @@ Nothing is opened and nothing is asked; a failure ends with a sentence on standa
 claude mcp add makoslicer -- /full/path/to/makoslicer mcp
 ```
 
-Then ask, for example, "How long would bracket.stl take at 0.2 and 0.28 mm layers, with and without supports?" The assistant gets ten tools (`slice`, `compare_settings`, `list_settings`, `model_info`, `check_gcode`, `calibrate`, `convert_model`, `analyze_printability`, `find_orientation`, `render_preview`), five workflow prompts, four `makoslicer://` JSON resources (`presets`, `variants`, `materials`, `settings`), and `notifications/progress` updates over stdio. Pass `--allow-dir DIR` and `--read-only` to sandbox filesystem access (exposing 7 read-only tools), or `--http HOST:PORT` (`--token` / `MAKOSLICER_MCP_TOKEN`) to serve Streamable HTTP with `GET /health` and `POST /mcp`. It never talks to a printer, and it replaces a file only when told to.
+Then ask, for example, "How long would bracket.stl take at 0.2 and 0.28 mm layers, with and without supports?" The assistant gets twelve tools (`slice`, `compare_settings`, `list_settings`, `model_info`, `check_gcode`, `calibrate`, `convert_model`, `analyze_printability`, `find_orientation`, `render_preview`, `inspect_profile`, `save_profile`), five workflow prompts, four `makoslicer://` JSON resources (`presets`, `variants`, `materials`, `settings`), and `notifications/progress` updates over stdio. Pass `--allow-dir DIR` and `--read-only` to sandbox filesystem access (exposing 8 read-only tools), or `--http HOST:PORT` (`--token` / `MAKOSLICER_MCP_TOKEN`) to serve Streamable HTTP with `GET /health` and `POST /mcp`. It never talks to a printer, and it replaces a file only when told to.
 
 For agent integrations, see [skills/makoslicer/SKILL.md](skills/makoslicer/SKILL.md), [server.json](server.json), and [examples/agent_workflow.py](examples/agent_workflow.py).
 
