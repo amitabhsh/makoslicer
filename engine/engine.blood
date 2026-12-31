@@ -45,6 +45,10 @@ pub struct engine.Session {
     pub steps: Vec<calib.Step>
     /// Objects whose mesh had to be repaired.
     priv repaired: Vec<str>
+    /// Open edge count per object before repair, in `scene.objects` order.
+    priv orig_open_edges: Vec<u64>
+    /// Cached stage readiness: 0 = none, 3 = cut+walls+surfaces from analyze, 4 = full slice.
+    priv ready: u8 = 0
     /// The settings of the last run, as key and value.
     priv last: Vec<(str, str)>
     priv slabs: Vec<path.Slab>
@@ -57,13 +61,15 @@ pub struct engine.Session {
 
 pub fn engine.Session.new(move scene: model.Scene) -> engine.Session {
     let repaired: Vec<str> = []
+    let orig_open_edges: Vec<u64> = []
     for o in mut scene.objects {
+        orig_open_edges.push(if o.mesh.is_sound() { 0 } else { o.mesh.open_edges() })
         if o.mesh.is_sound() { continue }
         let fixed = o.mesh.repaired()
         o.mesh = move fixed
         repaired.push(o.name.clone())
     }
-    engine.Session { scene, steps: [], repaired, last: [], slabs: [], bodies: [], plate: [], supports: [], no_skirt: false }
+    engine.Session { scene, steps: [], repaired, orig_open_edges, ready: 0, last: [], slabs: [], bodies: [], plate: [], supports: [], no_skirt: false }
 }
 
 /// Every setting as key and value, for finding what changed.
@@ -117,8 +123,13 @@ pub fn engine.Session.slice(mut e: engine.Session, asked: conf.Settings, keep: b
     let now = snapshot(s)
     let dirty = changes(e.last, now)
     let from: engine.Stage = dirty.from ?? .Write
+    if e.ready == 3 {
+        if from > engine.Stage.Infill { from = .Infill }
+        dirty.support = true
+    }
     // A run that is refused half way leaves stages that belong to no settings.
     e.last.clear()
+    e.ready = 0
 
     let t = std.perf.now_ns()
     if from is .Cut {
@@ -177,6 +188,7 @@ pub fn engine.Session.slice(mut e: engine.Session, asked: conf.Settings, keep: b
     let warnings = engine.concerns(e, s)
     for m in move moved { warnings.push(move m) }
     e.last = if keep { move now } else { [] }
+    e.ready = if keep { 4 } else { 0 }
     engine.Sliced { plan: move plan, out: move out, ms, reused: move reused, warnings: move warnings }
 }
 

@@ -22,6 +22,11 @@ priv fn contact_areas(outlines: [geom.Polys], slabs: [path.Slab], s: conf.Settin
 }
 
 /// The part of `here` that is too flat to print on `below`.
+pub fn support.overhang_area(here: geom.Polys, below: geom.Polys, height: i64, s: conf.Settings) -> geom.Polys {
+    overhang(here, below, height, s)
+}
+
+/// The part of `here` that is too flat to print on `below`.
 priv fn overhang(here: geom.Polys, below: geom.Polys, height: i64, s: conf.Settings) -> geom.Polys {
     if here.is_empty() || here == below { return geom.Polys.none() }
     let angle = std.num.clamp(s.support_threshold_angle, 1.0, 90.0) * 0.017453292519943295
