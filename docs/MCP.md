@@ -9,7 +9,7 @@ Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.
 - [What it does and doesn't do](#what-it-does-and-doesnt-do)
 - [Setup](#setup)
 - [Check it by hand](#check-it-by-hand)
-- [The ten tools](#the-ten-tools)
+- [The twelve tools](#the-twelve-tools)
 - [Prompts](#prompts)
 - [Resources](#resources)
 - [Progress notifications](#progress-notifications)
@@ -26,7 +26,7 @@ Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.
 
 ## What it does and doesn't do
 
-It gives the assistant ten tools:
+It gives the assistant twelve tools:
 
 | Tool | What it does | Writes a file? |
 |---|---|---|
@@ -35,11 +35,13 @@ It gives the assistant ten tools:
 | `find_orientation` | evaluate and rank build-plate orientations by geometry and optional slicing | no |
 | `render_preview` | render sliced toolpaths as an inline PNG image or a `.png` / `.svg` file with role legend | optional (`output`) |
 | `list_settings` | find settings, printer presets, process variants and materials | no |
-| `compare_settings` | time, filament, cost and role breakdown for up to 100 variants | no |
-| `slice` | make a G-code file | yes |
+| `compare_settings` | time, filament, cost and role breakdown for up to 100 variants with sorting and budgets | no |
+| `slice` | make a G-code file (with optional embedded PNG thumbnail) | yes |
 | `check_gcode` | look for mistakes in a G-code file from any slicer | no |
-| `calibrate` | make a G-code test print (temperature, flow, pressure advance, max flow, retraction, tolerance) | yes |
+| `calibrate` | make a G-code test print (temperature, flow, pressure advance, max flow, retraction, tolerance) with optional PNG thumbnail | yes |
 | `convert_model` | combine, transform, optionally repair and save models as one STL or 3MF file | yes |
+| `inspect_profile` | resolve `preset`, `variant`, `material`, `profiles` (`inherits` + `profile_dirs`), and `settings` without writing files | no |
+| `save_profile` | resolve settings/profiles and atomically write a combined `.json` profile | yes |
 
 It does not:
 
@@ -158,7 +160,7 @@ Two replies come back. The notification gets none. Then the input ends and the s
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"objects\":[{\"file\":\"cube20.stl\",\"name\":\"cube20\",\"size_mm\":[20.00,20.00,20.00],\"volume_cm3\":8.00,\"triangles\":12,\"closed\":true,\"open_edges\":0}]}"}],"structuredContent":{"objects":[{"file":"cube20.stl","name":"cube20","size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles\":12,\"closed\":true,\"open_edges\":0}]},"isError":false}}
 ```
 
-## The ten tools
+## The twelve tools
 
 A call is a `tools/call` request:
 
@@ -217,43 +219,58 @@ With no arguments you get the categories, printer presets, process variants and 
 {"settings":[{"key":"support_threshold_angle","type":"number","unit":"°","category":"Support","label":"Support angle","help":"Surfaces flatter than this angle from level get support, in degrees.","default":"30","min":0.0000,"max":90.0000,"step":1.0000,"choices":[]},{"key":"tree_support_branch_angle",…}],"total":2}
 ```
 
-### Arguments shared by compare_settings and slice
+### Arguments shared by compare_settings, slice, analyze_printability and render_preview
 
 | Argument | Type | Meaning and limits |
 |---|---|---|
-| `models` | list of paths, required | `.stl`, `.3mf`, `.obj`. Several are arranged on one bed |
+| `models` | list of paths | `.stl`, `.3mf`, `.obj`. Several are arranged on one bed (mutually exclusive with `objects`) |
+| `objects` | list of 1 to 200 objects | per-object plate specification (`[{path, copies?, rotate?, scale?, filament?, settings?}]`); mutually exclusive with `models` |
 | `preset` | text | a printer name from `list_settings` |
 | `variant` | text | a process variant from `list_settings` (`0.12 Fine`, `0.20 Standard`, `0.28 Draft`) |
 | `material` | text | a material preset from `list_settings` (`PLA`, `PETG`, `ABS`, `ASA`, `TPU`) |
-| `profiles` | list of paths | `.json` profiles, MakoSlicer's or OrcaSlicer's. Unsupported setting names are returned in `ignored_settings` |
-| `scale` | number | above 0, up to 1000. Default 1 |
-| `rotate` | list of 3 numbers | degrees about X, Y, Z |
-| `copies` | whole number | 1 to 200 of each model. Default 1 |
+| `profiles` | list of paths | `.json` profiles, MakoSlicer's or OrcaSlicer's. Unsupported setting names are returned in `ignored_settings`; resolved chains are returned in `resolved_profiles` |
+| `profile_dirs` | list of paths | directories searched for `inherits` parent profiles (also accepted by `calibrate`, `find_orientation`, `inspect_profile`, `save_profile`) |
+| `scale` | number | above 0, up to 1000. Default 1 (`models` mode only) |
+| `rotate` | list of 3 numbers | degrees about X, Y, Z (`models` mode only) |
+| `copies` | whole number | 1 to 200 of each model. Default 1 (`models` mode only) |
 | `settings` | object | names and values (text, number, true or false), such as `{"layer_height": 0.12, "sparse_infill_density": "30%"}` |
 
 Settings apply in this order: `preset`, `variant`, `material`, `profiles`, `settings`. Later ones win.
 
+**Per-object `objects` plates:** Each item in `objects` requires `path` (`.stl`, `.3mf`, `.obj`) and accepts optional `copies` (`1..200`, capped at `200` total copies across the plate), `rotate` (`[rx, ry, rz]` degrees), `scale` (`> 0` up to `1000`), `filament` (1-based extruder `1..16`, mapped to 0-based tool index), and `settings` (validated per-object setting overrides). You cannot combine `objects` with `models` or top-level `scale`/`rotate`/`copies`. Plate packing arranges objects in shelves on the bed and automatically tries deterministic 90° Z-rotation strategies if unrotated shelves do not fit; all plate details are keyed into the session cache.
+
+**Profile `inherits` resolution:** When a profile has an `inherits` field, MakoSlicer searches deterministically: first the profile's own directory, then each directory in `profile_dirs` in the order given. In each directory it checks for an exact `<inherits>.json` leaf filename match (case-insensitive) and then scans `.json` files in sorted filename order for a matching `"name"` field. Parents are applied before children, shared ancestors are applied once, cycles fail cleanly, inheritance depth is capped at 16 levels, and `--allow-dir` sandboxing is enforced on every search directory and candidate file. When profiles resolve, `resolved_profiles` lists the canonical paths applied; missing parents are reported in `notes` (and `missing_inherits` on `inspect_profile` / `save_profile`).
+
 ### compare_settings
+
+Takes the shared arguments, plus:
 
 | Argument | Type | Meaning |
 |---|---|---|
-| `variants` | list, required, 1 to 100 | each is `{"name": text (optional), "settings": object}` |
+| `variants` | list, required, 1 to 100 | each is `{"name": text?, "variant": text?, "material": text?, "rotate": [rx,ry,rz]?, "scale": number?, "settings": object?}` (`settings` defaults to `{}`) |
+| `sort_by` | text | `"input"` (default, preserves request order), `"print_seconds"`, `"filament_g"`, or `"cost"` (ascending; failed variants sort last) |
+| `max_minutes` | number > 0 | optional maximum print time budget in minutes |
+| `max_grams` | number > 0 | optional maximum filament mass budget in grams |
 
-Each variant changes settings on top of the shared ones. Nothing is written. Each result includes `cost`, `filament_g_by_tool`, `filament_mm_by_tool` and `by_role` (seconds per extrusion role); the top-level reply also lists `ignored_settings` (exact unsupported profile key names).
+Each variant overrides the base setup in memory without writing files. Variants that keep the same `rotate`, `scale`, and bed size reuse the cached `Session` (`reused` stages); variants that change `rotate`, `scale`, or bed size slice an isolated transformed scene without mutating the cache. When `max_minutes` or `max_grams` is given, each non-error variant gets `"within_budget": true|false`; when `sort_by` is not `"input"` or a budget is set, the top-level reply includes `"best_variant"` (the name of the first qualifying variant, or `null` if none qualify).
 
 ```json
 {"name":"compare_settings","arguments":{
-  "models":["/path/to/models/tee.stl"],
-  "variant":"0.20 Standard",
+  "models":["models/tee.stl"],
+  "preset":"Generic Klipper 250",
   "material":"PLA",
+  "sort_by":"print_seconds",
+  "max_minutes":35,
+  "max_grams":16,
   "variants":[
-    {"name":"as is","settings":{}},
-    {"name":"supports","settings":{"enable_support":true}},
-    {"name":"typo","settings":{"layer_hight":0.1}}]}}
+    {"name":"upright 0.20","variant":"0.20 Standard"},
+    {"name":"flat X90 0.20","variant":"0.20 Standard","rotate":[90,0,0]},
+    {"name":"flat X90 0.28","variant":"0.28 Draft","rotate":[90,0,0]},
+    {"name":"scaled 1.2x","variant":"0.20 Standard","rotate":[90,0,0],"scale":1.2}]}}
 ```
 
 ```json
-{"variants":[{"name":"as is","print_seconds":3155,"print_time":"53 min","filament_g":15.51,"filament_m":5.20,"layers":300,"cost":0.31,"filament_g_by_tool":[15.51],"filament_mm_by_tool":[5198.95],"by_role":{"Outer wall":350.58,"Inner wall":764.15,"Overhang wall":17.19,"Sparse infill":1241.45,"Solid infill":218.64,"Top surface":67.18,"Bottom surface":9.55,"Bridge":178.26,"Internal bridge":119.53},"warnings":[]},{"name":"supports","print_seconds":5182,"print_time":"1 h 26 min","filament_g":23.06,"filament_m":7.73,"layers":300,"cost":0.46,"filament_g_by_tool":[23.06],"filament_mm_by_tool":[7732.17],"by_role":{"Outer wall":287.00,"Inner wall":189.74,"Overhang wall":17.19,"Sparse infill":521.97,"Solid infill":215.54,"Top surface":67.18,"Bottom surface":9.55,"Bridge":178.26,"Internal bridge":119.53,"Support":1524.81,"Support interface":60.75},"warnings":[]},{"name":"typo","error":"there is no setting called layer_hight"}],"notes":[],"ignored_settings":[],"slicing_ms":38}
+{"variants":[{"name":"flat X90 0.28","print_seconds":1201,"print_time":"20 min","filament_g":13.79,"filament_m":4.62,"layers":71,"cost":0.28,"filament_g_by_tool":[13.79],"filament_mm_by_tool":[4622.58],"by_role":{"Outer wall":207.88,"Inner wall":198.96,"Sparse infill":305.0,"Solid infill":160.42,"Top surface":49.22,"Bottom surface":83.87,"Internal bridge":84.28},"warnings":[],"within_budget":true},{"name":"flat X90 0.20","print_seconds":1619,"print_time":"27 min","filament_g":15.39,"filament_m":5.16,"layers":100,"cost":0.31,"filament_g_by_tool":[15.39],"filament_mm_by_tool":[5158.88],"by_role":{"Outer wall":338.95,"Inner wall":221.91,"Sparse infill":544.39,"Solid infill":178.09,"Top surface":49.66,"Bottom surface":80.0,"Internal bridge":80.15},"warnings":[],"within_budget":true},{"name":"scaled 1.2x","print_seconds":2364,"print_time":"39 min","filament_g":23.91,"filament_m":8.02,"layers":120,"cost":0.48,"filament_g_by_tool":[23.91],"filament_mm_by_tool":[8018.16],"by_role":{"Outer wall":478.74,"Inner wall":312.21,"Sparse infill":914.09,"Solid infill":241.22,"Top surface":70.46,"Bottom surface":107.96,"Internal bridge":117.82},"warnings":[],"within_budget":false},{"name":"upright 0.20","print_seconds":3159,"print_time":"53 min","filament_g":15.51,"filament_m":5.2,"layers":300,"cost":0.31,"filament_g_by_tool":[15.51],"filament_mm_by_tool":[5198.95],"by_role":{"Outer wall":335.77,"Inner wall":764.14,"Overhang wall":17.19,"Sparse infill":1241.45,"Solid infill":218.57,"Top surface":67.18,"Bottom surface":9.55,"Bridge":178.26,"Internal bridge":119.53},"warnings":[],"within_budget":false}],"best_variant":"flat X90 0.28","notes":[],"ignored_settings":[],"slicing_ms":11}
 ```
 
 A bad setting spoils only its own variant. It has `error` instead of numbers, so check for it.
@@ -266,24 +283,35 @@ The shared arguments, plus:
 |---|---|---|
 | `output` | path, required | must end in `.gcode`, `.gco`, `.gc` or `.g`. The folder must exist |
 | `overwrite` | true or false | replace an existing file. Default false |
+| `thumbnail` | true or false | embed a Klipper/Mainsail/Fluidd/PrusaSlicer `; thumbnail begin WxH LEN` ... `; thumbnail end` PNG comment header. Default false |
+| `thumbnail_size` | whole number | thumbnail width and height in pixels (`96` to `512`). Default `300` |
+
+When `thumbnail` is `true`, the reply also includes `thumbnail_bytes` (the raw PNG size in bytes). Example with an `objects` plate and a 128×128 thumbnail:
 
 ```json
 {"name":"slice","arguments":{
-  "models":["/path/to/models/cube20.stl"],
-  "variant":"0.20 Standard",
+  "objects":[
+    {"path":"models/cube20.stl","copies":2,"filament":1,"settings":{"wall_loops":3}},
+    {"path":"models/tee.stl","rotate":[90,0,0],"scale":0.5,"filament":2}],
+  "preset":"Generic Klipper 250",
   "material":"PLA",
-  "profiles":["/tmp/m1doc-test/proc.json"],
-  "output":"/tmp/m1doc-test/cube.gcode",
-  "overwrite":true}}
+  "output":"/tmp/doc_m3b/plate_thumb.gcode",
+  "overwrite":true,
+  "thumbnail":true,
+  "thumbnail_size":128}}
 ```
 
 ```json
-{"file":"/private/tmp/m1doc-test/cube.gcode","print_seconds":842,"print_time":"14 min","filament_g":3.50,"filament_m":1.17,"layers":100,"cost":0.07,"filament_g_by_tool":[3.50],"filament_mm_by_tool":[1172.40],"by_role":{"Outer wall":83.60,"Inner wall":203.32,"Sparse infill":401.63,"Solid infill":39.28,"Top surface":11.41,"Bottom surface":17.07,"Internal bridge":19.01},"warnings":["/tmp/m1doc-test/proc.json: 1 settings read, 2 not supported"],"ignored_settings":["made_up_setting","brim_type"],"slicing_ms":11}
+{"file":"/private/tmp/doc_m3b/plate_thumb.gcode","print_seconds":1351,"print_time":"23 min","filament_g":11.18,"filament_m":3.75,"layers":100,"cost":0.22,"filament_g_by_tool":[8.12,3.06],"filament_mm_by_tool":[2722.85,1025.91],"by_role":{"Outer wall":261.94,"Inner wall":287.79,"Sparse infill":345.65,"Solid infill":130.56,"Top surface":34.39,"Bottom surface":55.26,"Internal bridge":52.31},"warnings":[],"ignored_settings":[],"thumbnail_bytes":3242,"slicing_ms":17}
 ```
 
-Here `proc.json` held `layer_height`, an unknown key `made_up_setting`, and an invalid value for `brim_type`.
+And with `profiles` (for example `proc.json` holding `layer_height`, an unknown key `made_up_setting`, and an invalid value for `brim_type`):
 
-**Read the warnings and `ignored_settings`.** A file is written even when there are some.
+```json
+{"file":"/private/tmp/tmp/cube.gcode","print_seconds":842,"print_time":"14 min","filament_g":3.50,"filament_m":1.17,"layers":100,"cost":0.07,"filament_g_by_tool":[3.50],"filament_mm_by_tool":[1172.40],"by_role":{"Outer wall":83.60,"Inner wall":203.32,"Sparse infill":401.63,"Solid infill":39.28,"Top surface":11.41,"Bottom surface":17.07,"Internal bridge":19.01},"warnings":["/tmp/m1doc-test/proc.json: 1 settings read, 2 not supported"],"ignored_settings":["made_up_setting","brim_type"],"resolved_profiles":["/private/tmp/m1doc-test/proc.json"],"slicing_ms":11}
+```
+
+**Read the warnings, `ignored_settings` and `resolved_profiles`.** A file is written even when there are warnings or ignored settings.
 
 ### check_gcode
 
@@ -322,24 +350,28 @@ Writes a calibration test print as G-code. Before writing, it runs the `check_gc
 | `from` | number | first value to try (defaults to the kind's usual range) |
 | `to` | number | last value to try |
 | `step` | number above 0 | difference between values |
-| `preset`, `variant`, `material`, `profiles`, `settings` | | same meaning and order as `slice`: `preset`, `variant`, `material`, `profiles`, `settings` |
+| `preset`, `variant`, `material`, `profiles`, `profile_dirs`, `settings` | | same meaning and order as `slice`: `preset`, `variant`, `material`, `profiles`, `settings` |
 | `output` | path, required | must end in `.gcode`, `.gco`, `.gc` or `.g`. The folder must exist |
 | `overwrite` | true or false | replace an existing file. Default false |
+| `thumbnail` | true or false | embed a PNG preview thumbnail in the G-code header. Default false |
+| `thumbnail_size` | whole number | thumbnail width and height in pixels (`96` to `512`). Default `300` |
 
 ```json
 {"name":"calibrate","arguments":{
-  "kind":"temperature",
-  "from":210,
-  "to":195,
-  "step":5,
+  "kind":"flow",
+  "from":0.95,
+  "to":1.05,
+  "step":0.05,
   "preset":"Generic Klipper 250",
   "material":"PLA",
-  "output":"/tmp/m1doc-test/temp.gcode",
-  "overwrite":true}}
+  "output":"/tmp/doc_m3b/flow_thumb.gcode",
+  "overwrite":true,
+  "thumbnail":true,
+  "thumbnail_size":96}}
 ```
 
 ```json
-{"file":"/private/tmp/m1doc-test/temp.gcode","kind":"temperature","from":210,"to":195,"step":5,"print_seconds":1355,"print_time":"23 min","filament_g":2.80,"filament_m":0.94,"layers":200,"cost":0.06,"filament_g_by_tool":[2.80],"filament_mm_by_tool":[937.44],"by_role":{"Outer wall":394.13,"Inner wall":350.95,"Overhang wall":9.20,"Sparse infill":327.36,"Solid infill":107.00,"Top surface":19.90,"Bottom surface":7.19,"Bridge":37.13,"Internal bridge":6.51},"warnings":[],"ignored_settings":[],"slicing_ms":13}
+{"file":"/private/tmp/doc_m3b/flow_thumb.gcode","kind":"flow","from":0.95,"to":1.05,"step":0.05,"print_seconds":439,"print_time":"7 min","filament_g":3.92,"filament_m":1.32,"layers":6,"cost":0.08,"filament_g_by_tool":[3.92],"filament_mm_by_tool":[1315.2],"by_role":{"Outer wall":27.87,"Inner wall":18.93,"Solid infill":192.87,"Top surface":75.63,"Bottom surface":104.3},"warnings":[],"ignored_settings":[],"thumbnail_bytes":1423,"slicing_ms":4}
 ```
 
 ### convert_model
@@ -348,38 +380,88 @@ Writes one or more models—transformed, copied and optionally arranged and repa
 
 | Argument | Type | Meaning |
 |---|---|---|
-| `models` | list of paths, required, 1 to 50 | `.stl`, `.3mf` or `.obj` files |
+| `models` | list of paths, 1 to 50 | `.stl`, `.3mf` or `.obj` files (mutually exclusive with `objects`) |
+| `objects` | list of 1 to 200 objects | per-object plate specification (`[{path, copies?, rotate?, scale?, filament?, settings?}]`); mutually exclusive with `models` |
 | `output` | path, required | must end in `.stl` or `.3mf`. The folder must exist |
 | `overwrite` | true or false | replace an existing file. Default false |
 | `repair` | true or false | drop degenerate or duplicate triangles and unify winding on unsound meshes. Default false |
-| `scale` | number | above 0, up to 1000. Default 1 |
-| `rotate` | list of 3 numbers | degrees about X, Y, Z |
-| `copies` | whole number | 1 to 200 of each model. Default 1 |
+| `scale` | number | above 0, up to 1000. Default 1 (`models` mode only) |
+| `rotate` | list of 3 numbers | degrees about X, Y, Z (`models` mode only) |
+| `copies` | whole number | 1 to 200 of each model. Default 1 (`models` mode only) |
 | `arrange` | true or false | stand the models on the plate beside each other. Default true |
 
 ```json
 {"name":"convert_model","arguments":{
-  "models":["/tmp/m1doc-test/broken.stl"],
-  "output":"/tmp/m1doc-test/fixed.stl",
-  "overwrite":true,
-  "repair":true}}
+  "objects":[
+    {"path":"models/cube20.stl","copies":2,"filament":1},
+    {"path":"models/tee.stl","rotate":[90,0,0],"scale":0.5,"filament":2}],
+  "output":"/tmp/doc_m3b/plate_obj.3mf",
+  "overwrite":true}}
 ```
 
 ```json
-{"file":"/private/tmp/m1doc-test/fixed.stl","objects":1,"triangles":11,"bytes":634,"repaired":["broken"],"open_edges_before":5,"open_edges_after":3,"notes":[]}
+{"file":"/private/tmp/doc_m3b/plate_obj.3mf","objects":3,"triangles":52,"bytes":4360,"repaired":[],"open_edges_before":0,"open_edges_after":0,"notes":[]}
 ```
 
-Here `broken.stl` was a cube missing one face, with one duplicate face and one degenerate triangle. `repaired` names each unsound object that was repaired; when every mesh is already sound (as in the `plate.3mf` run below), `repaired` is empty:
+Note that `convert_model` notes when per-object `settings` are omitted from `.stl`/`.3mf` output or per-object `filament` indices are omitted from `.stl` output. With `repair: true`, `repaired` names each unsound object that was repaired.
+
+### inspect_profile
+
+Resolves `preset`, `variant`, `material`, `profiles` (including `inherits` chains searched via `profile_dirs`), and `settings`, returning effective settings and diagnostics without writing files.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `preset`, `variant`, `material`, `profiles`, `profile_dirs`, `settings` | | same meaning and order as `slice` |
+| `only_changed` | true or false | omit settings matching built-in defaults. Default `true` (`false` returns all 177 settings) |
 
 ```json
-{"file":"/private/tmp/m1doc-test/plate.3mf","objects":4,"triangles":80,"bytes":5992,"repaired":[],"open_edges_before":0,"open_edges_after":0,"notes":[]}
+{"name":"inspect_profile","arguments":{
+  "preset":"Generic Klipper 250",
+  "profiles":["/tmp/doc_m3b/profiles/fast_part.json"],
+  "profile_dirs":["/tmp/doc_m3b/extra_profiles"],
+  "settings":{"brim_type":"outer_only"}}}
+```
+
+```json
+{"ok":true,"effective_settings":{"printer_model":"Generic Klipper 250","gcode_flavor":"klipper","machine_max_acceleration_x":"5000","machine_max_acceleration_y":"5000","wall_loops":"3","sparse_infill_density":"25%","outer_wall_speed":"140","brim_type":"outer_only","nozzle_temperature":"215"},"resolved_profiles":["/private/tmp/doc_m3b/extra_profiles/base_pla.json","/private/tmp/doc_m3b/profiles/fast_part.json"],"ignored_settings":[],"missing_inherits":[],"notes":[],"problems":[]}
+```
+
+When an `inherits` parent cannot be found, it is listed in `missing_inherits` and `notes`:
+
+```json
+{"ok":true,"effective_settings":{"layer_height":"0.16",…},"resolved_profiles":["/private/tmp/doc_m3b/profiles/orphan.json"],"ignored_settings":[],"missing_inherits":["Missing Parent"],"notes":["/tmp/doc_m3b/profiles/orphan.json inherits \"Missing Parent\", which was not found in its directory or profile_dirs."],"problems":[]}
+```
+
+### save_profile
+
+Resolves `preset`, `variant`, `material`, `profiles` (including `inherits` chains via `profile_dirs`), and `settings`, and writes the combined profile JSON atomically to disk. Disabled and hidden in `--read-only` mode.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `preset`, `variant`, `material`, `profiles`, `profile_dirs`, `settings` | | same meaning and order as `slice` |
+| `output` | path, required | must end in `.json` (checked before `~/` expansion; enforced by `--allow-dir`). The folder must exist |
+| `overwrite` | true or false | replace an existing regular file. Default `false` |
+| `name` | text | optional profile name written as the top-level `"name"` field |
+
+```json
+{"name":"save_profile","arguments":{
+  "preset":"Generic Klipper 250",
+  "profiles":["/tmp/doc_m3b/profiles/fast_part.json"],
+  "profile_dirs":["/tmp/doc_m3b/extra_profiles"],
+  "name":"My Fast PLA",
+  "output":"/tmp/doc_m3b/saved_profile.json",
+  "overwrite":true}}
+```
+
+```json
+{"file":"/private/tmp/doc_m3b/saved_profile.json","name":"My Fast PLA","bytes":5637,"resolved_profiles":["/private/tmp/doc_m3b/extra_profiles/base_pla.json","/private/tmp/doc_m3b/profiles/fast_part.json"],"ignored_settings":[],"missing_inherits":[],"notes":[],"problems":[],"ok":true}
 ```
 
 ### analyze_printability
 
 Runs pre-flight design-for-manufacturing checks without writing G-code: bed fit, floating islands, overhangs, bridges, bed adhesion, thin walls and actionable setting recommendations. Shares the session cache with `slice`, `compare_settings` and `render_preview`, and reports any reused slicing stages in `reused`.
 
-Takes the shared arguments (`models`, `preset`, `variant`, `material`, `profiles`, `scale`, `rotate`, `copies`, `settings`).
+Takes the shared arguments (`models` or `objects`, `preset`, `variant`, `material`, `profiles`, `profile_dirs`, `scale`, `rotate`, `copies`, `settings`).
 
 ```json
 {"name":"analyze_printability","arguments":{"models":["/path/to/models/cube20.stl"]}}
@@ -403,7 +485,7 @@ On a model with overhangs, low bed contact and floating islands:
 
 Evaluates and ranks candidate build-plate orientations for overhangs, bed contact area, height and stability. By default (`evaluate_slice: true`), it slices the top fitting candidates to report exact `print_seconds`, `print_time`, `filament_g`, `support_g`, `layers` and `warnings`.
 
-Takes `models`, `preset`, `variant`, `material`, `profiles`, `scale`, `copies` and `settings` (no `rotate`, since it searches orientations), plus:
+Takes `models`, `preset`, `variant`, `material`, `profiles`, `profile_dirs`, `scale`, `copies` and `settings` (no `rotate`, since it searches orientations), plus:
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -424,7 +506,7 @@ Takes `models`, `preset`, `variant`, `material`, `profiles`, `scale`, `copies` a
 
 Renders sliced toolpaths to a PNG image (returned inline by default) or writes a `.png` or `.svg` file to disk, with layer range and per-role color legend metadata. Shares the session cache with `slice`, `compare_settings` and `analyze_printability`.
 
-Takes the shared arguments (`models`, `preset`, `variant`, `material`, `profiles`, `scale`, `rotate`, `copies`, `settings`), plus:
+Takes the shared arguments (`models` or `objects`, `preset`, `variant`, `material`, `profiles`, `profile_dirs`, `scale`, `rotate`, `copies`, `settings`), plus:
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -507,9 +589,9 @@ makoslicer mcp --allow-dir /work/models --allow-dir /work/out --read-only
 
 - **`--allow-dir DIR`** (repeatable): canonicalizes each directory at startup (`~` and `~/` expand from `HOME`) and fails immediately if any path is empty, missing, unresolvable or not a directory.
   - File extension checks still run **before** `~/` expansion and directory checks, so disallowed extensions (such as `~/.zshrc`) fail on extension first.
-  - Reads resolve symlinks and reject `..` traversal, sibling prefix matches (for example `/work/allow2` when only `/work/allow` is allowed), and symlinks whose targets lie outside the allowed directories.
+  - Reads resolve symlinks and reject `..` traversal, sibling prefix matches (for example `/work/allow2` when only `/work/allow` is allowed), and symlinks whose targets lie outside the allowed directories. This applies to `profile_dirs` and every candidate profile scanned during `inherits` resolution as well.
   - Writes canonicalize the parent directory, reject writes through symlinked directories outside allowed roots, refuse live or dangling symlinks, and never overwrite non-ordinary files.
-- **`--read-only`**: `tools/list` exposes 7 tools (omitting `slice`, `calibrate` and `convert_model`). `tools/call` refuses those three tools and refuses `render_preview` when `output` is given (`isError: true`), while still allowing inline `render_preview` (PNG base64 with no file written).
+- **`--read-only`**: `tools/list` exposes 8 tools (omitting `slice`, `calibrate`, `convert_model` and `save_profile`). `tools/call` refuses those four tools and refuses `render_preview` when `output` is given (`isError: true`), while still allowing inline `render_preview` (PNG base64 with no file written) and `inspect_profile`.
 
 ## Streamable HTTP transport
 
@@ -521,7 +603,7 @@ makoslicer mcp --http 0.0.0.0:7374 --token "$MAKOSLICER_MCP_TOKEN" --allow-dir /
 - **Bind address (`--http HOST:PORT`)**: supports `127.0.0.1:7374`, `localhost:7374`, `:7374`, `[::1]:7374`, `0.0.0.0:7374`, `[::]:7374`, and other valid IPv4/IPv6 `HOST:PORT` pairs.
 - **Authentication (`--token SECRET` or `MAKOSLICER_MCP_TOKEN`)**: required when binding to a non-loopback address (startup refuses non-loopback binds without a non-empty token). Passing `--token` without `--http` is also refused at startup.
 - **Endpoints**:
-  - `GET /health`: returns `200 OK` with `{"ok":true,"server":"makoslicer","version":"0.1.0","read_only":false,"sandboxed":false,"tools":10}` (`tools` is `7` with `--read-only`). Other methods return `405` with `Allow: GET`.
+  - `GET /health`: returns `200 OK` with `{"ok":true,"server":"makoslicer","version":"0.1.0","read_only":false,"sandboxed":false,"tools":12}` (`tools` is `8` with `--read-only`). Other methods return `405` with `Allow: GET`.
   - `POST /mcp`: accepts one JSON-RPC message (`Content-Type: application/json`) and returns `200 OK` with a JSON-RPC reply, or `202 Accepted` with an empty body for notifications.
 - **HTTP status checks**:
   - `401` (`WWW-Authenticate: Bearer`) when a token is configured and `Authorization: Bearer ...` is missing or mismatches (constant-time comparison).
@@ -533,7 +615,7 @@ makoslicer mcp --http 0.0.0.0:7374 --token "$MAKOSLICER_MCP_TOKEN" --allow-dir /
 
 - [tools/install.sh](../tools/install.sh): POSIX release installer with `--version`, `--dir`, `--repo` and `--dry-run`, SHA-256 verification, and MCP registration snippets for Claude Code, Codex, Claude Desktop and Cursor.
 - [Dockerfile](../Dockerfile): multi-stage container image pinning Blood `0.0.26` with SHA-256 verification and a non-root runtime user for CLI and `--http` MCP deployments.
-- [skills/makoslicer/SKILL.md](../skills/makoslicer/SKILL.md): agent skill documenting the 7-step autonomous workflow, all 10 tools, 5 prompts, 4 resources and safety rules.
+- [skills/makoslicer/SKILL.md](../skills/makoslicer/SKILL.md): agent skill documenting the 7-step autonomous workflow, all 12 tools, 5 prompts, 4 resources and safety rules.
 - [server.json](../server.json): MCP server registry metadata (`io.github.amitabhsh/makoslicer`).
 - [examples/agent_workflow.py](../examples/agent_workflow.py): Python 3 standard-library workflow client supporting both stdio (`--makoslicer`) and Streamable HTTP (`--http`, `--token`).
 
@@ -590,7 +672,7 @@ Give full paths. Say which printer and filament you have.
 
 ## Protocol versions
 
-The server speaks both styles of MCP. Between requests, it keeps only an in-memory LRU session cache of the 3 most recently used scenes (keyed by resolved model path, file size/mtime/ctime/inode/device, scale, rotation, copies, and bed size). Repeated `slice`, `compare_settings`, `analyze_printability`, and `render_preview` calls for the same models and placing skip re-reading, placing, and cutting (and reuse unchanged slicing stages), and any change to a model file on disk invalidates its entry automatically.
+The server speaks both styles of MCP. Between requests, it keeps only an in-memory LRU session cache of the 3 most recently used scenes (keyed by resolved model path, file size/mtime/ctime/inode/device, scale, rotation, copies, per-object filament and per-object settings, and bed size). Repeated `slice`, `compare_settings`, `analyze_printability`, and `render_preview` calls for the same models and placing skip re-reading, placing, and cutting (and reuse unchanged slicing stages), and any change to a model file on disk invalidates its entry automatically.
 
 - **2026-07-28.** There is no handshake. Each request names the version in `params._meta["io.modelcontextprotocol/protocolVersion"]`. `server/discover` lists what is supported. Results carry `resultType` and the server's name.
 - **2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05.** The client starts with `initialize`. If it asks for a version not in this list, the server answers `2025-11-25`.
@@ -618,6 +700,8 @@ With the Python SDK 2.4.1, the default mode connected with `2026-07-28` and `mod
 | `check_gcode` | `.gcode` `.gco` `.gc` `.g` | nothing |
 | `calibrate` | `.json` profiles | one `.gcode` `.gco` `.gc` `.g` file |
 | `convert_model` | `.stl` `.3mf` `.obj` | one `.stl` or `.3mf` file |
+| `inspect_profile` | `.json` profiles | nothing |
+| `save_profile` | `.json` profiles | one `.json` file |
 | `list_settings` | nothing | nothing |
 
 - Only the paths given in the call are used.
@@ -635,7 +719,7 @@ A new G-code file gets the usual permissions of your system. A replaced file kee
 
 - **No folder sandbox by default.** Without `--allow-dir`, the server runs with your rights and can use any path you can whose extension matches. Pass `--allow-dir` (and `--read-only` if writes are not needed) to restrict access to approved directories. Use your client's approval prompts too.
 - **The ending says nothing about the content.** Symbolic links are followed when reading, so `x.gcode` can point to any file. `check_gcode` quotes a line with an unfilled placeholder back to the assistant.
-- **`overwrite` is the assistant's choice.** It can replace any regular file you can write whose extension matches the tool (`slice`, `calibrate`, `convert_model`, `render_preview`). Existing symbolic links and special files are refused even when `overwrite` is `true`.
+- **`overwrite` is the assistant's choice.** It can replace any regular file you can write whose extension matches the tool (`slice`, `calibrate`, `convert_model`, `render_preview`, `save_profile`). Existing symbolic links and special files are refused even when `overwrite` is `true`.
 - **Custom G-code is not vetted.** `settings` and profiles can set start and end G-code. It goes into the file. In our tests `M500` (save to the printer's memory), a move to `Z-5`, a 310 °C nozzle and `RUN_SHELL_COMMAND` were all accepted.
 - **The bed check trusts the settings.** If the preset, profile or `settings` give the wrong bed size, a file can pass and still not fit your printer.
 - **Large files.** Devices and pipes are refused, and so are files over 2 GB, but a large model can still use a lot of memory.
@@ -647,7 +731,7 @@ A new G-code file gets the usual permissions of your system. A replaced file kee
 - **Cancel does not stop work.** `notifications/cancelled` is ignored. The request finishes and its reply is still sent. A cancelled `slice` still writes its file.
 - **Message size:** 16,000,000 bytes per line. A longer one ends the server.
 - **Notifications** (messages without an `id`) get no JSON-RPC reply and run no tool (over `--http`, `POST /mcp` returns `202 Accepted` with an empty body).
-- **Variants:** 100. **Copies:** 200. **`model_info` files:** 50. **`list_settings` results:** 40.
+- **Variants:** 100. **Copies / plate objects:** 200 total across the plate. **`model_info` files:** 50. **`list_settings` results:** 40.
 - **Time.** Thin layers and many variants take long. Measured on a shared 2-core Linux machine with other work running, with a 225,000-triangle Benchy:
 
   | Call | Time |

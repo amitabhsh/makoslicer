@@ -9,14 +9,41 @@ pub struct conf.Report { pub name: str, pub applied: Vec<str>, pub ignored: Vec<
 /// One key of a profile: its values, whether they came as an array, and whether all of them are text.
 priv struct conf.Entry { key: str, texts: Vec<str>, list: bool, ok: bool }
 
+/// Reads the top-level `"name"` and `"inherits"` metadata from a profile JSON object without
+/// mutating any settings. Handles strings, numbers, booleans, and arrays of texts, returning an
+/// empty string for any absent or non-text key. Fails with `conf.BadProfile` if `json` is invalid
+/// JSON or not a JSON object.
+pub fn conf.profile_meta(json: [u8]) -> (str, str) fails { conf.BadProfile } {
+    let v = conf.parse_json(json)?
+    let .Object { keys, values } = v else { fail conf.BadProfile { message: "The profile is not a JSON object." } }
+    let name = ""
+    let inherits = ""
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "name" {
+            let e = conf.entry_of(key.clone(), values[i])
+            if e.texts.len() > 0 { name = e.texts[0].clone() }
+        } else if key == "inherits" {
+            let e = conf.entry_of(key.clone(), values[i])
+            if e.texts.len() > 0 { inherits = e.texts[0].clone() }
+        }
+    }
+    (name, inherits)
+}
+
+/// Parses raw profile bytes into a JSON value, failing with `conf.BadProfile` on invalid JSON.
+priv fn conf.parse_json(json: [u8]) -> std.json.Value fails { conf.BadProfile } {
+    std.json.Value.parse_bytes(json) catch {
+        std.json.Bad => fail conf.BadProfile { message: "The profile is not valid JSON." },
+    }
+}
+
 /// Applies a profile to the settings. Unknown keys and values that are not valid are listed as
 /// ignored, and a key is applied as a whole or not at all. `printable_area` gives the bed size, the
 /// nozzle is set first so that percentages of it resolve, and filament keys take an array as one
 /// value per extruder. Fails only when the text is not a JSON object.
 pub fn conf.load_profile(mut s: conf.Settings, json: [u8]) -> conf.Report fails { conf.BadProfile } {
-    let v = std.json.Value.parse_bytes(json) catch {
-        std.json.Bad => fail conf.BadProfile { message: "The profile is not valid JSON." },
-    }
+    let v = conf.parse_json(json)?
     let .Object { keys, values } = v else { fail conf.BadProfile { message: "The profile is not a JSON object." } }
     let entries: Vec<conf.Entry> = []
     for i in 0..keys.len() { entries.push(conf.entry_of(keys[i].clone(), values[i].clone())) }
@@ -133,7 +160,14 @@ priv fn conf.set_bed(mut s: conf.Settings, e: conf.Entry) fails { conf.Unknown, 
 /// filament key lists one value per extruder when there is more than one. Reading the result back
 /// gives the same settings.
 pub fn conf.save_profile(s: conf.Settings) -> str {
+    conf.save_profile_named(s, "")
+}
+
+/// The profile text of the settings with an optional `"name"` key placed first in the JSON object
+/// when `name` is non-empty. When `name` is empty, the output matches `conf.save_profile(s)`.
+pub fn conf.save_profile_named(s: conf.Settings, name: str) -> str {
     let lines: Vec<str> = []
+    if !name.is_empty() { lines.push("  \"name\": ${conf.encode(name)}") }
     let n = s.filaments.len()
     let names = key_names()
     for i in 0..names.len() {

@@ -101,3 +101,70 @@ test "a percentage is of the profile's own value, whatever the order" {
         assert s.small_perimeter_speed == 30.0
     }
 }
+
+test "profile_meta reads name and inherits from top-level keys" {
+    let both = conf.profile_meta(std.bytes.of_str("{\"name\": \"PLA Fine\", \"inherits\": \"Base PLA\", \"layer_height\": \"0.12\"}"))?
+    assert both == ("PLA Fine", "Base PLA")
+
+    let typed = conf.profile_meta(std.bytes.of_str("{\"name\": [\"Array Name\", \"Extra\"], \"inherits\": 123}"))?
+    assert typed == ("Array Name", "123")
+
+    let bool_name = conf.profile_meta(std.bytes.of_str("{\"name\": true}"))?
+    assert bool_name == ("1", "")
+
+    let only_inherits = conf.profile_meta(std.bytes.of_str("{\"inherits\": \"Parent Profile\"}"))?
+    assert only_inherits == ("", "Parent Profile")
+
+    let neither = conf.profile_meta(std.bytes.of_str("{\"layer_height\": \"0.2\"}"))?
+    assert neither == ("", "")
+
+    let empty = conf.profile_meta(std.bytes.of_str("{}"))?
+    assert empty == ("", "")
+
+    let non_text = conf.profile_meta(std.bytes.of_str("{\"name\": null, \"inherits\": {\"nested\": \"x\"}}"))?
+    assert non_text == ("", "")
+
+    let empty_list = conf.profile_meta(std.bytes.of_str("{\"name\": [], \"inherits\": [null]}"))?
+    assert empty_list == ("", "")
+}
+
+test "profile_meta fails on invalid JSON or non-object JSON" {
+    for bad in ["{ not json", "[1, 2]", "\"hello\"", "42", "null"] {
+        let res = try {
+            let _ = conf.profile_meta(std.bytes.of_str(bad))?
+            "ok"
+        } catch {
+            conf.BadProfile { .. } => "refused",
+        }
+        assert res == "refused"
+    }
+}
+
+test "save_profile_named round-trips with a name and matches save_profile when empty" {
+    let s = conf.Settings.default()
+    s.set("layer_height", "0.16")?
+    s.set("sparse_infill_density", "35%")?
+    s.set("machine_start_gcode", "G28 ; home\nG1 Z5 F3000\n")?
+    s.set("nozzle_temperature[1]", "215")?
+
+    assert conf.save_profile_named(s, "") == conf.save_profile(s)
+
+    let plain_text = conf.save_profile_named(s, "My Profile")
+    assert plain_text.starts_with("{\n  \"name\": \"My Profile\",\n")
+    let plain_back = conf.Settings.default()
+    let plain_report = conf.load_profile(mut plain_back, std.bytes.of_str(plain_text))?
+    assert "$plain_back" == "$s"
+    assert plain_report.name == "My Profile"
+    assert plain_report.ignored.len() == 0
+
+    let special_name = "My \"Quoted\" \\ Profile\nLine2"
+    let special_text = conf.save_profile_named(s, special_name)
+    assert special_text.starts_with("{\n  \"name\": ")
+    let special_back = conf.Settings.default()
+    let special_report = conf.load_profile(mut special_back, std.bytes.of_str(special_text))?
+    assert "$special_back" == "$s"
+    assert special_report.name == special_name
+    assert special_report.ignored.len() == 0
+    let meta = conf.profile_meta(std.bytes.of_str(special_text))?
+    assert meta == (special_name, "")
+}

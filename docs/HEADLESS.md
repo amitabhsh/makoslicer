@@ -120,6 +120,7 @@ For `slice`, `analyze`, `orient`, `preview` and `serve` (except `orient` does no
 | --- | --- | --- | --- |
 | `-o`, `--output FILE` | path | first model's path plus `.gcode` | Once only; `preview` requires `.png` or `.svg` |
 | `-p`, `--profile FILE` | JSON profile | none | May repeat |
+| `--profile-dir DIR` | directory path | none | May repeat; search `DIR` for inherited parent profiles (`slice`, `analyze`, `orient`, `preview`, `calibrate`, `serve`) |
 | `-s`, `--set KEY=VALUE` | one setting | none | May repeat |
 | `--preset NAME` | a [preset](#presets) | built-in defaults | Once only |
 | `--variant NAME` | `0.12 Fine`, `0.20 Standard`, `0.28 Draft` | none | Process variant ([Presets](#presets)) |
@@ -128,6 +129,7 @@ For `slice`, `analyze`, `orient`, `preview` and `serve` (except `orient` does no
 | `--scale N` | number above 0, up to 1000 | 1 | All axes, all models |
 | `--rotate X,Y,Z` | degrees | 0,0,0 | About X, then Y, then Z (`slice`, `analyze`, `preview`, `convert`, `serve`) |
 | `--copies N` | 1 to 200 | 1 | Of each model |
+| `--thumbnail` | | off | `slice`, `calibrate` only; embed a 300×300 isometric PNG thumbnail in the G-code header |
 | `--port N` | port | 7373 | `serve` only |
 | `--from`, `--to`, `--step` | numbers | by test | `calibrate` only |
 | `--goal NAME` | `balanced`, `min_supports`, `max_adhesion`, `min_height`, `fastest` | `balanced` | `orient` only |
@@ -141,7 +143,7 @@ For `slice`, `analyze`, `orient`, `preview` and `serve` (except `orient` does no
 | `--width W` | pixels (128 to 1600) | 640 | `preview` only |
 | `--height H` | pixels (128 to 1600) | 480 | `preview` only |
 | `--allow-dir DIR` | directory path | unrestricted | `mcp` only; repeatable read/write sandbox root |
-| `--read-only` | | off | `mcp` only; expose 7 read-only tools and block file writes |
+| `--read-only` | | off | `mcp` only; expose 8 read-only tools and block file writes |
 | `--http HOST:PORT` | bind address | stdio | `mcp` only; serve Streamable HTTP (`/health`, `/mcp`) |
 | `--token SECRET` | Bearer token | `$MAKOSLICER_MCP_TOKEN` | `mcp --http` only; required on non-loopback binds |
 
@@ -229,6 +231,19 @@ $ ./makoslicer slice models/cube20.stl --variant "0.20 Standard" --material PLA 
 | `by_role` | Estimated printing seconds per extrusion role |
 | `warnings` | Print and profile warnings (also written to stderr) |
 | `ignored_settings` | Unsupported profile key names, each listed once |
+| `thumbnail_bytes` | Present when `--thumbnail` is used; raw PNG byte length of the embedded 300×300 thumbnail |
+| `resolved_profiles` | Present when `-p` profiles resolve; canonical profile paths applied (parent before child) |
+
+When `--thumbnail` is passed to `slice` or `calibrate`, MakoSlicer prepends a Klipper/Mainsail/Fluidd/PrusaSlicer `; thumbnail begin 300x300 LEN` … `; thumbnail end` comment block containing base64-encoded PNG data to the G-code file:
+
+```console
+$ ./makoslicer slice models/cube20.stl --thumbnail -o /tmp/doc_m3b/thumb_cli.gcode --json
+{"file":"/tmp/doc_m3b/thumb_cli.gcode","bytes":164055,"layers":100,"seconds":842.0,"filament_mm":1172.4,"filament_g":3.50,"ms":{"read":0.1,"cut":0.3,"walls":0.2,"surfaces":0.6,"infill":0.4,"support":0.0,"order":0.3,"gcode":1.1,"slice":2.9,"all":26.9},"cost":0.07,"filament_g_by_tool":[3.50],"filament_mm_by_tool":[1172.40],"by_role":{"Outer wall":83.60,"Inner wall":203.32,"Sparse infill":401.63,"Solid infill":39.28,"Top surface":11.41,"Bottom surface":17.07,"Internal bridge":19.01},"warnings":[],"ignored_settings":[],"thumbnail_bytes":8462}
+$ head -n 3 /tmp/doc_m3b/thumb_cli.gcode
+; thumbnail begin 300x300 11284
+; iVBORw0KGgoAAAANSUhEUgAAASwAAAEsCAIAAAD2HxkiAAAg1UlEQVR4Aeyd6dclV1XGn9PdyeJr1u
+; oF2BFEMQ4YQUQjBjEaEQ04wzIDGZiSEDKSMCV/QEBFxRE1KmrUoMsIgiaKisZZnFERjDiAieLKWv2V
+```
 
 On failure there is no JSON. Per-filament totals and cost are also written in the G-code header:
 
@@ -368,14 +383,18 @@ Filament settings take an index **from 0**, up to 15: `nozzle_temperature[1]` is
 ```
 
 ```console
-$ ./makoslicer slice cube20.stl -p p/machine.json -p p/process.json -p p/filament.json -o r.gcode
-makoslicer: p/process.json builds on the profile "some parent", which is not read. Export the whole profile, or give that one first.
-makoslicer: p/process.json: 5 settings read, 4 not supported
-r.gcode: 100 layers, 14 min, 4.4 g (1.46 m), sliced in 18 ms
+$ ./makoslicer slice models/cube20.stl -p /tmp/doc_m3b/profiles/fast_part.json --profile-dir /tmp/doc_m3b/extra_profiles -o /tmp/doc_m3b/fast.gcode
+/tmp/doc_m3b/fast.gcode: 100 layers, 14 min, 4.7 g (1.59 m), sliced in 11 ms
 ```
 
-- **`inherits` is not followed.** Give the parent as an earlier `-p`, or export the whole profile.
-- **"Not supported"** counts unknown keys (`made_up_setting`, `type`, `from`) and invalid values (`brim_type`). The text summary gives only the count; `--json` lists the key names in `ignored_settings`. The exit code stays 0.
+```console
+$ ./makoslicer slice models/cube20.stl -p /tmp/doc_m3b/profiles/orphan.json -o /tmp/doc_m3b/orphan.gcode
+makoslicer: /tmp/doc_m3b/profiles/orphan.json inherits "Missing Parent", which was not found in its directory or profile_dirs.
+/tmp/doc_m3b/orphan.gcode: 125 layers, 17 min, 3.5 g (1.16 m), sliced in 21 ms
+```
+
+- **`inherits` chains are resolved deterministically.** When a profile has an `"inherits"` field, MakoSlicer searches the profile's own directory first, then any `--profile-dir` directories in the order given. In each directory it checks for an exact `<inherits>.json` filename match (case-insensitive) and then scans `.json` files in sorted filename order for a matching `"name"` field. Parents are applied before children, shared ancestors are applied once, cycles are rejected, and depth is capped at 16 levels. If no parent is found, a warning is printed (and `--json` still proceeds).
+- **"Not supported"** counts unknown keys (`made_up_setting`, `type`, `from`) and invalid values (`brim_type`). The text summary gives only the count; `--json` lists the key names in `ignored_settings` and the canonical applied paths in `resolved_profiles`. The exit code stays 0.
 - `printable_area` sets the bed from the largest X and Y. It works only in profiles; with `-s` use `bed_size_x` and `bed_size_y`.
 - A list on a filament setting gives one value per filament. On other settings the first item counts.
 
@@ -383,7 +402,7 @@ To make a script strict:
 
 ```sh
 ./makoslicer slice part.stl -p my.json -o part.gcode 2>err.txt || exit 1
-if grep -qE "not supported|is not read" err.txt; then cat err.txt; exit 1; fi
+if grep -qE "not supported|was not found in its directory" err.txt; then cat err.txt; exit 1; fi
 ```
 
 ## Presets
@@ -468,7 +487,7 @@ Text after `;` is a comment. An unknown placeholder there is left as it is, with
 
 ## Models
 
-STL, 3MF and OBJ. STEP is not supported. Models are turned and scaled, dropped onto the bed and arranged in its middle with 5 mm gaps.
+STL, 3MF and OBJ. STEP is not supported. Models are turned and scaled, dropped onto the bed and arranged in its middle with 5 mm gaps. When unrotated shelves do not fit on the bed, MakoSlicer tries deterministic 90° Z-rotation packing strategies and applies the fitting layout with the smallest bounding-box area (for example packing 2 copies of the 120×20 mm `tee.stl` rotated 90° onto a 100×200 mm bed).
 
 ```console
 $ ./makoslicer slice cube20.stl gear.stl -o m.gcode
@@ -551,7 +570,7 @@ For the `tee.stl` above: no supports 53 min and 15.5 g; tree 1 h 26 min and 23.1
 ./makoslicer calibrate flow --from 0.95 --to 1.05 --step 0.05 -o flow.gcode
 ```
 
-The step is above 0; the range holds 2 to 40 values and ends on a step; the test must fit the printer's height. Without `-o` the file is `KIND.gcode`. `-p`, `-s`, `--preset`, `--variant`, `--material` and `--json` work, so pass your profile or presets. With no KIND, `calibrate --json` lists the kinds and their default ranges. `--scale`, `--rotate` and `--copies` are ignored. Tests turn off supports, brim, skirt and raft. `pressure-advance` is refused for `bambu`.
+The step is above 0; the range holds 2 to 40 values and ends on a step; the test must fit the printer's height. Without `-o` the file is `KIND.gcode`. `-p`, `-s`, `--preset`, `--variant`, `--material` and `--json` work, so pass your profile or presets. With no KIND, `calibrate --json` lists the kinds and their default ranges. `--scale`, `--rotate` and `--copies` are ignored. Tests turn off supports, brim, skirt and raft. `pressure-advance` is refused for `bambu`. Pass `--thumbnail` to embed a 300×300 isometric PNG preview in the calibration G-code header.
 
 ## Checking the G-code
 

@@ -1,0 +1,665 @@
+/// End-to-end MCP integration tests covering Milestone 3B features: `inspect_profile`,
+/// `save_profile`, multi-object `objects` plates, goal-directed `compare_settings`, and
+/// embedded G-code PNG thumbnails on `slice` and `calibrate`.
+namespace makoslicer
+
+/// Asserts that `gcode_text` starts with a `; thumbnail begin <size>x<size> <b64_len>` block,
+/// decodes its base64 payload to a valid `<size>x<size>` RGB PNG matching `want_bytes`, and
+/// passes `makoslicer.review` with zero problems.
+priv fn assert_gcode_thumbnail(gcode_text: str, want_size: u64, want_bytes: u64) fails { std.Malformed, std.Overflow, std.compress.deflate.Error } {
+    assert want_bytes > 0
+    let prefix = "; thumbnail begin ${want_size}x${want_size} "
+    assert gcode_text.starts_with(prefix)
+    assert gcode_text.contains("; thumbnail end")
+
+    let lines = gcode_text.split("\n")
+    let header = lines[0].trim()
+    let declared_len = std.num.parse_u64("${header[prefix.len()..header.len()]}")?
+
+    let b64 = std.bytes.Bytes.new()
+    let saw_end = false
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line == "; thumbnail end" {
+            saw_end = true
+            break
+        }
+        assert line.starts_with("; ")
+        b64.push_str("${line[2..line.len()]}")
+    }
+    assert saw_end
+    assert b64.len() == declared_len
+
+    let png = std.enc.base64_decode_vec(b64.view_of(), .Standard)?
+    assert png.len() == want_bytes
+    let (w, h, color_type, _) = inspect_png(png.view_of())
+    assert w == want_size.to_u32() && h == want_size.to_u32() && color_type == 2
+    let (dw, dh, rgb) = decode_png_rgb(png.view_of())?
+    assert dw == w && dh == h && rgb.len() == want_size * want_size * 3
+
+    let rev = makoslicer.review(std.bytes.of_str(gcode_text).view_of(), (250.0, 250.0, 250.0))
+    assert rev.problems.is_empty()
+}
+
+test "mcp inspect_profile defaults to only_changed and returns all 177 keys when false" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let (e1, _, sc1) = rpc_call_tool(1, "inspect_profile", "{}")?
+            assert !e1
+            let o1 = sc1 ?? std.json.Value.Null
+            assert member(o1, "ok") == .Some(.Bool { value: true })
+            let .Some(.Object { keys: k1, .. }) = member(o1, "effective_settings") else {
+                assert false
+                return
+            }
+            assert k1.len() == 0
+            assert json_texts(member(o1, "resolved_profiles")).is_empty()
+            assert json_texts(member(o1, "missing_inherits")).is_empty()
+            assert json_texts(member(o1, "ignored_settings")).is_empty()
+            assert json_texts(member(o1, "notes")).is_empty()
+            assert json_texts(member(o1, "problems")).is_empty()
+
+            let (e2, _, sc2) = rpc_call_tool(2, "inspect_profile", "{\"only_changed\":false}")?
+            assert !e2
+            let o2 = sc2 ?? std.json.Value.Null
+            assert member(o2, "ok") == .Some(.Bool { value: true })
+            let .Some(.Object { keys: k2, .. }) = member(o2, "effective_settings") else {
+                assert false
+                return
+            }
+            assert k2.len() == 177
+            assert text_member(member(o2, "effective_settings") ?? std.json.Value.Null, "layer_height") is .Some(_)
+            assert text_member(member(o2, "effective_settings") ?? std.json.Value.Null, "nozzle_diameter") is .Some(_)
+        }
+    }
+}
+
+test "mcp inspect_profile resolves 3-level inherits chain and missing parents" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let root = std.r#test.TempDir.with_prefix("mako_3b_ip")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let lib_dir = root.join("lib")?
+            let work_dir = root.join("work")?
+            std.sys.Fs.make_dir_all(lib_dir)?
+            std.sys.Fs.make_dir_all(work_dir)?
+
+            let gp = write_profile_file(lib_dir, "grandparent.json", "{\"name\":\"Grandparent\",\"layer_height\":\"0.28\",\"wall_loops\":\"4\",\"sparse_infill_density\":\"35%\",\"unknown_gp\":\"1\"}")?
+            let par = write_profile_file(work_dir, "parent.json", "{\"name\":\"Parent\",\"inherits\":\"grandparent\",\"layer_height\":\"0.24\",\"wall_loops\":\"3\"}")?
+            let child = write_profile_file(work_dir, "child.json", "{\"name\":\"Child\",\"inherits\":\"parent\",\"layer_height\":\"0.16\"}")?
+
+            let args = "{\"profiles\":[${std.json.encode(child)}],\"profile_dirs\":[${std.json.encode(lib_dir)}]}"
+            let (e1, _, sc1) = rpc_call_tool(10, "inspect_profile", args)?
+            assert !e1
+            let o1 = sc1 ?? std.json.Value.Null
+            assert member(o1, "ok") == .Some(.Bool { value: true })
+            let eff = member(o1, "effective_settings") ?? std.json.Value.Null
+            assert text_member(eff, "layer_height") == .Some("0.16")
+            assert text_member(eff, "wall_loops") == .Some("3")
+            assert text_member(eff, "sparse_infill_density") == .Some("35%")
+            let resolved = json_texts(member(o1, "resolved_profiles"))
+            assert resolved.len() == 3 && resolved[0] == gp && resolved[1] == par && resolved[2] == child
+            assert json_texts(member(o1, "missing_inherits")).is_empty()
+            let ignored = json_texts(member(o1, "ignored_settings"))
+            assert ignored.len() == 1 && ignored[0] == "unknown_gp"
+
+            // Missing parent recorded in missing_inherits and notes, child settings still applied.
+            let orphan = write_profile_file(work_dir, "orphan.json", "{\"name\":\"Orphan\",\"inherits\":\"missing_parent\",\"wall_loops\":\"6\"}")?
+            let (e2, _, sc2) = rpc_call_tool(11, "inspect_profile", "{\"profiles\":[${std.json.encode(orphan)}]}")?
+            assert !e2
+            let o2 = sc2 ?? std.json.Value.Null
+            assert member(o2, "ok") == .Some(.Bool { value: true })
+            let eff2 = member(o2, "effective_settings") ?? std.json.Value.Null
+            assert text_member(eff2, "wall_loops") == .Some("6")
+            let miss = json_texts(member(o2, "missing_inherits"))
+            assert miss.len() == 1 && miss[0] == "missing_parent"
+            let notes = json_texts(member(o2, "notes"))
+            assert notes.len() == 1 && notes[0].contains("missing_parent")
+            let res2 = json_texts(member(o2, "resolved_profiles"))
+            assert res2.len() == 1 && res2[0] == orphan
+        }
+    }
+}
+
+test "mcp inspect_profile detects setting problems, cycles and sandbox violations" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let root = std.r#test.TempDir.with_prefix("mako_3b_ips")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let allow_dir = root.join("allow")?
+            let outside_dir = root.join("outside")?
+            std.sys.Fs.make_dir_all(allow_dir)?
+            std.sys.Fs.make_dir_all(outside_dir)?
+
+            // Setting problem: layer_height > 80% of 0.4 mm nozzle.
+            let (ep, _, scp) = rpc_call_tool(20, "inspect_profile", "{\"settings\":{\"layer_height\":0.36,\"nozzle_diameter\":0.4}}")?
+            assert !ep
+            let op = scp ?? std.json.Value.Null
+            assert member(op, "ok") == .Some(.Bool { value: false })
+            let probs = json_texts(member(op, "problems"))
+            assert !probs.is_empty() && probs[0].contains("80%")
+
+            // Inheritance cycle fails cleanly.
+            let cyc_a = write_profile_file(allow_dir, "a.json", "{\"name\":\"a\",\"inherits\":\"b\"}")?
+            let _ = write_profile_file(allow_dir, "b.json", "{\"name\":\"b\",\"inherits\":\"a\"}")?
+            let (ec, tc, _) = rpc_call_tool(21, "inspect_profile", "{\"profiles\":[${std.json.encode(cyc_a)}]}")?
+            assert ec && tc.contains("cycle")
+
+            // Sandbox refuses profile_dirs outside allow_dir and ignores escaping symlink parents.
+            let secret = write_profile_file(outside_dir, "secret.json", "{\"name\":\"secret\",\"wall_loops\":\"9\"}")?
+            let policy = mcp_policy_from([allow_dir.clone()], false)?
+            let (ed, td, _, _) = rpc_call_tool_policy(22, "inspect_profile", "{\"profile_dirs\":[${std.json.encode(outside_dir)}]}", policy, "")?
+            assert ed && td.contains("outside the allowed directories")
+
+            let sym_parent = std.path.join(allow_dir, "secret.json")
+            std.sys.Fs.symlink(secret, sym_parent)?
+            let child_sym = write_profile_file(allow_dir, "child_sym.json", "{\"name\":\"ChildSym\",\"inherits\":\"secret\",\"layer_height\":\"0.16\"}")?
+            let (es, _, scs, _) = rpc_call_tool_policy(23, "inspect_profile", "{\"profiles\":[${std.json.encode(child_sym)}]}", policy, "")?
+            assert !es
+            let os = scs ?? std.json.Value.Null
+            let miss = json_texts(member(os, "missing_inherits"))
+            assert miss.len() == 1 && miss[0] == "secret"
+            let eff_s = member(os, "effective_settings") ?? std.json.Value.Null
+            assert text_member(eff_s, "layer_height") == .Some("0.16")
+            assert text_member(eff_s, "wall_loops") is .None
+
+            // Directly reading an escaping symlink profile is refused.
+            let (el, tl, _, _) = rpc_call_tool_policy(24, "inspect_profile", "{\"profiles\":[${std.json.encode(sym_parent)}]}", policy, "")?
+            assert el && tl.contains("outside the allowed directories")
+        }
+    }
+}
+
+test "mcp save_profile writes named profile, round-trips through inspect_profile and checks overwrite" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_sp")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let out_json = dir.join("saved.json")?
+            let setup = "\"preset\":\"Generic Klipper 250\",\"variant\":\"0.12 Fine\",\"material\":\"PETG\",\"settings\":{\"wall_loops\":5}"
+
+            let (e1, _, sc1) = rpc_call_tool(30, "save_profile", "{$setup,\"name\":\"My Klipper PETG\",\"output\":${std.json.encode(out_json)}}")?
+            assert !e1
+            let o1 = sc1 ?? std.json.Value.Null
+            assert member(o1, "ok") == .Some(.Bool { value: true })
+            assert text_member(o1, "name") == .Some("My Klipper PETG")
+            assert (json_num(o1, "bytes") ?? 0.0) > 0.0
+            let saved_file = text_member(o1, "file") ?? ""
+            assert !saved_file.is_empty() && std.sys.Fs.exists(saved_file)?
+
+            let raw_saved = std.sys.Fs.read(saved_file)?
+            let (meta_name, _) = conf.profile_meta(raw_saved.view_of())?
+            assert meta_name == "My Klipper PETG"
+
+            // Round-trip through inspect_profile reproduces the exact effective settings.
+            let (ei1, _, sci1) = rpc_call_tool(31, "inspect_profile", "{$setup}")?
+            let (ei2, _, sci2) = rpc_call_tool(32, "inspect_profile", "{\"profiles\":[${std.json.encode(saved_file)}]}")?
+            assert !ei1 && !ei2
+            let eff_expected = member(sci1 ?? std.json.Value.Null, "effective_settings") ?? std.json.Value.Null
+            let eff_loaded = member(sci2 ?? std.json.Value.Null, "effective_settings") ?? std.json.Value.Null
+            assert eff_loaded == eff_expected
+            assert text_member(eff_loaded, "layer_height") == .Some("0.12")
+            assert text_member(eff_loaded, "wall_loops") == .Some("5")
+            assert text_member(eff_loaded, "nozzle_temperature") == .Some("245")
+
+            // Overwrite protection: false refuses, true replaces.
+            let (eo1, to1, _) = rpc_call_tool(33, "save_profile", "{\"settings\":{\"wall_loops\":6},\"output\":${std.json.encode(saved_file)}}")?
+            assert eo1 && to1.contains("exists already")
+
+            let (eo2, _, sc_ow) = rpc_call_tool(34, "save_profile", "{\"settings\":{\"wall_loops\":6},\"output\":${std.json.encode(saved_file)},\"overwrite\":true}")?
+            assert !eo2
+            assert member(sc_ow ?? std.json.Value.Null, "ok") == .Some(.Bool { value: true })
+            let (ei3, _, sci3) = rpc_call_tool(35, "inspect_profile", "{\"profiles\":[${std.json.encode(saved_file)}]}")?
+            assert !ei3
+            let eff3 = member(sci3 ?? std.json.Value.Null, "effective_settings") ?? std.json.Value.Null
+            assert text_member(eff3, "wall_loops") == .Some("6")
+        }
+    }
+}
+
+test "mcp save_profile enforces extension, sandbox and read-only policy" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let root = std.r#test.TempDir.with_prefix("mako_3b_sps")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let allow_dir = root.join("allow")?
+            let outside_dir = root.join("outside")?
+            std.sys.Fs.make_dir_all(allow_dir)?
+            std.sys.Fs.make_dir_all(outside_dir)?
+
+            let outside_target = std.path.join(outside_dir, "keep.json")
+            std.sys.Fs.write(outside_target, std.bytes.of_str("{\"keep\":true}"))?
+            let live_sym = std.path.join(allow_dir, "sym.json")
+            let dead_sym = std.path.join(allow_dir, "dead.json")
+            std.sys.Fs.symlink(outside_target, live_sym)?
+            std.sys.Fs.symlink(std.path.join(outside_dir, "missing.json"), dead_sym)?
+
+            let policy = mcp_policy_from([allow_dir.clone()], false)?
+
+            // Extension checked before ~/ expansion (works even with Env.Empty).
+            provide { std.sys.Env.Empty } {
+                let (e_ext, t_ext, _, _) = rpc_call_tool_policy(40, "save_profile", "{\"output\":\"~/.zshrc\"}", policy, "")?
+                assert e_ext && t_ext.contains("has to end in") && t_ext.contains("~/.zshrc")
+            }
+
+            // Outside allow_dir refused.
+            let (e_out, t_out, _, _) = rpc_call_tool_policy(41, "save_profile", "{\"output\":${std.json.encode(std.path.join(outside_dir, "new.json"))}}", policy, "")?
+            assert e_out && t_out.contains("outside the allowed directories")
+
+            // Symlink targets refused with overwrite false and true.
+            for ow in ["false", "true"] {
+                let (e_ls, t_ls, _, _) = rpc_call_tool_policy(42, "save_profile", "{\"output\":${std.json.encode(live_sym)},\"overwrite\":$ow}", policy, "")?
+                assert e_ls && t_ls.contains("symlink")
+                assert std.sys.Fs.read_text(outside_target)? == "{\"keep\":true}"
+
+                let (e_ds, t_ds, _, _) = rpc_call_tool_policy(43, "save_profile", "{\"output\":${std.json.encode(dead_sym)},\"overwrite\":$ow}", policy, "")?
+                assert e_ds && t_ds.contains("symlink")
+            }
+
+            // Read-only mode omits save_profile from tools/list and refuses calling it.
+            let ro_policy = mcp_policy_from([allow_dir.clone()], true)?
+            let (list_root, _) = rpc_reply_policy("{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/list\"}", ro_policy)?
+            let list_res = member(list_root, "result") ?? std.json.Value.Null
+            let .Some(.List { items }) = member(list_res, "tools") else {
+                assert false
+                return
+            }
+            let tool_names: Vec<str> = [text_member(items[i], "name") ?? "" for i in 0..items.len()]
+            assert !tool_names.contains("save_profile")
+
+            let ro_out = std.path.join(allow_dir, "ro.json")
+            let (e_ro, t_ro, _, _) = rpc_call_tool_policy(45, "save_profile", "{\"output\":${std.json.encode(ro_out)}}", ro_policy, "")?
+            assert e_ro && t_ro.contains("read-only")
+            assert !std.sys.Fs.exists(ro_out)?
+        }
+    }
+}
+
+test "mcp slice supports multi-object plates with per-object filaments, transforms and settings" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_obj_sl")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let box_a = dir.join("box_a.stl")?
+            let box_b = dir.join("box_b.stl")?
+            let out_gc = dir.join("multi.gcode")?
+            std.sys.Fs.write(box_a, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+            std.sys.Fs.write(box_b, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+
+            let obj_a = "{\"path\":${std.json.encode(box_a)},\"filament\":1,\"copies\":2,\"scale\":1.0,\"rotate\":[0,0,0],\"settings\":{\"sparse_infill_density\":\"10%\"}}"
+            let obj_b = "{\"path\":${std.json.encode(box_b)},\"filament\":2,\"copies\":1,\"scale\":1.2,\"rotate\":[0,0,45],\"settings\":{\"sparse_infill_density\":\"60%\"}}"
+            let args = "{\"objects\":[$obj_a,$obj_b],\"output\":${std.json.encode(out_gc)}}"
+            let (is_err, _, sc) = rpc_call_tool(50, "slice", args)?
+            assert !is_err
+            let obj = sc ?? std.json.Value.Null
+            assert std.sys.Fs.exists(out_gc)?
+            assert (json_num(obj, "layers") ?? 0.0) >= 50.0
+
+            let .Some(.List { items: g_by_tool }) = member(obj, "filament_g_by_tool") else {
+                assert false
+                return
+            }
+            assert g_by_tool.len() == 2
+            let g0 = if g_by_tool[0] is .Number { value } { std.num.parse_f64(value.text)? } else { 0.0 }
+            let g1 = if g_by_tool[1] is .Number { value } { std.num.parse_f64(value.text)? } else { 0.0 }
+            assert g0 > 0.0 && g1 > 0.0
+
+            let gc_bytes = std.sys.Fs.read(out_gc)?
+            let rev = makoslicer.review(gc_bytes.view_of(), (250.0, 250.0, 250.0))
+            assert rev.problems.is_empty()
+        }
+    }
+}
+
+test "mcp analyze_printability, render_preview and convert_model accept objects plates" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_obj_tools")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let box_a = dir.join("box_a.stl")?
+            let box_b = dir.join("box_b.stl")?
+            let out_3mf = dir.join("plate.3mf")?
+            std.sys.Fs.write(box_a, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+            std.sys.Fs.write(box_b, model.write_stl(mcp_cube_mesh(10.0, 10.0, 12.0)))?
+
+            let objects_json = "[{\"path\":${std.json.encode(box_a)},\"copies\":2,\"scale\":1.0,\"rotate\":[0,0,0],\"filament\":1,\"settings\":{\"sparse_infill_density\":\"15%\"}},{\"path\":${std.json.encode(box_b)},\"copies\":1,\"scale\":1.2,\"rotate\":[0,0,45],\"filament\":2,\"settings\":{\"wall_loops\":3}}]"
+
+            // analyze_printability
+            let (e_an, _, sc_an) = rpc_call_tool(60, "analyze_printability", "{\"objects\":$objects_json}")?
+            assert !e_an
+            let o_an = sc_an ?? std.json.Value.Null
+            assert member(o_an, "fits_bed") == .Some(.Bool { value: true })
+            assert (json_num(o_an, "layers") ?? 0.0) > 50.0
+            let .Some(.List { items: an_objs }) = member(o_an, "objects") else {
+                assert false
+                return
+            }
+            assert an_objs.len() == 3
+
+            // render_preview
+            let pv_res = rpc_call_cached(mut session_cache_new(), 61, "render_preview", "{\"objects\":$objects_json,\"width\":160,\"height\":128}")?
+            assert member(pv_res, "isError") == .Some(.Bool { value: false })
+            let .Some(.List { items: pv_content }) = member(pv_res, "content") else {
+                assert false
+                return
+            }
+            assert pv_content.len() == 2 && text_member(pv_content[1], "type") == .Some("image")
+            let pv_png = std.enc.base64_decode_vec(std.bytes.of_str(text_member(pv_content[1], "data") ?? "").view_of(), .Standard)?
+            let (pw, ph, _, _) = inspect_png(pv_png.view_of())
+            assert pw == 160 && ph == 128
+            let sc_pv = member(pv_res, "structuredContent") ?? std.json.Value.Null
+            assert (json_num(sc_pv, "segments_drawn") ?? 0.0) > 20.0
+
+            // convert_model (convert_tool uses objects without per-object settings)
+            let conv_objs = "[{\"path\":${std.json.encode(box_a)},\"copies\":2,\"scale\":1.5,\"rotate\":[0,0,45]},{\"path\":${std.json.encode(box_b)},\"copies\":1}]"
+            let (e_cv, _, sc_cv) = rpc_call_tool(62, "convert_model", "{\"objects\":$conv_objs,\"output\":${std.json.encode(out_3mf)}}")?
+            assert !e_cv
+            let o_cv = sc_cv ?? std.json.Value.Null
+            assert json_num(o_cv, "objects") == .Some(3.0)
+            assert json_num(o_cv, "triangles") == .Some(36.0)
+            assert json_num(o_cv, "open_edges_after") == .Some(0.0)
+            let loaded = model.load("plate.3mf", std.sys.Fs.read(out_3mf)?)?
+            assert loaded.objects.len() == 3
+        }
+    }
+}
+
+test "mcp objects validation rejects conflicting, empty, oversized and invalid specs" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_obj_bad")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            let out_gc = dir.join("out.gcode")?
+            let out_3mf = dir.join("out.3mf")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+            let c_enc = std.json.encode(cube)
+
+            // Both models and objects refused across plate tools.
+            let (e_b1, t_b1, _) = rpc_call_tool(70, "slice", "{\"models\":[$c_enc],\"objects\":[{\"path\":$c_enc}],\"output\":${std.json.encode(out_gc)}}")?
+            assert e_b1 && t_b1.contains("not both")
+            let (e_b2, t_b2, _) = rpc_call_tool(71, "analyze_printability", "{\"models\":[$c_enc],\"objects\":[{\"path\":$c_enc}]}")?
+            assert e_b2 && t_b2.contains("not both")
+            let (e_b3, t_b3, _) = rpc_call_tool(72, "render_preview", "{\"models\":[$c_enc],\"objects\":[{\"path\":$c_enc}]}")?
+            assert e_b3 && t_b3.contains("not both")
+            let (e_b4, t_b4, _) = rpc_call_tool(73, "convert_model", "{\"models\":[$c_enc],\"objects\":[{\"path\":$c_enc}],\"output\":${std.json.encode(out_3mf)}}")?
+            assert e_b4 && t_b4.contains("not both")
+
+            // Neither models nor objects refused.
+            let (e_n1, _, _) = rpc_call_tool(74, "slice", "{\"output\":${std.json.encode(out_gc)}}")?
+            assert e_n1
+            let (e_n2, _, _) = rpc_call_tool(75, "analyze_printability", "{}")?
+            assert e_n2
+
+            // Top-level scale, rotate, or copies refused when objects is used.
+            for top in ["\"scale\":2", "\"rotate\":[0,0,90]", "\"copies\":2"] {
+                let (e_top, _, _) = rpc_call_tool(76, "analyze_printability", "{\"objects\":[{\"path\":$c_enc}],$top}")?
+                assert e_top
+            }
+
+            // Total copies > 200 across objects refused.
+            let (e_cp, t_cp, _) = rpc_call_tool(77, "analyze_printability", "{\"objects\":[{\"path\":$c_enc,\"copies\":120},{\"path\":$c_enc,\"copies\":81}]}")?
+            assert e_cp && t_cp.contains("200")
+
+            // Invalid per-object setting key refused.
+            let (e_key, t_key, _) = rpc_call_tool(78, "analyze_printability", "{\"objects\":[{\"path\":$c_enc,\"settings\":{\"no_such_object_key\":1}}]}")?
+            assert e_key && t_key.contains("no_such_object_key")
+        }
+    }
+}
+
+test "mcp compare_settings handles variant, material, rotate, scale, omitted settings and isolated cache" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_cmp_iso")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let tall = dir.join("tall.stl")?
+            let out_gc = dir.join("after.gcode")?
+            std.sys.Fs.write(tall, model.write_stl(mcp_cube_mesh(10.0, 10.0, 30.0)))?
+
+            let cache = session_cache_new()
+            let variants = "[{\"name\":\"base\"},{\"name\":\"rotated\",\"rotate\":[90,0,0]},{\"name\":\"base_again\"},{\"name\":\"scaled\",\"scale\":0.5},{\"name\":\"fine_petg\",\"variant\":\"0.12 Fine\",\"material\":\"PETG\"}]"
+            let r = rpc_call_cached(mut cache, 80, "compare_settings", "{\"models\":[${std.json.encode(tall)}],\"variants\":$variants}")?
+            assert member(r, "isError") == .Some(.Bool { value: false })
+            let sc = member(r, "structuredContent") ?? std.json.Value.Null
+            let .Some(.List { items: rows }) = member(sc, "variants") else {
+                assert false
+                return
+            }
+            assert rows.len() == 5
+
+            let l_base = json_num(rows[0], "layers") ?? 0.0
+            let l_rot = json_num(rows[1], "layers") ?? 0.0
+            let l_after = json_num(rows[2], "layers") ?? 0.0
+            let l_scale = json_num(rows[3], "layers") ?? 0.0
+            let l_fine = json_num(rows[4], "layers") ?? 0.0
+
+            // 30mm tall box at 0.2mm = 150 layers; rotated 90 deg -> 10mm tall = 50 layers.
+            assert l_base == 150.0
+            assert l_rot == 50.0
+            assert l_after == 150.0
+            assert l_scale == 75.0
+            assert l_fine > 200.0
+
+            // Subsequent slice on the same cache hits the untransformed base session.
+            let hits_before = cache.hits
+            let s_res = rpc_call_cached(mut cache, 81, "slice", "{\"models\":[${std.json.encode(tall)}],\"output\":${std.json.encode(out_gc)}}")?
+            assert member(s_res, "isError") == .Some(.Bool { value: false })
+            assert cache.hits == hits_before + 1
+            let s_sc = member(s_res, "structuredContent") ?? std.json.Value.Null
+            assert json_num(s_sc, "layers") == .Some(150.0)
+        }
+    }
+}
+
+test "mcp compare_settings sorts ascending by metric with error variants last" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_cmp_sort")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(15.0, 15.0, 15.0)))?
+
+            let variants = "[{\"name\":\"slow_heavy\",\"settings\":{\"layer_height\":0.12,\"sparse_infill_density\":\"60%\"}},{\"name\":\"bad\",\"settings\":{\"layer_height\":0.0}},{\"name\":\"fast_light\",\"settings\":{\"layer_height\":0.28,\"sparse_infill_density\":\"10%\"}},{\"name\":\"mid\",\"settings\":{\"layer_height\":0.20,\"sparse_infill_density\":\"25%\"}}]"
+            let metrics: [str; 3] = ["print_seconds", "filament_g", "cost"]
+            for m_idx in 0..3 {
+                let metric = metrics[m_idx]
+                let (is_err, _, sc) = rpc_call_tool(90 + m_idx, "compare_settings", "{\"models\":[${std.json.encode(cube)}],\"variants\":$variants,\"sort_by\":${std.json.encode(metric)}}")?
+                assert !is_err
+                let obj = sc ?? std.json.Value.Null
+                let .Some(.List { items: rows }) = member(obj, "variants") else {
+                    assert false
+                    return
+                }
+                assert rows.len() == 4
+                let m0 = json_num(rows[0], metric) ?? -1.0
+                let m1 = json_num(rows[1], metric) ?? -1.0
+                let m2 = json_num(rows[2], metric) ?? -1.0
+                assert m0 >= 0.0 && m0 <= m1 && m1 <= m2
+                assert text_member(rows[3], "name") == .Some("bad")
+                assert text_member(rows[3], "error") is .Some(_)
+                assert member(rows[3], metric) is .None
+                assert text_member(obj, "best_variant") == text_member(rows[0], "name")
+            }
+        }
+    }
+}
+
+test "mcp compare_settings budgets annotate within_budget and pick best_variant or null" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_cmp_bud")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(15.0, 15.0, 15.0)))?
+
+            // Ordered slow_heavy first, fast_light second, bad third so input-order test exercises skipping over-budget row.
+            let variants = "[{\"name\":\"slow_heavy\",\"settings\":{\"layer_height\":0.12,\"sparse_infill_density\":\"60%\"}},{\"name\":\"fast_light\",\"settings\":{\"layer_height\":0.28,\"sparse_infill_density\":\"10%\"}},{\"name\":\"bad\",\"settings\":{\"layer_height\":0.0}}]"
+            let (e_ref, _, sc_ref) = rpc_call_tool(100, "compare_settings", "{\"models\":[${std.json.encode(cube)}],\"variants\":$variants}")?
+            assert !e_ref
+            let .Some(.List { items: ref_rows }) = member(sc_ref ?? std.json.Value.Null, "variants") else {
+                assert false
+                return
+            }
+            let slow_s = json_num(ref_rows[0], "print_seconds") ?? 0.0
+            let slow_g = json_num(ref_rows[0], "filament_g") ?? 0.0
+            let fast_s = json_num(ref_rows[1], "print_seconds") ?? 0.0
+            let fast_g = json_num(ref_rows[1], "filament_g") ?? 0.0
+            assert fast_s < slow_s && fast_g < slow_g
+
+            let mid_minutes = (fast_s + slow_s) / 120.0
+            let mid_grams = (fast_g + slow_g) / 2.0
+
+            // Input order: slow_heavy fails budget, fast_light fits -> best_variant == "fast_light".
+            let (e_bud, _, sc_bud) = rpc_call_tool(101, "compare_settings", "{\"models\":[${std.json.encode(cube)}],\"variants\":$variants,\"max_minutes\":$mid_minutes,\"max_grams\":$mid_grams}")?
+            assert !e_bud
+            let o_bud = sc_bud ?? std.json.Value.Null
+            let .Some(.List { items: b_rows }) = member(o_bud, "variants") else {
+                assert false
+                return
+            }
+            assert member(b_rows[0], "within_budget") == .Some(.Bool { value: false })
+            assert member(b_rows[1], "within_budget") == .Some(.Bool { value: true })
+            assert member(b_rows[2], "within_budget") is .None
+            assert text_member(o_bud, "best_variant") == .Some("fast_light")
+
+            // Impossible budget: all non-error variants false, best_variant is null.
+            let (e_imp, _, sc_imp) = rpc_call_tool(102, "compare_settings", "{\"models\":[${std.json.encode(cube)}],\"variants\":$variants,\"max_minutes\":0.0001,\"max_grams\":0.0001}")?
+            assert !e_imp
+            let o_imp = sc_imp ?? std.json.Value.Null
+            let .Some(.List { items: i_rows }) = member(o_imp, "variants") else {
+                assert false
+                return
+            }
+            assert member(i_rows[0], "within_budget") == .Some(.Bool { value: false })
+            assert member(i_rows[1], "within_budget") == .Some(.Bool { value: false })
+            assert member(o_imp, "best_variant") == .Some(.Null)
+        }
+    }
+}
+
+test "mcp compare_settings emits monotonic progress 1..N across all variants" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_cmp_prog")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(10.0, 10.0, 20.0)))?
+            let policy = mcp_policy_open()
+
+            let variants = "[{\"name\":\"v1\"},{\"name\":\"v2\",\"rotate\":[90,0,0]},{\"name\":\"v3\",\"material\":\"PETG\"},{\"name\":\"v4\",\"settings\":{\"layer_height\":0.0}}]"
+            let (is_err, _, _, prog) = rpc_call_tool_policy(110, "compare_settings", "{\"models\":[${std.json.encode(cube)}],\"variants\":$variants}", policy, "{\"progressToken\":\"cmp-3b\"}")?
+            assert !is_err
+            assert prog.len() == 4
+            for i in 0..4 {
+                let n = parse_json(prog[i])?
+                assert text_member(n, "method") == .Some("notifications/progress")
+                let params = member(n, "params") ?? std.json.Value.Null
+                assert text_member(params, "progressToken") == .Some("cmp-3b")
+                assert json_num(params, "progress") == .Some((i + 1).to_f64())
+                assert json_num(params, "total") == .Some(4.0)
+            }
+        }
+    }
+}
+
+test "mcp slice embeds valid 128x128 PNG thumbnail and passes review" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_th_sl")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            let out_gc = dir.join("thumb_slice.gcode")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(12.0, 12.0, 12.0)))?
+
+            let (is_err, _, sc) = rpc_call_tool(120, "slice", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_gc)},\"thumbnail\":true,\"thumbnail_size\":128}")?
+            assert !is_err
+            let obj = sc ?? std.json.Value.Null
+            let tb = (json_num(obj, "thumbnail_bytes") ?? 0.0).to_u64()
+            assert tb > 0
+            let gc_text = std.sys.Fs.read_text(out_gc)?
+            assert_gcode_thumbnail(gc_text, 128, tb)?
+        }
+    }
+}
+
+test "mcp calibrate embeds valid 96x96 PNG thumbnail and passes review" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_th_cal")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let out_gc = dir.join("thumb_flow.gcode")?
+
+            let (is_err, _, sc) = rpc_call_tool(121, "calibrate", "{\"kind\":\"flow\",\"output\":${std.json.encode(out_gc)},\"thumbnail\":true,\"thumbnail_size\":96}")?
+            assert !is_err
+            let obj = sc ?? std.json.Value.Null
+            assert text_member(obj, "kind") == .Some("flow")
+            let tb = (json_num(obj, "thumbnail_bytes") ?? 0.0).to_u64()
+            assert tb > 0
+            let gc_text = std.sys.Fs.read_text(out_gc)?
+            assert_gcode_thumbnail(gc_text, 96, tb)?
+        }
+    }
+}
+
+test "mcp slice and calibrate refuse invalid thumbnail_size" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_th_bad")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            let out_sl = dir.join("bad_sl.gcode")?
+            let out_ca = dir.join("bad_ca.gcode")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+
+            for bad in ["64", "1024", "128.5"] {
+                let (es, ts, _) = rpc_call_tool(130, "slice", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_sl)},\"thumbnail\":true,\"thumbnail_size\":$bad}")?
+                assert es && ts.contains("96 to 512")
+
+                let (ec, tc, _) = rpc_call_tool(131, "calibrate", "{\"kind\":\"flow\",\"output\":${std.json.encode(out_ca)},\"thumbnail\":true,\"thumbnail_size\":$bad}")?
+                assert ec && tc.contains("96 to 512")
+            }
+            assert !std.sys.Fs.exists(out_sl)? && !std.sys.Fs.exists(out_ca)?
+        }
+    }
+}
+
+test "mcp compare_settings re-arranges on bed-size change and replaces object scale uniformly" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_3b_cmp_bed")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(20.0, 20.0, 20.0)))?
+
+            // Shrinking bed_size_x/y to 100x100 from default 250x250 must re-center instead of failing off-bed.
+            let (e1, _, sc1) = rpc_call_tool(
+                140,
+                "compare_settings",
+                "{\"models\":[${std.json.encode(cube)}],\"variants\":[{\"name\":\"small_bed\",\"settings\":{\"bed_size_x\":100,\"bed_size_y\":100}}]}",
+            )?
+            assert !e1
+            let .Some(.List { items: r1 }) = member(sc1 ?? std.json.Value.Null, "variants") else {
+                assert false
+                return
+            }
+            assert r1.len() == 1
+            assert text_member(r1[0], "error") is .None
+            assert (json_num(r1[0], "layers") ?? 0.0) == 100.0
+
+            // Variant scale replaces object scale uniformly for both models and objects plates.
+            let (e2, _, sc2) = rpc_call_tool(
+                141,
+                "compare_settings",
+                "{\"objects\":[{\"path\":${std.json.encode(cube)},\"scale\":2.0}],\"variants\":[{\"name\":\"half\",\"scale\":0.5}]}",
+            )?
+            assert !e2
+            let .Some(.List { items: r2 }) = member(sc2 ?? std.json.Value.Null, "variants") else {
+                assert false
+                return
+            }
+            assert r2.len() == 1
+            assert (json_num(r2[0], "layers") ?? 0.0) == 50.0
+        }
+    }
+}

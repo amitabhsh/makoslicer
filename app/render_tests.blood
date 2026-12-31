@@ -415,3 +415,100 @@ test "render_plan handles 100000 segments cleanly" {
     let (dw, dh, _) = decode_png_rgb(res.png.view_of())?
     assert dw == 640 && dh == 480
 }
+
+test "gcode_thumbnail_block formats valid Klipper PNG thumbnail and preserves review" {
+    provide { std.tasks.PoolTasks } {
+        let s = conf.Settings {}
+        let scene = model.Scene {
+            objects: [model.Object { name: "cube", mesh: render_cube_mesh(20.0, 20.0, 6.0) }],
+        }
+        let _ = makoslicer.place(mut scene, s)
+        let session = engine.Session.new(move scene)
+        let made = session.slice(s, false)?
+
+        let (block1, png_len1) = makoslicer.gcode_thumbnail_block(made.plan, s, 128)
+        let (block2, png_len2) = makoslicer.gcode_thumbnail_block(made.plan, s, 128)
+        assert png_len1 > 33
+        assert png_len1 == png_len2
+        assert block1.len() == block2.len()
+        for i in 0..block1.len() { assert block1[i] == block2[i] }
+
+        let text = std.bytes.to_str(block1.view_of())?
+        assert text.starts_with("; thumbnail begin 128x128 ")
+        assert text.ends_with("; thumbnail end\n\n")
+
+        let lines = text.split("\n")
+        // Ends with "\n\n", so split yields two trailing empty strings.
+        assert lines.len() >= 5
+        assert lines[lines.len() - 1] == ""
+        assert lines[lines.len() - 2] == ""
+        assert lines[lines.len() - 3] == "; thumbnail end"
+
+        let header = lines[0]
+        let prefix = "; thumbnail begin 128x128 "
+        let declared_s: view str = header[prefix.len()..header.len()]
+        let declared_len = std.num.parse_u64(declared_s)?
+        assert declared_len > 0
+
+        let payload = std.bytes.Bytes.with_capacity(declared_len)
+        for i in 1..(lines.len() - 3) {
+            let line = lines[i]
+            assert line.starts_with("; ")
+            let chunk: view str = line[2..line.len()]
+            assert !chunk.is_empty() && chunk.len() <= 78
+            payload.push_str(chunk)
+        }
+        assert payload.len() == declared_len
+
+        let png = std.enc.base64_decode_vec(payload.view_of(), .Standard)?
+        assert png.len() == png_len1
+        let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+        for i in 0..8 { assert png[i] == sig[i] }
+        let (pw, ph, rgb) = decode_png_rgb(png.view_of())?
+        assert pw == 128 && ph == 128
+        assert rgb.len() == 128 * 128 * 3
+
+        let bed = (s.bed_size_x, s.bed_size_y, s.printable_height)
+        let orig_review = makoslicer.review(made.out.text.view_of(), bed)
+        assert orig_review.problems.is_empty()
+
+        let combined = makoslicer.prepend_bytes(block1.view_of(), made.out.text.view_of())
+        assert combined.len() == block1.len() + made.out.text.len()
+        for i in 0..block1.len() { assert combined[i] == block1[i] }
+        let tail_off = block1.len()
+        for i in 0..made.out.text.len() { assert combined[tail_off + i] == made.out.text[i] }
+
+        let comb_review = makoslicer.review(combined.view_of(), bed)
+        assert comb_review.problems.is_empty()
+        assert comb_review.layers == orig_review.layers
+        assert (comb_review.filament_mm - orig_review.filament_mm).abs() < 1.0e-9
+    }
+}
+
+test "gcode_thumbnail_block clamps sizes and prepend_bytes handles empties" {
+    let empty_plan = path.Plan { layers: [], objects: [] }
+    let s = conf.Settings {}
+
+    let (b_def, len_def) = makoslicer.gcode_thumbnail_block(empty_plan, s, 0)
+    let t_def = std.bytes.to_str(b_def.view_of())?
+    assert t_def.starts_with("; thumbnail begin 300x300 ")
+    assert len_def > 33
+
+    let (b_lo, len_lo) = makoslicer.gcode_thumbnail_block(empty_plan, s, 32)
+    let t_lo = std.bytes.to_str(b_lo.view_of())?
+    assert t_lo.starts_with("; thumbnail begin 96x96 ")
+    assert len_lo > 33
+
+    let (b_hi, len_hi) = makoslicer.gcode_thumbnail_block(empty_plan, s, 1024)
+    let t_hi = std.bytes.to_str(b_hi.view_of())?
+    assert t_hi.starts_with("; thumbnail begin 512x512 ")
+    assert len_hi > 33
+
+    let head = std.bytes.of_str("abc")
+    let tail = std.bytes.of_str("defg")
+    let empty: [u8; 0] = []
+    assert (std.bytes.to_str(makoslicer.prepend_bytes(head.view_of(), tail.view_of()).view_of())?) == "abcdefg"
+    assert (std.bytes.to_str(makoslicer.prepend_bytes(empty, tail.view_of()).view_of())?) == "defg"
+    assert (std.bytes.to_str(makoslicer.prepend_bytes(head.view_of(), empty).view_of())?) == "abc"
+    assert makoslicer.prepend_bytes(empty, empty).is_empty()
+}

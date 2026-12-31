@@ -1,0 +1,247 @@
+/// Profile directory validation, recursive `inherits` resolution with sandbox enforcement,
+/// and effective-settings JSON formatting.
+namespace makoslicer
+
+/// Maximum number of parent hops allowed when resolving profile `inherits` chains.
+priv const MAX_INHERIT_DEPTH: u64 = 16
+
+/// Maximum file size in bytes read for any profile file or directory scan candidate.
+priv const MAX_PROFILE_SCAN_BYTES: u64 = 4_194_304
+
+/// Maximum number of `.json` files scanned per parent lookup across search directories.
+priv const MAX_PROFILE_SCAN_FILES: u64 = 512
+
+/// Maximum cumulative bytes read during a single parent lookup scan across search directories.
+priv const MAX_PROFILE_SCAN_TOTAL_BYTES: u64 = 16_777_216
+
+/// Tracks canonical profile paths applied (parent-before-child) and unresolved parent names.
+priv struct ProfileOutcome {
+    resolved: Vec<str>
+    missing: Vec<str>
+}
+
+/// Creates an empty `ProfileOutcome`.
+priv fn profile_outcome_new() -> ProfileOutcome {
+    ProfileOutcome { resolved: [], missing: [] }
+}
+
+/// Expands `~` and `~/` prefixes using `HOME`.
+priv fn expand_profile_dir(raw: str) -> str needs { std.sys.Env } fails { makoslicer.Stop } {
+    if raw == "~" {
+        if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+            return home
+        }
+        fail makoslicer.Stop { why: "HOME is not set, so ~ can't be expanded." }
+    }
+    expand_home(raw)?
+}
+
+/// Validates and deduplicates profile search directories, expanding leading `~` when `expand` is
+/// true and failing if any directory is empty, outside `policy.allow_dirs`, missing, or not a dir.
+priv fn check_profile_dirs(raw_dirs: [str], policy: McpPolicy, expand: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+    let dirs: Vec<str> = []
+    for raw in raw_dirs {
+        if raw.is_empty() {
+            fail makoslicer.Stop { why: "Profile directory path cannot be empty." }
+        }
+        let candidate = if expand {
+            expand_profile_dir(raw)?
+        } else {
+            raw.clone()
+        }
+        let checked = check_read_path(policy, candidate)?
+        let resolved = std.sys.Fs.resolve(checked) catch {
+            std.sys.IoError { .. } => fail makoslicer.Stop { why: "Profile directory $raw does not exist or cannot be resolved." },
+        }
+        let st = std.sys.Fs.stat(resolved) catch {
+            std.sys.IoError { .. } => fail makoslicer.Stop { why: "Profile directory $raw cannot be inspected." },
+        }
+        if st.kind != .Dir {
+            fail makoslicer.Stop { why: "Profile directory $raw is not a directory." }
+        }
+        let clean = strip_trailing_slash(resolved)
+        if !dirs.contains(clean) { dirs.push(clean) }
+    }
+    dirs
+}
+
+/// Resolves `dir`, ensures it lies within `policy.allow_dirs` (when set), and confirms it is a
+/// real directory. Returns `.None` if inaccessible, disallowed, or not a directory.
+priv fn check_dir_allowed(policy: McpPolicy, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => return .None }
+    let clean = strip_trailing_slash(resolved)
+    if !policy.allow_dirs.is_empty() && !any_within_dir(clean, policy.allow_dirs) {
+        return .None
+    }
+    let st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .Dir { return .None }
+    .Some(clean)
+}
+
+/// Validates `cand` against `policy`, resolves it, and checks that it is an ordinary file (and
+/// within `MAX_PROFILE_SCAN_BYTES` when `check_size` is true).
+priv fn resolve_profile_candidate(policy: McpPolicy, cand: str, check_size: bool) -> Option<str> needs { std.sys.Fs } {
+    let checked = check_read_path(policy, cand) catch { makoslicer.Stop { .. } => return .None }
+    let resolved = std.sys.Fs.resolve(checked) catch { std.sys.IoError { .. } => return .None }
+    let st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File { return .None }
+    if check_size && st.len > MAX_PROFILE_SCAN_BYTES { return .None }
+    .Some(resolved)
+}
+
+/// Lists `.json` leaf names in `dir` (ASCII case-insensitive), sorted deterministically by name.
+priv fn sorted_json_entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for e in entries {
+        if std.text.ascii_lower_str(e.name).ends_with(".json") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort_by { a, b => a.cmp(b) }
+    names
+}
+
+/// Searches `dirs` in order for a parent profile matching `inherits` without ever joining
+/// untrusted `inherits` directly onto a directory path.
+/// Pass 1 checks exact leaf filename `<inherits>.json` (case-insensitive); Pass 2 scans `.json`
+/// files in sorted filename order for a matching top-level `"name"` field, bounded by file count
+/// and total bytes read.
+priv fn find_parent_profile(inherits: str, dirs: [str], policy: McpPolicy) -> Option<str> needs { std.sys.Fs } {
+    let target_low = std.text.ascii_lower_str("$inherits.json")
+    let scanned_files: u64 = 0
+    let scanned_bytes: u64 = 0
+    for dir in dirs {
+        let json_names = sorted_json_entries(dir)
+        for name in json_names {
+            if std.text.ascii_lower_str(name) == target_low {
+                let cand = std.path.join(dir, name)
+                if resolve_profile_candidate(policy, cand, true) is .Some(resolved) {
+                    return .Some(resolved)
+                }
+            }
+        }
+        for name in json_names {
+            if scanned_files >= MAX_PROFILE_SCAN_FILES || scanned_bytes >= MAX_PROFILE_SCAN_TOTAL_BYTES {
+                return .None
+            }
+            let cand = std.path.join(dir, name)
+            let .Some(resolved) = resolve_profile_candidate(policy, cand, true) else { continue }
+            scanned_files += 1
+            let remaining = MAX_PROFILE_SCAN_TOTAL_BYTES - scanned_bytes
+            let cap = std.num.min(MAX_PROFILE_SCAN_BYTES, remaining)
+            let bytes = read_file_capped(resolved, cap) catch { makoslicer.Stop { .. } => continue }
+            scanned_bytes += bytes.len()
+            let meta = conf.profile_meta(bytes) catch { conf.BadProfile { .. } => continue }
+            if meta.0 == inherits {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+/// Builds the ordered deduplicated search directory list: the child profile's directory first
+/// (if allowed), followed by each allowed directory from `profile_dirs`.
+priv fn profile_search_dirs(canon: str, profile_dirs: [str], policy: McpPolicy) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if (try std.path.parent(canon)) is .Ok(parent_dir) && !parent_dir.is_empty() {
+        if check_dir_allowed(policy, parent_dir) is .Some(d) {
+            dirs.push(d)
+        }
+    }
+    for raw_dir in profile_dirs {
+        if check_dir_allowed(policy, raw_dir) is .Some(d) {
+            if !dirs.contains(d) { dirs.push(d) }
+        }
+    }
+    dirs
+}
+
+/// Loads `raw_path` and recursively applies any inherited parent profiles before applying it to
+/// `s`. Enforces `policy`, detects cycles, and bounds inheritance depth to `MAX_INHERIT_DEPTH`.
+priv fn apply_profile_chain(mut s: conf.Settings, raw_path: str, profile_dirs: [str], policy: McpPolicy, mut notes: Vec<str>, mut ignored: Vec<str>, mut outcome: ProfileOutcome) needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let visiting: Vec<str> = []
+    apply_profile_rec(mut s, raw_path, profile_dirs, policy, mut notes, mut ignored, mut outcome, mut visiting, 0)?
+}
+
+/// Recursive helper for `apply_profile_chain`.
+priv fn apply_profile_rec(mut s: conf.Settings, raw_path: str, profile_dirs: [str], policy: McpPolicy, mut notes: Vec<str>, mut ignored: Vec<str>, mut outcome: ProfileOutcome, mut visiting: Vec<str>, depth: u64) needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let checked = check_read_path(policy, raw_path)?
+    let canon = std.sys.Fs.resolve(checked) catch {
+        std.sys.IoError { .. } => fail makoslicer.Stop { why: "can't read $raw_path" },
+    }
+    if visiting.contains(canon) {
+        fail makoslicer.Stop { why: "Profile inheritance cycle detected involving $canon." }
+    }
+    if depth > MAX_INHERIT_DEPTH {
+        fail makoslicer.Stop { why: "Profile inheritance depth exceeded $MAX_INHERIT_DEPTH levels at $canon." }
+    }
+    let bytes = read_file_capped(canon, MAX_PROFILE_SCAN_BYTES)?
+    let (_, raw_inherits) = conf.profile_meta(bytes) catch {
+        conf.BadProfile { message } => fail makoslicer.Stop { why: "$raw_path is not a profile: $message" },
+    }
+    let inherits = raw_inherits.trim()
+    if !inherits.is_empty() {
+        let search_dirs = profile_search_dirs(canon, profile_dirs, policy)
+        if find_parent_profile(inherits, search_dirs, policy) is .Some(parent_path) {
+            if visiting.contains(parent_path) {
+                fail makoslicer.Stop { why: "Profile inheritance cycle detected involving $parent_path." }
+            }
+            if !outcome.resolved.contains(parent_path) {
+                let saved_len = visiting.len()
+                visiting.push(canon.clone())
+                apply_profile_rec(mut s, parent_path, profile_dirs, policy, mut notes, mut ignored, mut outcome, mut visiting, depth + 1)?
+                visiting.truncate(saved_len)
+            }
+        } else {
+            if !outcome.missing.contains(inherits) {
+                outcome.missing.push(inherits.clone())
+            }
+            notes.push("$raw_path inherits \"$inherits\", which was not found in its directory or profile_dirs.")
+        }
+    }
+    let report = conf.load_profile(mut s, bytes) catch {
+        conf.BadProfile { message } => fail makoslicer.Stop { why: "$raw_path is not a profile: $message" },
+    }
+    if !outcome.resolved.contains(canon) {
+        outcome.resolved.push(canon)
+    }
+    if !report.ignored.is_empty() {
+        notes.push("$raw_path: ${report.applied.len()} settings read, ${report.ignored.len()} not supported")
+    }
+    for k in report.ignored {
+        if !ignored.contains(k) { ignored.push(k.clone()) }
+    }
+}
+
+/// Formats `s` as a flat JSON object ordered by `conf.keys()`. When `only_changed` is true, keys
+/// matching `conf.Settings.default()` are omitted. For multi-extruder settings, filament keys emit
+/// a JSON array of per-extruder values.
+priv fn effective_settings_json(s: conf.Settings, only_changed: bool) -> str {
+    let def = conf.Settings.default()
+    let rows: Vec<str> = []
+    let multi = s.filaments.len() > 1
+    for k in conf.keys() {
+        if multi && k.category == "Filament" {
+            let def_val = def.get(k.key) ?? ""
+            let vals: Vec<str> = []
+            let changed = false
+            for j in 0..s.filaments.len() {
+                let v = s.get("${k.key}[$j]") ?? ""
+                if v != def_val { changed = true }
+                vals.push(std.json.encode(v))
+            }
+            if !only_changed || changed {
+                rows.push("${std.json.encode(k.key)}:[${std.text.join(vals, ",")}]")
+            }
+        } else {
+            let val = s.get(k.key) ?? ""
+            let def_val = def.get(k.key) ?? ""
+            if !only_changed || val != def_val {
+                rows.push("${std.json.encode(k.key)}:${std.json.encode(val)}")
+            }
+        }
+    }
+    "{${std.text.join(rows, ",")}}"
+}

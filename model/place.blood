@@ -112,6 +112,20 @@ priv fn place_size(m: model.Mesh) -> (f64, f64) {
     ((b.max.x - b.min.x).to_f64(), (b.max.y - b.min.y).to_f64())
 }
 
+/// One candidate packing of the scene's objects onto the bed.
+priv struct PlacePlan {
+    px: Vec<f64>
+    py: Vec<f64>
+    rot90: Vec<bool>
+    width: f64
+    height: f64
+}
+
+/// The width and depth of a size pair, swapped when rotated 90 degrees about z.
+priv fn place_orient(size: (f64, f64), rot: bool) -> (f64, f64) {
+    if rot { (size.1, size.0) } else { size }
+}
+
 /// The shelf order: deeper objects first, then wider ones, then the scene's own order.
 priv fn place_order(sa: (f64, f64), sb: (f64, f64), a: u64, b: u64) -> std.Ordering {
     if sa.1 != sb.1 { return if sa.1 > sb.1 { .Less } else { .Greater } }
@@ -119,19 +133,72 @@ priv fn place_order(sa: (f64, f64), sb: (f64, f64), a: u64, b: u64) -> std.Order
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
-/// Puts the objects of the scene on the bed, which runs from (0, 0) to (`bed_x`, `bed_y`). Objects go
-/// in shelves, largest first, with `gap` millimetres between neighbours, and the whole block is
-/// centred on the bed. Only the x and y positions change. Returns false, and leaves the scene as it
-/// was, when the objects do not fit.
-pub fn model.arrange(mut s: model.Scene, bed_x: f64, bed_y: f64, gap: f64) -> bool {
-    let n = s.objects.len()
-    let sizes: Vec<(f64, f64)> = Vec.with_capacity(n)
-    for o in s.objects { sizes.push(place_size(o.mesh)) }
+/// The max-dimension order: longest side first, then shortest side, then the scene's own order.
+priv fn place_order_max(sa: (f64, f64), sb: (f64, f64), a: u64, b: u64) -> std.Ordering {
+    let max_a = std.f64.max(sa.0, sa.1)
+    let max_b = std.f64.max(sb.0, sb.1)
+    if max_a != max_b { return if max_a > max_b { .Less } else { .Greater } }
+    let min_a = std.f64.min(sa.0, sa.1)
+    let min_b = std.f64.min(sb.0, sb.1)
+    if min_a != min_b { return if min_a > min_b { .Less } else { .Greater } }
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Whether rotating makes the box landscape, unless landscape would exceed `bed_x` while portrait fits.
+priv fn place_pref_landscape(size: (f64, f64), bed_x: f64) -> bool {
+    let (w, d) = size
+    if w >= d { w > bed_x && d <= bed_x } else { !(d > bed_x && w <= bed_x) }
+}
+
+/// Whether rotating makes the box portrait, when portrait fits within the bed.
+priv fn place_pref_portrait(size: (f64, f64), bed_x: f64, bed_y: f64) -> bool {
+    let (w, d) = size
+    if w >= d {
+        !(w > bed_y || d > bed_x)
+    } else {
+        (d > bed_y || w > bed_x) && (d <= bed_x && w <= bed_y)
+    }
+}
+
+/// Chooses the better orientation for the current shelf, if either fits within `bed_x`.
+priv fn place_pick_current(size: (f64, f64), pref_rot: bool, x: f64, row: f64, bed_x: f64) -> Option<bool> {
+    let (w0, d0) = size
+    let (w1, d1) = (d0, w0)
+    let fit0 = x + w0 <= bed_x
+    let fit1 = x + w1 <= bed_x
+    if !fit0 && !fit1 { return .None }
+    if fit0 && !fit1 { return .Some(false) }
+    if fit1 && !fit0 { return .Some(true) }
+    let h0 = std.f64.max(row, d0)
+    let h1 = std.f64.max(row, d1)
+    if h0 != h1 { return .Some(h1 < h0) }
+    if w0 != w1 { return .Some(w1 < w0) }
+    .Some(pref_rot)
+}
+
+/// Chooses an orientation for a new shelf that fits within `bed_x`.
+priv fn place_pick_new_shelf(size: (f64, f64), bed_x: f64, pref_rot: bool, prefer_pref: bool) -> Option<bool> {
+    let (w0, d0) = size
+    let (w1, d1) = (d0, w0)
+    let fit0 = w0 <= bed_x
+    let fit1 = w1 <= bed_x
+    if !fit0 && !fit1 { return .None }
+    if fit0 && !fit1 { return .Some(false) }
+    if fit1 && !fit0 { return .Some(true) }
+    if prefer_pref { return .Some(pref_rot) }
+    if d0 != d1 { return .Some(d1 < d0) }
+    .Some(pref_rot)
+}
+
+/// Packs objects in their given orientations onto shelves without rotation.
+priv fn place_pack_unrotated(sizes: [(f64, f64)], bed_x: f64, bed_y: f64, gap: f64) -> Option<PlacePlan> {
+    let n = sizes.len()
     let order: Vec<u64> = Vec.with_capacity(n)
     for i in 0..n { order.push(i) }
     order.sort_by { a, b => place_order(sizes[a], sizes[b], a, b) }
     let px: Vec<f64> = Vec.filled(n, 0.0)
     let py: Vec<f64> = Vec.filled(n, 0.0)
+    let rot90: Vec<bool> = Vec.filled(n, false)
     let x: f64 = 0.0
     let y: f64 = 0.0
     let row: f64 = 0.0
@@ -139,7 +206,7 @@ pub fn model.arrange(mut s: model.Scene, bed_x: f64, bed_y: f64, gap: f64) -> bo
     for k in 0..n {
         let i = order[k]
         let (dx, dy) = sizes[i]
-        if dx > bed_x { return false }
+        if dx > bed_x { return .None }
         if x > 0.0 && x + dx > bed_x {
             y += row + gap
             x = 0.0
@@ -152,15 +219,119 @@ pub fn model.arrange(mut s: model.Scene, bed_x: f64, bed_y: f64, gap: f64) -> bo
         width = std.f64.max(width, x - gap)
     }
     let height = y + row
-    if width > bed_x || height > bed_y { return false }
-    let ox = (bed_x - width) / 2.0
-    let oy = (bed_y - height) / 2.0
+    if width > bed_x || height > bed_y { return .None }
+    .Some(PlacePlan { px, py, rot90, width, height })
+}
+
+/// Packs objects onto shelves, allowing 90 degree Z-rotation per object to fit better.
+priv fn place_pack_adaptive(
+    sizes: [(f64, f64)],
+    order: [u64],
+    pref_rot: [bool],
+    bed_x: f64,
+    bed_y: f64,
+    gap: f64,
+    prefer_pref: bool,
+) -> Option<PlacePlan> {
+    let n = sizes.len()
+    let px: Vec<f64> = Vec.filled(n, 0.0)
+    let py: Vec<f64> = Vec.filled(n, 0.0)
+    let rot90: Vec<bool> = Vec.filled(n, false)
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let row: f64 = 0.0
+    let width: f64 = 0.0
+    for k in 0..n {
+        let i = order[k]
+        let s = sizes[i]
+        let rot = false
+        let on_shelf = false
+        if x > 0.0 {
+            if place_pick_current(s, pref_rot[i], x, row, bed_x) is .Some(r) {
+                rot = r
+                on_shelf = true
+            }
+        }
+        if !on_shelf {
+            if x > 0.0 {
+                y += row + gap
+                x = 0.0
+                row = 0.0
+            }
+            let .Some(r) = place_pick_new_shelf(s, bed_x, pref_rot[i], prefer_pref) else { return .None }
+            rot = r
+        }
+        let (dx, dy) = place_orient(s, rot)
+        px[i] = x
+        py[i] = y
+        rot90[i] = rot
+        x += dx + gap
+        row = std.f64.max(row, dy)
+        width = std.f64.max(width, x - gap)
+    }
+    let height = y + row
+    if width > bed_x || height > bed_y { return .None }
+    .Some(PlacePlan { px, py, rot90, width, height })
+}
+
+/// Builds a shelf-sorted adaptive plan from preferred orientations.
+priv fn place_strategy_oriented(
+    sizes: [(f64, f64)],
+    pref_rot: [bool],
+    bed_x: f64,
+    bed_y: f64,
+    gap: f64,
+    prefer_pref: bool,
+) -> Option<PlacePlan> {
+    let n = sizes.len()
+    let eff: Vec<(f64, f64)> = Vec.with_capacity(n)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        eff.push(place_orient(sizes[i], pref_rot[i]))
+        order.push(i)
+    }
+    order.sort_by { a, b => place_order(eff[a], eff[b], a, b) }
+    place_pack_adaptive(sizes, order.view_of(), pref_rot, bed_x, bed_y, gap, prefer_pref)
+}
+
+/// Builds a greedy adaptive plan sorted by longest side first, then shortest side.
+priv fn place_strategy_max_dim(sizes: [(f64, f64)], bed_x: f64, bed_y: f64, gap: f64) -> Option<PlacePlan> {
+    let n = sizes.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let pref_rot: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+        pref_rot.push(sizes[i].0 < sizes[i].1)
+    }
+    order.sort_by { a, b => place_order_max(sizes[a], sizes[b], a, b) }
+    place_pack_adaptive(sizes, order.view_of(), pref_rot.view_of(), bed_x, bed_y, gap, false)
+}
+
+/// Keeps the plan with the smaller bounding-box area, breaking ties in favour of `best`.
+priv fn place_pick_better(move best: Option<PlacePlan>, move cand: Option<PlacePlan>) -> Option<PlacePlan> {
+    let .Some(c) = cand else { return best }
+    let .Some(b) = best else { return .Some(c) }
+    if c.width * c.height < b.width * b.height { .Some(c) } else { .Some(b) }
+}
+
+/// Applies a packing plan to `s`, rotating marked meshes 90 degrees CCW about z before centring.
+priv fn place_apply(mut s: model.Scene, plan: PlacePlan, bed_x: f64, bed_y: f64) {
+    let ox = (bed_x - plan.width) / 2.0
+    let oy = (bed_y - plan.height) / 2.0
     let k: u64 = 0
     for o in mut s.objects {
         if o.mesh.verts.len() > 0 {
+            if plan.rot90[k] {
+                for v in mut o.mesh.verts {
+                    let nx = -v.y
+                    let ny = v.x
+                    v.x = nx
+                    v.y = ny
+                }
+            }
             let lo = o.mesh.bounds().min
-            let sx = ox + px[k] - lo.x.to_f64()
-            let sy = oy + py[k] - lo.y.to_f64()
+            let sx = ox + plan.px[k] - lo.x.to_f64()
+            let sy = oy + plan.py[k] - lo.y.to_f64()
             for v in mut o.mesh.verts {
                 v.x = (v.x.to_f64() + sx).to_f32()
                 v.y = (v.y.to_f64() + sy).to_f32()
@@ -168,5 +339,43 @@ pub fn model.arrange(mut s: model.Scene, bed_x: f64, bed_y: f64, gap: f64) -> bo
         }
         k += 1
     }
+}
+
+/// Puts the objects of the scene on the bed, which runs from (0, 0) to (`bed_x`, `bed_y`). Objects go
+/// in shelves, largest first, with `gap` millimetres between neighbours, and the whole block is
+/// centred on the bed. When unrotated shelves do not fit, tries deterministic 90 degree Z-rotation
+/// strategies and applies the fitting plan with the smallest bounding-box area. Only x and y change
+/// (and z-rotations are exact quarter turns). Returns false, and leaves the scene as it was, when the
+/// objects do not fit.
+pub fn model.arrange(mut s: model.Scene, bed_x: f64, bed_y: f64, gap: f64) -> bool {
+    if !(bed_x.is_finite() && bed_y.is_finite() && bed_x > 0.0 && bed_y > 0.0 && gap.is_finite() && gap >= 0.0) {
+        return false
+    }
+    let n = s.objects.len()
+    let sizes: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for o in s.objects {
+        for v in o.mesh.verts {
+            if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) { return false }
+        }
+        let sz = place_size(o.mesh)
+        if !(sz.0.is_finite() && sz.1.is_finite()) { return false }
+        sizes.push(sz)
+    }
+    if place_pack_unrotated(sizes.view_of(), bed_x, bed_y, gap) is .Some(plan) {
+        place_apply(mut s, plan, bed_x, bed_y)
+        return true
+    }
+    let land_pref: Vec<bool> = Vec.with_capacity(n)
+    let port_pref: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        land_pref.push(place_pref_landscape(sizes[i], bed_x))
+        port_pref.push(place_pref_portrait(sizes[i], bed_x, bed_y))
+    }
+    let best: Option<PlacePlan> = .None
+    best = place_pick_better(move best, place_strategy_oriented(sizes.view_of(), land_pref.view_of(), bed_x, bed_y, gap, false))
+    best = place_pick_better(move best, place_strategy_oriented(sizes.view_of(), port_pref.view_of(), bed_x, bed_y, gap, true))
+    best = place_pick_better(move best, place_strategy_max_dim(sizes.view_of(), bed_x, bed_y, gap))
+    let .Some(plan) = best else { return false }
+    place_apply(mut s, plan, bed_x, bed_y)
     true
 }

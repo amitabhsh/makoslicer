@@ -100,3 +100,120 @@ test "an empty scene arranges trivially" {
     let s = model.Scene { objects: [] }
     assert model.arrange(mut s, 10.0, 10.0, 1.0)
 }
+
+/// Builds a box mesh spanning [0, w] x [0, d] x [0, h] by scaling the fixture cube.
+priv fn make_box(w: f64, d: f64, h: f64) -> model.Mesh {
+    fixture_cube().transformed(model.Transform.identity().scale(w / 10.0, d / 10.0, h / 10.0))
+}
+
+/// Asserts every object fits within [0, bed_x] x [0, bed_y] and every pair stays `gap` apart.
+priv fn assert_scene_packed(s: model.Scene, bed_x: f64, bed_y: f64, gap: f64) {
+    for i in 0..s.objects.len() {
+        let bi = s.objects[i].mesh.bounds()
+        assert bi.min.x.to_f64() >= -1.0e-4 && bi.max.x.to_f64() <= bed_x + 1.0e-4
+        assert bi.min.y.to_f64() >= -1.0e-4 && bi.max.y.to_f64() <= bed_y + 1.0e-4
+        for j in i + 1..s.objects.len() {
+            assert place_clear(bi, s.objects[j].mesh.bounds(), gap)
+        }
+    }
+}
+
+test "a long single part rotates 90 degrees about z to fit a narrow deep bed" {
+    let m = make_box(180.0, 30.0, 12.0)
+    let vol_before = m.volume()
+    let s = model.Scene { objects: [model.Object { name: "bar", mesh: m }] }
+    assert model.arrange(mut s, 100.0, 200.0, 5.0)
+    let b = s.objects[0].mesh.bounds()
+    assert_scene_packed(s, 100.0, 200.0, 5.0)
+    assert ((b.max.x - b.min.x).to_f64() - 30.0).abs() < 1.0e-4
+    assert ((b.max.y - b.min.y).to_f64() - 180.0).abs() < 1.0e-4
+    assert (b.min.z.to_f64() - 0.0).abs() < 1.0e-4
+    assert (b.max.z.to_f64() - 12.0).abs() < 1.0e-4
+    assert (s.objects[0].mesh.volume() - vol_before).abs() < 1.0e-2
+    assert s.objects[0].mesh.open_edges() == 0
+}
+
+test "mixed asymmetric parts that fail unrotated packing fit via 90 degree z rotation" {
+    let s = model.Scene {
+        objects: [
+            model.Object { name: "large", mesh: make_box(120.0, 90.0, 10.0) },
+            model.Object { name: "side_a", mesh: make_box(90.0, 40.0, 10.0) },
+            model.Object { name: "side_b", mesh: make_box(90.0, 40.0, 10.0) },
+        ],
+    }
+    assert model.arrange(mut s, 180.0, 145.0, 5.0)
+    assert_scene_packed(s, 180.0, 145.0, 5.0)
+}
+
+test "five wide bars pack side by side rotated 90 degrees on a 225 by 150 bed" {
+    let s = model.Scene { objects: [] }
+    for i in 0..5 {
+        s.objects.push(model.Object { name: "bar${i}", mesh: make_box(140.0, 40.0, 8.0) })
+    }
+    assert model.arrange(mut s, 225.0, 150.0, 5.0)
+    assert_scene_packed(s, 225.0, 150.0, 5.0)
+}
+
+test "arranging with 90 degree rotation is deterministic across identical scenes" {
+    let s1 = model.Scene {
+        objects: [
+            model.Object { name: "a", mesh: make_box(120.0, 90.0, 10.0) },
+            model.Object { name: "b", mesh: make_box(90.0, 40.0, 10.0) },
+            model.Object { name: "c", mesh: make_box(90.0, 40.0, 10.0) },
+        ],
+    }
+    let s2 = model.Scene {
+        objects: [
+            model.Object { name: "a", mesh: make_box(120.0, 90.0, 10.0) },
+            model.Object { name: "b", mesh: make_box(90.0, 40.0, 10.0) },
+            model.Object { name: "c", mesh: make_box(90.0, 40.0, 10.0) },
+        ],
+    }
+    assert model.arrange(mut s1, 180.0, 145.0, 5.0)
+    assert model.arrange(mut s2, 180.0, 145.0, 5.0)
+    for i in 0..s1.objects.len() {
+        let v1 = s1.objects[i].mesh.verts
+        let v2 = s2.objects[i].mesh.verts
+        assert v1.len() == v2.len()
+        for k in 0..v1.len() {
+            assert v1[k].x == v2[k].x
+            assert v1[k].y == v2[k].y
+            assert v1[k].z == v2[k].z
+        }
+    }
+}
+
+test "parts that still cannot fit with 90 degree rotation return false and stay untouched" {
+    let s = model.Scene {
+        objects: [
+            model.Object { name: "bar_a", mesh: make_box(180.0, 60.0, 10.0) },
+            model.Object { name: "bar_b", mesh: make_box(180.0, 60.0, 10.0) },
+        ],
+    }
+    assert !model.arrange(mut s, 100.0, 200.0, 5.0)
+    assert s.objects[0].mesh.verts[0].x == 0.0
+    assert s.objects[0].mesh.verts[0].y == 0.0
+    assert s.objects[0].mesh.verts[6].x == 180.0
+    assert s.objects[0].mesh.verts[6].y == 60.0
+    assert s.objects[1].mesh.verts[0].x == 0.0
+    assert s.objects[1].mesh.verts[6].x == 180.0
+}
+
+test "arrange rejects negative gap and non-finite bed or mesh dimensions without mutating scene" {
+    let s = model.Scene {
+        objects: [
+            model.Object { name: "a", mesh: fixture_cube() },
+            model.Object { name: "b", mesh: fixture_cube() },
+        ],
+    }
+    assert !model.arrange(mut s, 100.0, 100.0, -2.0)
+    assert !model.arrange(mut s, 0.0 / 0.0, 100.0, 2.0)
+    assert !model.arrange(mut s, 100.0, 0.0, 2.0)
+    assert s.objects[0].mesh.verts[0].x == 0.0
+    assert s.objects[1].mesh.verts[6].x == 10.0
+
+    let bad_mesh = fixture_cube()
+    bad_mesh.verts[0].x = (0.0f64 / 0.0f64).to_f32()
+    let bad_scene = model.Scene { objects: [model.Object { name: "bad", mesh: bad_mesh }] }
+    assert !model.arrange(mut bad_scene, 100.0, 100.0, 2.0)
+}
