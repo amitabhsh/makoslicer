@@ -1,6 +1,6 @@
 # MakoSlicer without a window
 
-For scripting MakoSlicer 0.1.0: batch jobs, build rules, CI. Examples call the program `./makoslicer`. Outputs come from a Linux x86-64 build. `…` marks cut text. Times will differ on your machine.
+For scripting MakoSlicer 0.2.0: batch jobs, build rules, CI. Examples call the program `./makoslicer`. Outputs come from a Linux x86-64 build. `…` marks cut text. Times will differ on your machine.
 
 ## Contents
 
@@ -41,7 +41,7 @@ Always write `slice`. Without it, MakoSlicer opens the browser preview and keeps
 | `check FILE... [--bed X,Y,Z]` | Look over G-code for mistakes |
 | `serve [MODEL] [--port N]` | Browser preview, see [UI.md](UI.md) |
 | `mcp` | AI assistants over stdio or `--http` (with `--allow-dir`, `--read-only`, `--token`), see [MCP.md](MCP.md) |
-| `--version` | Print `makoslicer 0.1.0` |
+| `--version` | Print `makoslicer 0.2.0` |
 | `help`, `--help`, `-h`, or nothing | Usage text |
 
 `slice -h` lists the flags. A first word that is not a command is read as a model for the preview, so a typo gives `can't read frobnicate`.

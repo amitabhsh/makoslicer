@@ -2,7 +2,7 @@
 namespace makoslicer
 
 priv const USAGE: str = """
-MakoSlicer 0.1 - a 3D-printing slicer
+MakoSlicer 0.2 - a 3D-printing slicer
 
   makoslicer MODEL                    open MODEL in the live preview
   makoslicer serve [MODEL] [--port N] the same, or an empty plate
@@ -236,7 +236,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs
         return 0
     }
     if args[0] == "--version" {
-        std.sys.Stdio.write_out("makoslicer 0.1.0\n")?
+        std.sys.Stdio.write_out("makoslicer 0.2.0\n")?
         return 0
     }
     let rest: Vec<str> = args.slice(1, args.len())

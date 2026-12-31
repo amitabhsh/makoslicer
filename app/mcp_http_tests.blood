@@ -106,7 +106,7 @@ test "GET /health returns policy metadata and rejects other methods" {
             let v1 = parse_json(body1)?
             assert member(v1, "ok") is .Some(.Bool { value: true })
             assert text_member(v1, "server") == .Some("makoslicer")
-            assert text_member(v1, "version") == .Some("0.1.0")
+            assert text_member(v1, "version") == .Some("0.2.0")
             assert member(v1, "read_only") is .Some(.Bool { value: false })
             assert member(v1, "sandboxed") is .Some(.Bool { value: false })
             assert json_num(v1, "tools") == .Some(12.0)

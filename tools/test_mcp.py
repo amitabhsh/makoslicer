@@ -1243,7 +1243,7 @@ endsolid invtet
             health1 = json.loads(body) if st == 200 else None
             check(
                 "HTTP GET /health returns expected JSON",
-                st == 200 and health1 == {"ok": True, "server": "makoslicer", "version": "0.1.0", "read_only": False, "sandboxed": True, "tools": 12},
+                st == 200 and health1 == {"ok": True, "server": "makoslicer", "version": "0.2.0", "read_only": False, "sandboxed": True, "tools": 12},
                 (st, body),
             )
 
@@ -1309,7 +1309,7 @@ endsolid invtet
             h2 = json.loads(b2) if st2 == 200 else None
             check(
                 "HTTP read-only + env token GET /health reports read_only=true, sandboxed=false, tools=8",
-                st2 == 200 and h2 == {"ok": True, "server": "makoslicer", "version": "0.1.0", "read_only": True, "sandboxed": False, "tools": 8},
+                st2 == 200 and h2 == {"ok": True, "server": "makoslicer", "version": "0.2.0", "read_only": True, "sandboxed": False, "tools": 8},
                 (st2, b2),
             )
             list_payload = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})

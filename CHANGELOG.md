@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## 0.2.0
+
+Agent-ready slicing release: 12 MCP tools, Streamable HTTP transport, filesystem sandboxing, pre-flight DFM analysis, orientation ranking, pure-Blood PNG/SVG toolpath previews, OrcaSlicer `inherits` resolution, multi-object plates, and embedded G-code thumbnails.
 
 ### Milestone 3B
 
