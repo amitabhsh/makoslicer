@@ -19,6 +19,11 @@ priv const MAX_LINE: u64 = 16_000_000
 
 /// Answers requests until the client closes the input.
 pub fn makoslicer.mcp() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    mcp_stdio(mcp_policy_open())?
+}
+
+/// Answers stdio MCP requests under `policy` until the client closes input.
+priv fn mcp_stdio(policy: McpPolicy) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let held = std.bytes.Bytes.new()
     let cache = session_cache_new()
     // Input that was searched for the end of a line already.
@@ -29,7 +34,10 @@ pub fn makoslicer.mcp() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
         let i = seen
         while i < held.len() {
             if held.view_of()[i] == '\n' {
-                if answer_line_cached(held.view_of()[from..i], mut cache) is .Some(reply) { std.sys.Stdio.write_out("$reply\n")? }
+                let recorded: Vec<str> = []
+                if answer_line_policy(held.view_of()[from..i], mut cache, policy, true, mut recorded) is .Some(reply) {
+                    std.sys.Stdio.write_out("$reply\n")?
+                }
                 from = i + 1
             }
             i += 1
@@ -48,6 +56,10 @@ pub fn makoslicer.mcp() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
 }
 
 priv fn failure(id: str, code: i64, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}" }
+
+priv fn failure_with_data(id: str, code: i64, message: str, data_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)},\"data\":$data_json}}"
+}
 
 /// An object without members.
 priv fn nothing() -> std.json.Value { std.json.Value.parse_bytes("{}") catch { std.json.Bad { .. } => std.json.Value.Null } }
@@ -74,6 +86,32 @@ pub fn makoslicer.answer_line(line: [u8]) -> Option<str> needs { std.sys.Env, st
 
 /// The reply to one message, slicing with the sessions that `cache` holds.
 priv fn answer_line_cached(line: [u8], mut cache: SessionCache) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    provide { std.sys.Stdio.Null } {
+        let progress = progress_none()
+        answer_line_with_progress(line, mut cache, mcp_policy_open(), mut progress)
+    }
+}
+
+/// The reply to one HTTP MCP message, suppressing stdio progress notifications.
+priv fn answer_line_http(line: [u8], mut cache: SessionCache, policy: McpPolicy) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    provide { std.sys.Stdio.Null } {
+        let progress = progress_none()
+        answer_line_with_progress(line, mut cache, policy, mut progress)
+    }
+}
+
+/// The reply to one MCP message under `policy`, optionally emitting to stdio and recording progress lines.
+priv fn answer_line_policy(line: [u8], mut cache: SessionCache, policy: McpPolicy, emit_stdio: bool, mut recorded: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let progress = Progress { token: .None, emit_stdio, record: !emit_stdio, sent: [] }
+    let reply = answer_line_with_progress(line, mut cache, policy, mut progress)
+    if progress.record {
+        for item in move progress.sent { recorded.push(move item) }
+    }
+    reply
+}
+
+/// Core JSON-RPC message dispatcher shared by stdio, HTTP, and tests.
+priv fn answer_line_with_progress(line: [u8], mut cache: SessionCache, policy: McpPolicy, mut progress: Progress) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let blank = for c in line { if c != ' ' && c != '\r' && c != '\t' { break false } } else { true }
     if blank { return .None }
     let v = std.json.Value.parse_bytes(line) catch { std.json.Bad { .. } => return .Some(failure("null", -32700, "That is not JSON.")) }
@@ -98,20 +136,38 @@ priv fn answer_line_cached(line: [u8], mut cache: SessionCache) -> Option<str> n
         modern = true
     }
     let body = match name {
-        "server/discover" => "\"supportedVersions\":[\"$MODERN\"],\"capabilities\":{\"tools\":{}},\"instructions\":${std.json.encode(HOW_TO)},\"ttlMs\":3600000,\"cacheScope\":\"public\"",
+        "server/discover" => "\"supportedVersions\":[\"$MODERN\"],\"capabilities\":{\"tools\":{},\"prompts\":{},\"resources\":{}},\"instructions\":${std.json.encode(HOW_TO)},\"ttlMs\":3600000,\"cacheScope\":\"public\"",
         "initialize" => {
             let asked = text_member(params, "protocolVersion") ?? ""
             let agreed = if is_one_of(asked, OLDER) { asked } else { OLDER[0].clone() }
-            "\"protocolVersion\":\"$agreed\",\"capabilities\":{\"tools\":{}},\"serverInfo\":$SERVER,\"instructions\":${std.json.encode(HOW_TO)}"
+            "\"protocolVersion\":\"$agreed\",\"capabilities\":{\"tools\":{},\"prompts\":{},\"resources\":{}},\"serverInfo\":$SERVER,\"instructions\":${std.json.encode(HOW_TO)}"
         }
         "ping" => "",
-        "tools/list" => "\"tools\":${makoslicer.tool_list()}${if modern { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" } else { "" }}",
+        "tools/list" => "\"tools\":${if policy.read_only { tool_list_for(true) } else { makoslicer.tool_list() }}${if modern { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" } else { "" }}",
+        "prompts/list" => "\"prompts\":${prompts_list_json()}${if modern { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" } else { "" }}",
+        "prompts/get" => match prompt_get_body(params) {
+            .Ok(b) => b,
+            .Err(e) => return .Some(failure(id, e.code, e.message)),
+        },
+        "resources/list" => "\"resources\":${resources_list_json()}${if modern { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" } else { "" }}",
+        "resources/read" => match resource_read_body(params) {
+            .Ok(b) => b,
+            .Err(e) => {
+                if e.data is .Some(d) {
+                    return .Some(failure_with_data(id, e.code, e.message, d))
+                }
+                return .Some(failure(id, e.code, e.message))
+            }
+        },
         "tools/call" => {
             let tool = text_member(params, "name") ?? ""
             let args = member(params, "arguments") ?? nothing()
             if !makoslicer.has_tool(tool) { return .Some(failure(id, -32602, "There is no tool called $tool.")) }
+            if progress.emit_stdio || progress.record {
+                progress.token = progress_token_in(meta)
+            }
             try {
-                let reply = call_tool_cached(tool, args, mut cache)?
+                let reply = call_tool_with_policy(tool, args, mut cache, policy, mut progress)?
                 if reply.image_b64 is .Some(b64) {
                     "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reply.json.clone())}},{\"type\":\"image\",\"data\":${std.json.encode(b64)},\"mimeType\":${std.json.encode(reply.image_mime)}}],\"structuredContent\":${reply.json},\"isError\":false"
                 } else {

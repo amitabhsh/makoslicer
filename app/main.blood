@@ -49,6 +49,12 @@ Options for check
 Settings are applied in this order: preset, variant, material, profiles, --set.
 --json is also understood by info, check, settings, convert, calibrate, analyze, orient and preview.
 
+Options for mcp
+      --allow-dir DIR  directory that MCP tools may read or write (may be repeated)
+      --read-only      disable tools and options that write files
+      --http HOST:PORT serve MCP over Streamable HTTP instead of stdio
+      --token SECRET   Bearer token for HTTP MCP (or set MAKOSLICER_MCP_TOKEN)
+
 Options for calibrate
       --from N --to N --step N   the values to try
 
@@ -183,6 +189,18 @@ priv struct PreviewArgs {
     json: bool,
 }
 
+@derive(cli.Command)
+priv struct McpArgs {
+    @cli.Command(value_name: "DIR", help: "Directory that MCP tools may read or write (may be repeated)")
+    allow_dir: Vec<str>,
+    @cli.Command(help: "Disable tools and options that write files")
+    read_only: bool,
+    @cli.Command(value_name: "HOST:PORT", help: "Serve MCP over Streamable HTTP instead of stdio")
+    http: Option<str>,
+    @cli.Command(value_name: "SECRET", help: "Bearer token required for HTTP MCP requests")
+    token: Option<str>,
+}
+
 /// A sentence for the person at the keyboard about why the program can't go on.
 @derive(std.Show)
 pub struct makoslicer.Stop { pub why: str }
@@ -218,7 +236,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs
         "orient" => orient_command(move cli.parse<OrientArgs>(rest)?)?,
         "preview" => preview_command(move cli.parse<PreviewArgs>(rest)?)?,
         "serve" => serve_command(cli.parse<SliceArgs>(rest)?)?,
-        "mcp" => makoslicer.mcp()?,
+        "mcp" => mcp_command(move cli.parse<McpArgs>(rest)?)?,
         "check" => return check_command(cli.parse<CheckArgs>(rest)?)?,
         "info" => info_command(cli.parse<InfoArgs>(rest)?)?,
         "calibrate" => calibrate_command(cli.parse<SliceArgs>(rest)?)?,
@@ -235,14 +253,26 @@ priv const MAX_FILE: u64 = 2_000_000_000
 /// Reads an ordinary file. A device or a pipe could go on for ever.
 priv fn read_file(p: str) -> Vec<u8> needs { std.sys.Fs } fails { makoslicer.Stop } {
     try {
-        let st = std.sys.Fs.stat(std.sys.Fs.resolve(p)?)?
+        let resolved = std.sys.Fs.resolve(p)?
+        let st = std.sys.Fs.stat(resolved)?
         if st.kind != .File { fail makoslicer.Stop { why: "$p is not a file" } }
         if st.len > MAX_FILE { fail makoslicer.Stop { why: "$p is larger than 2 GB" } }
+        let fd = std.sys.Fs.open(resolved, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let fst = std.sys.Fs.stat_fd(fd)?
+        if fst.kind != .File { fail makoslicer.Stop { why: "$p is not a file" } }
+        if fst.len > MAX_FILE { fail makoslicer.Stop { why: "$p is larger than 2 GB" } }
+        let buf = std.bytes.Bytes.with_capacity(std.num.min(fst.len, 16_777_216))
+        while true {
+            let n = std.sys.Fs.read_some(fd, mut buf)?
+            if n == 0 { break }
+            if buf.len() > MAX_FILE { fail makoslicer.Stop { why: "$p is larger than 2 GB" } }
+        }
+        std.bytes.Bytes.into_vec(move buf)
     } catch {
         std.sys.IoError { .. } => fail makoslicer.Stop { why: "can't read $p" },
         makoslicer.Stop { why } => fail makoslicer.Stop { why },
     }
-    std.sys.Fs.read(p) catch { std.sys.IoError { .. } => fail makoslicer.Stop { why: "can't read $p" } }
 }
 
 /// The settings that the options ask for, applied in this order: preset, variant, material, profiles,
@@ -721,6 +751,28 @@ priv fn settings_command(a: SettingsArgs) needs { std.sys.Stdio } fails { std.sy
     for k in conf.keys() {
         if k.key.contains(text) || k.help.contains(text) || k.label.contains(text) { std.sys.Stdio.write_out("${k.key} = ${k.default}${if k.unit.is_empty() || k.default.ends_with(k.unit) { "" } else { " ${k.unit}" }}\n    ${k.help}\n")? }
     }
+}
+
+priv fn mcp_command(move a: McpArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    let McpArgs { allow_dir, read_only, http, token: raw_token } = move a
+    let policy = mcp_policy_from(allow_dir, read_only)?
+    if move http is .Some(addr) {
+        let token = match move raw_token {
+            .Some(t) => {
+                if t.trim().is_empty() || t.trim() != t {
+                    fail makoslicer.Stop { why: "--token cannot be empty or have leading/trailing whitespace." }
+                }
+                t
+            },
+            .None => std.sys.Env.var("MAKOSLICER_MCP_TOKEN") ?? "",
+        }
+        mcp_serve_http(addr, token, policy)?
+        return
+    }
+    if raw_token is .Some(_) {
+        fail makoslicer.Stop { why: "--token is only used with --http" }
+    }
+    mcp_stdio(policy)?
 }
 
 priv fn serve_command(a: SliceArgs) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {

@@ -590,23 +590,47 @@ priv fn orient_rerank_sliced(mut evals: Vec<OrientEval>, goal: engine.OrientGoal
     }
 }
 
-/// Evaluates and ranks candidate orientations for `scene` under `s`.
-/// When `custom_candidates` is non-empty, evaluates those instead of auto-generated ones.
-/// When `evaluate_slice` is true, slices the top `min(top_n, 4)` fitting candidates for exact
-/// print time, filament, support mass, layer count and warnings.
-pub fn engine.find_orientation(
+/// Prepared state for incremental orientation evaluation and optional per-candidate slicing.
+pub struct engine.OrientSearch {
+    scene: model.Scene
+    s: conf.Settings
+    goal: engine.OrientGoal
+    want: u64
+    evals: Vec<OrientEval>
+    slice_indices: Vec<u64>
+    next_slice: u64
+    evaluate_slice: bool
+    candidate_count: u64
+}
+
+/// Prepares an orientation search by running geometry evaluation, footprint metrics,
+/// scoring, initial sorting, and choosing which fitting candidates to slice.
+pub fn engine.orient_begin(
     scene: model.Scene,
     s: conf.Settings,
     goal: engine.OrientGoal,
     top_n: u64,
     custom_candidates: [[f64; 3]],
     evaluate_slice: bool,
-) -> Vec<engine.OrientResult> needs { std.tasks.Tasks } {
-    if scene.objects.is_empty() { return [] }
-    let has_tris = false
-    for o in scene.objects { if !o.mesh.tris.is_empty() && !o.mesh.verts.is_empty() { has_tris = true } }
-    if !has_tris { return [] }
+) -> engine.OrientSearch needs { std.tasks.Tasks } {
     let want = std.num.clamp(top_n, 1, 12)
+    let has_tris = false
+    for o in scene.objects {
+        if !o.mesh.tris.is_empty() && !o.mesh.verts.is_empty() { has_tris = true }
+    }
+    if scene.objects.is_empty() || !has_tris {
+        return engine.OrientSearch {
+            scene: scene.clone(),
+            s: s.clone(),
+            goal,
+            want,
+            evals: [],
+            slice_indices: [],
+            next_slice: 0,
+            evaluate_slice,
+            candidate_count: 0,
+        }
+    }
     let jobs: Vec<OrientJob> = []
     if !custom_candidates.is_empty() {
         for i in 0..custom_candidates.len() {
@@ -618,6 +642,7 @@ pub fn engine.find_orientation(
             jobs.push(OrientJob { idx: i, rotate: auto[i].0, label: auto[i].1.clone() })
         }
     }
+    let candidate_count = jobs.len()
     let first_h = orient_first_layer_um(s)
     let limit_nz = orient_limit_nz(s)
     let evals = std.tasks.par_map_dynamic(jobs, 1, { job => orient_eval_geom(scene, job, s, first_h, limit_nz) })
@@ -638,25 +663,62 @@ pub fn engine.find_orientation(
         let by_score = orient_cmp_desc(a.score, b.score)
         if by_score is .Equal { a.idx.cmp(b.idx) } else { by_score }
     }
+    let slice_indices: Vec<u64> = []
     if evaluate_slice {
         let max_slice = if goal is .Fastest {
             std.num.min(std.num.max(want, 4), 6)
         } else {
             std.num.min(want, 4)
         }
-        let sliced_count: u64 = 0
         for i in 0..evals.len() {
-            if sliced_count >= max_slice { break }
+            if slice_indices.len() >= max_slice { break }
             if !evals[i].fits_bed { continue }
-            orient_slice_one(scene, mut evals[i], s)
-            sliced_count += 1
+            slice_indices.push(i)
         }
-        orient_rerank_sliced(mut evals, goal)
     }
-    let limit = std.num.min(want, evals.len())
+    engine.OrientSearch {
+        scene: scene.clone(),
+        s: s.clone(),
+        goal,
+        want,
+        evals: move evals,
+        slice_indices: move slice_indices,
+        next_slice: 0,
+        evaluate_slice,
+        candidate_count,
+    }
+}
+
+/// Number of fitting candidates queued for trial slicing in `st`.
+pub fn engine.orient_slice_total(st: engine.OrientSearch) -> u64 {
+    st.slice_indices.len()
+}
+
+/// Total number of candidate orientations evaluated in geometry phase for `st`.
+pub fn engine.orient_candidate_count(st: engine.OrientSearch) -> u64 {
+    st.candidate_count
+}
+
+/// Slices the next queued candidate in `st`, returning its label or none when all are done.
+pub fn engine.orient_slice_next(mut st: engine.OrientSearch) -> Option<str> needs { std.tasks.Tasks } {
+    if st.next_slice >= st.slice_indices.len() { return .None }
+    let idx = st.slice_indices[st.next_slice]
+    st.next_slice += 1
+    let label = st.evals[idx].label.clone()
+    orient_slice_one(st.scene, mut st.evals[idx], st.s)
+    .Some(label)
+}
+
+/// Re-ranks evaluated candidates if trial slicing was enabled and returns the top ranked results.
+pub fn engine.orient_finish(mut st: engine.OrientSearch) -> Vec<engine.OrientResult> {
+    if st.evals.is_empty() { return [] }
+    if st.evaluate_slice {
+        orient_rerank_sliced(mut st.evals, st.goal)
+    }
+    let limit = std.num.min(st.want, st.evals.len())
     let out: Vec<engine.OrientResult> = Vec.with_capacity(limit)
     for i in 0..limit {
-        let e = evals[i]
+        let e = st.evals[i]
         out.push(engine.OrientResult {
             rank: i + 1,
             rotate: e.rotate,
@@ -676,4 +738,21 @@ pub fn engine.find_orientation(
         })
     }
     out
+}
+
+/// Evaluates and ranks candidate orientations for `scene` under `s`.
+/// When `custom_candidates` is non-empty, evaluates those instead of auto-generated ones.
+/// When `evaluate_slice` is true, slices the top `min(top_n, 4)` fitting candidates for exact
+/// print time, filament, support mass, layer count and warnings.
+pub fn engine.find_orientation(
+    scene: model.Scene,
+    s: conf.Settings,
+    goal: engine.OrientGoal,
+    top_n: u64,
+    custom_candidates: [[f64; 3]],
+    evaluate_slice: bool,
+) -> Vec<engine.OrientResult> needs { std.tasks.Tasks } {
+    let st = engine.orient_begin(scene, s, goal, top_n, custom_candidates, evaluate_slice)
+    while engine.orient_slice_next(mut st) is .Some(_) {}
+    engine.orient_finish(mut st)
 }

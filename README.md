@@ -14,7 +14,14 @@ It is one small program that you can use in three ways:
 
 ## Install
 
-Download the file for your computer from [Releases](../../releases): a Mac with Apple silicon (macOS 15 or later), or Linux on x86-64 or arm64. Then:
+Install with [tools/install.sh](tools/install.sh) (downloads the release tarball for macOS arm64 or Linux x86-64/arm64, verifies `SHA256SUMS.txt`, and prints MCP config snippets):
+
+```sh
+sh tools/install.sh --dry-run    # inspect URLs and config snippets first
+sh tools/install.sh
+```
+
+Or download the archive manually from [Releases](../../releases) (macOS 15+ Apple silicon, Linux x86-64 or arm64):
 
 ```sh
 tar xzf makoslicer-0.1.0-*.tar.gz
@@ -22,6 +29,8 @@ cd makoslicer-0.1.0-*/
 xattr -d com.apple.quarantine makoslicer    # Mac only: the program isn't signed by Apple
 ./makoslicer --version
 ```
+
+A multi-stage [Dockerfile](Dockerfile) is also included for containerized CLI and HTTP MCP deployments.
 
 ## Build it yourself
 
@@ -61,9 +70,11 @@ Nothing is opened and nothing is asked; a failure ends with a sentence on standa
 claude mcp add makoslicer -- /full/path/to/makoslicer mcp
 ```
 
-Then ask, for example, "How long would bracket.stl take at 0.2 and 0.28 mm layers, with and without supports?" The assistant gets ten tools: `slice`, `compare_settings`, `list_settings`, `model_info`, `check_gcode`, `calibrate`, `convert_model`, `analyze_printability`, `find_orientation` and `render_preview`, along with built-in process variants and material presets. It never talks to a printer, and it replaces a file only when told to.
+Then ask, for example, "How long would bracket.stl take at 0.2 and 0.28 mm layers, with and without supports?" The assistant gets ten tools (`slice`, `compare_settings`, `list_settings`, `model_info`, `check_gcode`, `calibrate`, `convert_model`, `analyze_printability`, `find_orientation`, `render_preview`), five workflow prompts, four `makoslicer://` JSON resources (`presets`, `variants`, `materials`, `settings`), and `notifications/progress` updates over stdio. Pass `--allow-dir DIR` and `--read-only` to sandbox filesystem access (exposing 7 read-only tools), or `--http HOST:PORT` (`--token` / `MAKOSLICER_MCP_TOKEN`) to serve Streamable HTTP with `GET /health` and `POST /mcp`. It never talks to a printer, and it replaces a file only when told to.
 
-**[MCP guide](docs/MCP.md)**: setup for other assistants, every tool, what it can and can't reach on your computer.
+For agent integrations, see [skills/makoslicer/SKILL.md](skills/makoslicer/SKILL.md), [server.json](server.json), and [examples/agent_workflow.py](examples/agent_workflow.py).
+
+**[MCP guide](docs/MCP.md)**: setup for other assistants, every tool/prompt/resource, sandboxing, HTTP mode, and safety.
 
 ## Browser: see it before you print it
 

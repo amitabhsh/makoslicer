@@ -1,0 +1,341 @@
+namespace makoslicer
+
+/// Splits a raw HTTP response into `(head, body)`.
+priv fn split_http_response(raw: std.bytes.Bytes) -> (str, str) fails { std.Malformed } {
+    let view = raw.view_of()
+    let at = std.bytes.find(view, 0, view.len(), b"\r\n\r\n")
+    assert at + 4 <= view.len()
+    let head = std.text.from_utf8_slice(view[0..at])?
+    let body = std.text.from_utf8_slice(view[at + 4..view.len()])?
+    (head, body)
+}
+
+/// Builds a raw HTTP/1.1 request string with exact `Content-Length`.
+priv fn make_http_req(method: str, target: str, host: str, extra_headers: str, body: str) -> std.bytes.Bytes {
+    let body_bytes = std.bytes.of_str(body)
+    let out = std.bytes.Bytes.new()
+    out.push_str("$method $target HTTP/1.1\r\nHost: $host\r\n$extra_headers")
+    if !body.is_empty() {
+        out.push_str("Content-Length: ${body_bytes.len()}\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body_bytes.view_of())
+    out
+}
+
+/// Parses and dispatches one HTTP request, returning `(head, body)`.
+priv fn run_http(raw: std.bytes.Bytes, port: u16, is_loopback: bool, policy: McpPolicy, token: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    let cache = session_cache_new()
+    let out = std.bytes.Bytes.new()
+    try {
+        if mcp_http_request_in(raw.view_of(), port, is_loopback, token)? is .Some(r) {
+            mcp_http_dispatch(r, mut cache, policy, token, mut out)
+        } else {
+            assert false
+        }
+    } catch {
+        McpHttpErr { code, why, allow } => mcp_http_send_err(mut out, McpHttpErr { code, why, allow }),
+    }
+    split_http_response(out)?
+}
+
+test "parse_mcp_bind classifies loopback, non-loopback, and invalid addresses" {
+    let b1 = parse_mcp_bind(":7374")?
+    assert b1.is_loopback && b1.addr.port() == 7374 && b1.host_display == "127.0.0.1"
+
+    let b2 = parse_mcp_bind("127.0.0.1:7374")?
+    assert b2.is_loopback && b2.addr.port() == 7374 && b2.host_display == "127.0.0.1"
+
+    let b3 = parse_mcp_bind("LOCALHOST:8080")?
+    assert b3.is_loopback && b3.addr.port() == 8080 && b3.host_display == "127.0.0.1"
+
+    let b4 = parse_mcp_bind("[::1]:7374")?
+    assert b4.is_loopback && b4.addr.port() == 7374 && b4.host_display == "[::1]"
+
+    let b5 = parse_mcp_bind("0.0.0.0:7374")?
+    assert !b5.is_loopback && b5.addr.port() == 7374 && b5.host_display == "0.0.0.0"
+
+    let b6 = parse_mcp_bind("[::]:7374")?
+    assert !b6.is_loopback && b6.addr.port() == 7374 && b6.host_display == "[::]"
+
+    let b7 = parse_mcp_bind("127.0.0.1:0")?
+    assert b7.is_loopback && b7.addr.port() == 0
+
+    for bad in ["", "   ", "localhost", ":notaport", ":70000", "127.0.0.1:", "[::1", "[::1]7374", "::1:7374", "example.com:7374", ":+7374"] {
+        assert (try parse_mcp_bind(bad)).is_err()
+    }
+}
+
+test "validate_mcp_bind_auth refuses non-loopback binds without token" {
+    let lb = parse_mcp_bind("127.0.0.1:7374")?
+    let any_v4 = parse_mcp_bind("0.0.0.0:7374")?
+
+    assert (try validate_mcp_bind_auth(lb, "127.0.0.1:7374", "")).is_ok()
+    assert (try validate_mcp_bind_auth(any_v4, "0.0.0.0:7374", "s3cr3t")).is_ok()
+
+    let refused = try validate_mcp_bind_auth(any_v4, "0.0.0.0:7374", "")
+    assert refused.is_err()
+    if refused is .Err(Stop { why }) {
+        assert why.contains("--token") && why.contains("MAKOSLICER_MCP_TOKEN")
+    }
+
+    for bad_tok in ["   ", "\t", " secret", "secret ", " secret "] {
+        assert (try validate_mcp_bind_auth(lb, "127.0.0.1:7374", bad_tok)).is_err()
+        assert (try validate_mcp_bind_auth(any_v4, "0.0.0.0:7374", bad_tok)).is_err()
+    }
+}
+
+test "const_time_eq handles equal, differing, different-length, and empty slices" {
+    assert const_time_eq(b"", b"")
+    assert const_time_eq(b"secret-token", b"secret-token")
+    assert !const_time_eq(b"secret-token", b"secret-tokeN")
+    assert !const_time_eq(b"secret", b"secret-extra")
+    assert !const_time_eq(b"", b"a")
+    assert !const_time_eq(b"a", b"")
+}
+
+test "GET /health returns policy metadata and rejects other methods" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let open_req = make_http_req("GET", "/health", "127.0.0.1:7374", "", "")
+            let (head1, body1) = run_http(open_req, 7374, true, mcp_policy_open(), "")?
+            assert head1.starts_with("HTTP/1.1 200 OK\r\n")
+            assert head1.contains("Content-Type: application/json\r\n")
+            assert head1.contains("Cache-Control: no-store\r\n")
+            assert head1.contains("X-Content-Type-Options: nosniff\r\n")
+            let v1 = parse_json(body1)?
+            assert member(v1, "ok") is .Some(.Bool { value: true })
+            assert text_member(v1, "server") == .Some("makoslicer")
+            assert text_member(v1, "version") == .Some("0.1.0")
+            assert member(v1, "read_only") is .Some(.Bool { value: false })
+            assert member(v1, "sandboxed") is .Some(.Bool { value: false })
+            assert json_num(v1, "tools") == .Some(10.0)
+
+            let dir = std.r#test.TempDir.with_prefix("mako_http_health")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let ro_policy = mcp_policy_from([dir.path().clone()], true)?
+            let (_, body2) = run_http(make_http_req("GET", "/health?check=1", "localhost:7374", "", ""), 7374, true, ro_policy, "tok")?
+            let v2 = parse_json(body2)?
+            assert member(v2, "read_only") is .Some(.Bool { value: true })
+            assert member(v2, "sandboxed") is .Some(.Bool { value: true })
+            assert json_num(v2, "tools") == .Some(7.0)
+
+            let (head3, body3) = run_http(make_http_req("POST", "/health", "127.0.0.1:7374", "", ""), 7374, true, mcp_policy_open(), "")?
+            assert head3.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+            assert head3.contains("Allow: GET\r\n")
+            assert body3.contains("error")
+        }
+    }
+}
+
+test "POST /mcp serves initialize, tools/list, and 202 notifications" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}"
+            let (h1, b1) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Content-Type: application/json\r\n", init_body), 7374, true, mcp_policy_open(), "")?
+            assert h1.starts_with("HTTP/1.1 200 OK\r\n")
+            let v1 = parse_json(b1)?
+            let res1 = member(v1, "result") ?? std.json.Value.Null
+            assert text_member(res1, "protocolVersion") == .Some("2025-11-25")
+
+            let list_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+            let (h2, b2) = run_http(make_http_req("POST", "/mcp", "[::1]:7374", "Content-Type: application/json; charset=utf-8\r\n", list_body), 7374, true, mcp_policy_open(), "")?
+            assert h2.starts_with("HTTP/1.1 200 OK\r\n")
+            let v2 = parse_json(b2)?
+            let res2 = member(v2, "result") ?? std.json.Value.Null
+            let tools_len: u64 = if member(res2, "tools") is .Some(.List { items }) { items.len() } else { 0 }
+            assert tools_len == 10
+
+            let notif_body = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+            let (h3, b3) = run_http(make_http_req("POST", "/mcp", "localhost:7374", "Content-Type: application/json\r\n", notif_body), 7374, true, mcp_policy_open(), "")?
+            assert h3.starts_with("HTTP/1.1 202 Accepted\r\n")
+            assert h3.contains("Content-Length: 0\r\n")
+            assert b3.is_empty()
+        }
+    }
+}
+
+test "POST /mcp enforces Bearer token auth, Content-Type, Origin, Host, and limits" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+
+            let (h_ok, _) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Authorization: Bearer my-secret\r\nContent-Type: application/json\r\n", req_body), 7374, true, mcp_policy_open(), "my-secret")?
+            assert h_ok.starts_with("HTTP/1.1 200 OK\r\n")
+
+            let (h_ok_ci, _) = run_http(make_http_req("POST", "/mcp", "0.0.0.0:7374", "Authorization: bearer my-secret\r\nContent-Type: APPLICATION/JSON; charset=utf-8\r\n", req_body), 7374, false, mcp_policy_open(), "my-secret")?
+            assert h_ok_ci.starts_with("HTTP/1.1 200 OK\r\n")
+
+            let (h_miss, b_miss) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Content-Type: application/json\r\n", req_body), 7374, true, mcp_policy_open(), "my-secret")?
+            assert h_miss.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+            assert h_miss.contains("WWW-Authenticate: Bearer\r\n")
+            assert b_miss.contains("Unauthorized")
+
+            let (h_bad_tok, _) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Authorization: Bearer wrong\r\nContent-Type: application/json\r\n", req_body), 7374, true, mcp_policy_open(), "my-secret")?
+            assert h_bad_tok.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+            assert h_bad_tok.contains("WWW-Authenticate: Bearer\r\n")
+
+            let (h_ct, _) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Content-Type: text/plain\r\n", req_body), 7374, true, mcp_policy_open(), "")?
+            assert h_ct.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n")
+
+            let (h_orig, _) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Origin: http://evil.example\r\nContent-Type: application/json\r\n", req_body), 7374, true, mcp_policy_open(), "")?
+            assert h_orig.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+            let (h_orig_ok, _) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Origin: http://localhost:7374\r\nContent-Type: application/json\r\n", req_body), 7374, true, mcp_policy_open(), "")?
+            assert h_orig_ok.starts_with("HTTP/1.1 200 OK\r\n")
+
+            let (h_host, _) = run_http(make_http_req("POST", "/mcp", "evil.example:7374", "Content-Type: application/json\r\n", req_body), 7374, true, mcp_policy_open(), "")?
+            assert h_host.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+            let (h_method, _) = run_http(make_http_req("GET", "/mcp", "127.0.0.1:7374", "", ""), 7374, true, mcp_policy_open(), "")?
+            assert h_method.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+            assert h_method.contains("Allow: POST\r\n")
+
+            let (h_404, b_404) = run_http(make_http_req("GET", "/nope", "127.0.0.1:7374", "", ""), 7374, true, mcp_policy_open(), "")?
+            assert h_404.starts_with("HTTP/1.1 404 Not Found\r\n")
+            assert b_404.contains("/nope")
+
+            let huge_raw = std.bytes.Bytes.from_vec(std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Type: application/json\r\nContent-Length: 16000001\r\n\r\n"))
+            let (h_413, _) = run_http(huge_raw, 7374, true, mcp_policy_open(), "")?
+            assert h_413.starts_with("HTTP/1.1 413 Payload Too Large\r\n")
+
+            let te_raw = std.bytes.Bytes.from_vec(std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
+            let (h_te, _) = run_http(te_raw, 7374, true, mcp_policy_open(), "")?
+            assert h_te.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+            let dup_raw = std.bytes.Bytes.from_vec(std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"))
+            let (h_dup, _) = run_http(dup_raw, 7374, true, mcp_policy_open(), "")?
+            assert h_dup.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+            let no_host_raw = std.bytes.Bytes.from_vec(std.bytes.of_str("GET /health HTTP/1.1\r\n\r\n"))
+            let (h_nohost, _) = run_http(no_host_raw, 7374, false, mcp_policy_open(), "")?
+            assert h_nohost.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        }
+    }
+}
+
+test "mcp_http_request_in handles partial frames, invalid UTF-8, and oversized heads" {
+    let partial = std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n12345")
+    assert mcp_http_request_in(partial.view_of(), 7374, true, "")?.is_none()
+
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_str("GET /health HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nX-Bad: ")
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_str("\r\n\r\n")
+    let r_utf8 = try mcp_http_request_in(bad_utf8.view_of(), 7374, true, "")
+    assert r_utf8 is .Err(McpHttpErr { code: 400, .. })
+
+    let big_head = std.bytes.Bytes.with_capacity(MCP_HTTP_MAX_HEAD + 10)
+    big_head.push_str("GET /health HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nX-Pad: ")
+    while big_head.len() < MCP_HTTP_MAX_HEAD + 1 { big_head.push_byte('a') }
+    let r_big = try mcp_http_request_in(big_head.view_of(), 7374, true, "")
+    assert r_big is .Err(McpHttpErr { code: 431, .. })
+}
+
+test "mcp_http_request_in rejects bare CRLF, bad request lines, malformed and duplicate headers" {
+    let cases: [str; 12] = [
+        "GET /health HTTP/1.1\nHost: 127.0.0.1:7374\r\n\r\n",
+        "GET /health HTTP/1.1\rHost: 127.0.0.1:7374\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:7374\r\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nTransfer-Encoding : chunked\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nBadName\t: value\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:7374\r\n: empty\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nNotAHeaderLine\r\n\r\n",
+        "GET /health HTTP/2.0\r\nHost: 127.0.0.1:7374\r\n\r\n",
+        "GET /health\r\nHost: 127.0.0.1:7374\r\n\r\n",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nHost: 127.0.0.1:7374\r\nContent-Type: application/json\r\n\r\n{}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nOrigin: http://127.0.0.1:7374\r\nOrigin: http://127.0.0.1:7374\r\nContent-Type: application/json\r\n\r\n{}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\nContent-Type: application/json\r\n\r\n{}",
+    ]
+    for raw in cases {
+        let r = try mcp_http_request_in(std.bytes.of_str(raw).view_of(), 7374, true, "")
+        assert r is .Err(McpHttpErr { code: 400, .. })
+    }
+    let dup_ct = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n\r\n{}"
+    assert (try mcp_http_request_in(std.bytes.of_str(dup_ct).view_of(), 7374, true, "")) is .Err(McpHttpErr { code: 400, .. })
+}
+
+test "mcp_http_request_in rejects bad auth, content-type, method, and route before buffering body" {
+    let no_auth = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n\r\n"
+    assert (try mcp_http_request_in(std.bytes.of_str(no_auth).view_of(), 7374, true, "secret")) is .Err(McpHttpErr { code: 401, .. })
+
+    let bad_ct = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Type: text/plain\r\nContent-Length: 1000000\r\n\r\n"
+    assert (try mcp_http_request_in(std.bytes.of_str(bad_ct).view_of(), 7374, true, "")) is .Err(McpHttpErr { code: 415, .. })
+
+    let get_mcp = "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Length: 1000000\r\n\r\n"
+    assert (try mcp_http_request_in(std.bytes.of_str(get_mcp).view_of(), 7374, true, "")) is .Err(McpHttpErr { code: 405, .. })
+
+    let post_health = "POST /health HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Length: 1000000\r\n\r\n"
+    assert (try mcp_http_request_in(std.bytes.of_str(post_health).view_of(), 7374, true, "")) is .Err(McpHttpErr { code: 405, .. })
+
+    let post_nope = "POST /nope HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Length: 1000000\r\n\r\n"
+    assert (try mcp_http_request_in(std.bytes.of_str(post_nope).view_of(), 7374, true, "")) is .Err(McpHttpErr { code: 404, .. })
+}
+
+test "POST /mcp rejects empty or whitespace-only body with 400 and allows port 80 bare host/origin" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let empty_req = std.bytes.Bytes.from_vec(std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:7374\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n"))
+            let (h_empty, b_empty) = run_http(empty_req, 7374, true, mcp_policy_open(), "")?
+            assert h_empty.starts_with("HTTP/1.1 400 Bad Request\r\n")
+            assert b_empty.contains("JSON-RPC")
+
+            let ws_req = make_http_req("POST", "/mcp", "127.0.0.1:7374", "Content-Type: application/json\r\n", "  \t\r\n ")
+            let (h_ws, b_ws) = run_http(ws_req, 7374, true, mcp_policy_open(), "")?
+            assert h_ws.starts_with("HTTP/1.1 400 Bad Request\r\n")
+            assert b_ws.contains("JSON-RPC")
+
+            let notif_body = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+            let (h_notif, _) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Content-Type: application/json\r\n", notif_body), 7374, true, mcp_policy_open(), "")?
+            assert h_notif.starts_with("HTTP/1.1 202 Accepted\r\n")
+
+            for h in ["127.0.0.1", "localhost", "[::1]"] {
+                assert is_loopback_host(h, 80)
+                assert !is_loopback_host(h, 7374)
+                assert is_loopback_origin("http://$h", 80)
+                assert !is_loopback_origin("http://$h", 7374)
+            }
+            let (h_p80, _) = run_http(make_http_req("GET", "/health", "localhost", "Origin: http://127.0.0.1\r\n", ""), 80, true, mcp_policy_open(), "")?
+            assert h_p80.starts_with("HTTP/1.1 200 OK\r\n")
+        }
+    }
+}
+
+test "mcp_http_dispatch enforces read-only and allow-dir policies" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let allowed = std.r#test.TempDir.with_prefix("mako_http_allow")?
+            defer std.r#test.TempDir.close_quiet(move allowed)
+            let outside = std.r#test.TempDir.with_prefix("mako_http_outside")?
+            defer std.r#test.TempDir.close_quiet(move outside)
+            let outside_model = outside.join("box.stl")?
+            std.sys.Fs.write(outside_model, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+
+            let ro_policy = mcp_policy_from([allowed.path().clone()], true)?
+
+            let list_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+            let (h_list, b_list) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Content-Type: application/json\r\n", list_body), 7374, true, ro_policy, "")?
+            assert h_list.starts_with("HTTP/1.1 200 OK\r\n")
+            let v_list = parse_json(b_list)?
+            let res_list = member(v_list, "result") ?? std.json.Value.Null
+            let tools_len: u64 = if member(res_list, "tools") is .Some(.List { items }) { items.len() } else { 0 }
+            assert tools_len == 7
+
+            let call_outside = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"model_info\",\"arguments\":{\"models\":[${std.json.encode(outside_model)}]}}}"
+            let (h_out, b_out) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Content-Type: application/json\r\n", call_outside), 7374, true, ro_policy, "")?
+            assert h_out.starts_with("HTTP/1.1 200 OK\r\n")
+            let v_out = parse_json(b_out)?
+            let res_out = member(v_out, "result") ?? std.json.Value.Null
+            assert member(res_out, "isError") is .Some(.Bool { value: true })
+            assert b_out.contains("outside the allowed directories")
+
+            let call_slice = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"slice\",\"arguments\":{\"models\":[${std.json.encode(outside_model)}],\"output\":${std.json.encode(allowed.join("out.gcode")?)}}}}"
+            let (h_sl, b_sl) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Content-Type: application/json\r\n", call_slice), 7374, true, ro_policy, "")?
+            assert h_sl.starts_with("HTTP/1.1 200 OK\r\n")
+            let v_sl = parse_json(b_sl)?
+            let res_sl = member(v_sl, "result") ?? std.json.Value.Null
+            assert member(res_sl, "isError") is .Some(.Bool { value: true })
+            assert b_sl.contains("read-only")
+        }
+    }
+}

@@ -40,7 +40,7 @@ Always write `slice`. Without it, MakoSlicer opens the browser preview and keeps
 | `convert MODEL... -o FILE` | Write the plate as one 3MF or STL file |
 | `check FILE... [--bed X,Y,Z]` | Look over G-code for mistakes |
 | `serve [MODEL] [--port N]` | Browser preview, see [UI.md](UI.md) |
-| `mcp` | AI assistants over stdin and stdout, see [MCP.md](MCP.md) |
+| `mcp` | AI assistants over stdio or `--http` (with `--allow-dir`, `--read-only`, `--token`), see [MCP.md](MCP.md) |
 | `--version` | Print `makoslicer 0.1.0` |
 | `help`, `--help`, `-h`, or nothing | Usage text |
 
@@ -140,6 +140,10 @@ For `slice`, `analyze`, `orient`, `preview` and `serve` (except `orient` does no
 | `--layer-to N` | last layer index | last layer | `preview` only |
 | `--width W` | pixels (128 to 1600) | 640 | `preview` only |
 | `--height H` | pixels (128 to 1600) | 480 | `preview` only |
+| `--allow-dir DIR` | directory path | unrestricted | `mcp` only; repeatable read/write sandbox root |
+| `--read-only` | | off | `mcp` only; expose 7 read-only tools and block file writes |
+| `--http HOST:PORT` | bind address | stdio | `mcp` only; serve Streamable HTTP (`/health`, `/mcp`) |
+| `--token SECRET` | Bearer token | `$MAKOSLICER_MCP_TOKEN` | `mcp --http` only; required on non-loopback binds |
 
 - `--set=layer_height=0.28` also works. Settings are not flags: `--layer_height=0.28` is an error.
 - `-o` refuses names ending in `.stl`, `.3mf` or `.obj`. It overwrites any other file without asking, profiles included.
@@ -717,28 +721,15 @@ verify.gcode: 100 layers, 1.17 m of filament, no mistakes found
 RESULT: PASS
 ```
 
-### 6. Docker (untested sketch)
+### 6. Docker
 
-**Not built or run.** It follows the [README](../README.md) build steps; run from the repository root.
-
-```dockerfile
-FROM ubuntu:24.04 AS build
-RUN apt-get update && apt-get install -y clang curl ca-certificates
-WORKDIR /src
-COPY . .
-RUN curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh \
- && sh install.sh --version 0.0.26 \
- && /root/.blood/bin/blood build makoslicer.main --release -o /makoslicer
-
-FROM ubuntu:24.04
-COPY --from=build /makoslicer /usr/local/bin/makoslicer
-WORKDIR /work
-ENTRYPOINT ["makoslicer"]
-```
+The repository ships a multi-stage [Dockerfile](../Dockerfile) with a pinned, SHA-256-verified Blood `0.0.26` build and a non-root runtime user for CLI and `--http` MCP deployments (see also [tools/install.sh](../tools/install.sh) for host installs).
 
 ```sh
 docker build -t makoslicer .
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" makoslicer slice part.stl -o part.gcode
+docker run --rm -p 7374:7374 -v "$PWD:/work" -e MAKOSLICER_MCP_TOKEN=change-me \
+  makoslicer mcp --http 0.0.0.0:7374 --allow-dir /work
 ```
 
 ### 7. GitHub Actions (untested sketch)

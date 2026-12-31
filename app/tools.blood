@@ -36,21 +36,31 @@ priv const TOOLS: [str; 10] = [
 
 /// The answer to `tools/list`, always in the same order.
 pub fn makoslicer.tool_list() -> str {
+    tool_list_for(false)
+}
+
+/// The answer to `tools/list`, omitting write-only tools when `read_only` is true.
+priv fn tool_list_for(read_only: bool) -> str {
     let kinds = std.text.join([ "${k.0}: ${k.2}" for k in calib.kinds() ], " ")
     let names = list_of([k.0.clone() for k in calib.kinds()])
     let about = "Writes the G-code of a test print that shows which value of one setting is best. Gives the print time, filament and warnings. The kinds are: $kinds"
-    let list: Vec<str> = [
-        "{\"name\":\"slice\",\"title\":\"Slice a model\",\"description\":\"Slices 3D models and writes the G-code file that a 3D printer runs. Gives the print time, filament and warnings.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"output\":{\"type\":\"string\",\"description\":\"Path of the G-code file to write, ending in .gcode.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"}},\"required\":[\"models\",\"output\"],\"additionalProperties\":false},$WRITES}",
-        "{\"name\":\"compare_settings\",\"title\":\"Compare settings\",\"description\":\"Slices the same models with up to 100 variants of the settings and gives time, filament and warnings for each. Writes no files.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"variants\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":100,\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"settings\":{\"type\":\"object\",\"additionalProperties\":{\"type\":[\"string\",\"number\",\"boolean\"]}}},\"required\":[\"settings\"],\"additionalProperties\":false},\"description\":\"What each variant changes on top of the settings above.\"}},\"required\":[\"models\",\"variants\"],\"additionalProperties\":false},$LOOKS}",
-        "{\"name\":\"list_settings\",\"title\":\"Find settings\",\"description\":\"Finds slicing settings by words in their name or description, with their range, choices and default. Without arguments it lists the categories, the generic printers, the process variants and the materials.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\",\"description\":\"Words that all have to occur, such as support angle.\"},\"category\":{\"type\":\"string\"}},\"additionalProperties\":false},$LOOKS}",
-        "{\"name\":\"model_info\",\"title\":\"Look at a model\",\"description\":\"Says what is in STL, 3MF or OBJ files: size, volume, triangles and whether the surface is closed.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"models\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":50}},\"required\":[\"models\"],\"additionalProperties\":false},$LOOKS}",
-        "{\"name\":\"check_gcode\",\"title\":\"Check a G-code file\",\"description\":\"Looks a G-code file from any slicer over for mistakes: lines off the bed, printing cold, missing or zero feed rates, extruding while retracted, volumetric flow spikes above 40 mm3/s, placeholders left unfilled, extreme temperatures. It does not judge print quality.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"bed\":{\"type\":\"array\",\"items\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"minItems\":3,\"maxItems\":3,\"description\":\"Width, depth and height that the printer reaches, in mm. Without it the room is not checked.\"}},\"required\":[\"file\"],\"additionalProperties\":false},$LOOKS}",
-        "{\"name\":\"calibrate\",\"title\":\"Write a calibration print\",\"description\":${std.json.encode(about)},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":$names,\"description\":\"Which test print.\"},\"from\":{\"type\":\"number\",\"description\":\"First value to try. Each kind has a usual range.\"},\"to\":{\"type\":\"number\",\"description\":\"Last value to try.\"},\"step\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"description\":\"Difference between the values.\"},$SETUP,\"output\":{\"type\":\"string\",\"description\":\"Path of the G-code file to write, ending in .gcode.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"}},\"required\":[\"kind\",\"output\"],\"additionalProperties\":false},$WRITES}",
-        "{\"name\":\"convert_model\",\"title\":\"Convert models\",\"description\":\"Writes the models, turned, scaled and copied as asked, as one STL or 3MF file. With repair, drops degenerate or duplicate triangles and fixes winding. Gives the number of objects and triangles and the open edges before and after.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"models\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":50,\"description\":\"Paths of STL, 3MF or OBJ files.\"},\"output\":{\"type\":\"string\",\"description\":\"Path of the file to write, ending in .stl or .3mf.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"},\"repair\":{\"type\":\"boolean\",\"description\":\"Drop degenerate or duplicate triangles and unify winding on unsound meshes. False by default.\"},$LAYOUT,\"arrange\":{\"type\":\"boolean\",\"description\":\"Stand the models on the plate beside each other. True by default.\"}},\"required\":[\"models\",\"output\"],\"additionalProperties\":false},$WRITES}",
-        "{\"name\":\"analyze_printability\",\"title\":\"Analyze printability\",\"description\":\"Runs pre-flight design-for-manufacturing checks without writing G-code: bed fit, floating islands, overhangs, bridges, bed adhesion, thin walls and actionable setting recommendations.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE},\"required\":[\"models\"],\"additionalProperties\":false},$LOOKS}",
-        "{\"name\":\"find_orientation\",\"title\":\"Find best orientation\",\"description\":\"Evaluates and ranks candidate build-plate orientations for overhangs, bed contact, height, stability and optionally exact sliced time, filament and support mass.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$MODELS,$SETUP,$SCALE_COPIES,\"goal\":{\"type\":\"string\",\"enum\":[\"balanced\",\"min_supports\",\"max_adhesion\",\"min_height\",\"fastest\"],\"description\":\"Optimization goal. balanced by default.\"},\"top_n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":12,\"description\":\"How many ranked orientations to return. 5 by default.\"},\"candidates\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":24,\"items\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"description\":\"Custom [rx, ry, rz] degree triples to evaluate instead of auto-generated candidates.\"},\"evaluate_slice\":{\"type\":\"boolean\",\"description\":\"Slice top fitting candidates for exact print time, filament, support mass, layers and warnings. True by default.\"}},\"required\":[\"models\"],\"additionalProperties\":false},$LOOKS}",
-        "{\"name\":\"render_preview\",\"title\":\"Render toolpath preview\",\"description\":\"Renders sliced toolpaths to a PNG image (returned inline by default) or writes a PNG or SVG file to disk with layer range and role legend metadata.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"view\":{\"type\":\"string\",\"enum\":[\"isometric\",\"layer\",\"top\",\"front\",\"side\"],\"description\":\"Camera view. isometric by default.\"},\"width\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":1600,\"description\":\"Image width in pixels. 640 by default.\"},\"height\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":1600,\"description\":\"Image height in pixels. 480 by default.\"},\"layer\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Single layer index for layer view.\"},\"z_mm\":{\"type\":\"number\",\"minimum\":0,\"description\":\"Height in mm for layer view.\"},\"layer_from\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"First layer index to render.\"},\"layer_to\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Last layer index to render.\"},\"layer_max\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Alias for layer_to; cannot be combined with layer_to.\"},\"output\":{\"type\":\"string\",\"description\":\"Optional path of the file to write, ending in .png or .svg.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"},\"return_image\":{\"type\":\"boolean\",\"description\":\"Return the PNG as an MCP image content block. True when output is omitted, false when output is given.\"}},\"required\":[\"models\"],\"additionalProperties\":false},$WRITES}",
+    let all: Vec<(str, str)> = [
+        ("slice", "{\"name\":\"slice\",\"title\":\"Slice a model\",\"description\":\"Slices 3D models and writes the G-code file that a 3D printer runs. Gives the print time, filament and warnings.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"output\":{\"type\":\"string\",\"description\":\"Path of the G-code file to write, ending in .gcode.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"}},\"required\":[\"models\",\"output\"],\"additionalProperties\":false},$WRITES}"),
+        ("compare_settings", "{\"name\":\"compare_settings\",\"title\":\"Compare settings\",\"description\":\"Slices the same models with up to 100 variants of the settings and gives time, filament and warnings for each. Writes no files.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"variants\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":100,\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"settings\":{\"type\":\"object\",\"additionalProperties\":{\"type\":[\"string\",\"number\",\"boolean\"]}}},\"required\":[\"settings\"],\"additionalProperties\":false},\"description\":\"What each variant changes on top of the settings above.\"}},\"required\":[\"models\",\"variants\"],\"additionalProperties\":false},$LOOKS}"),
+        ("list_settings", "{\"name\":\"list_settings\",\"title\":\"Find settings\",\"description\":\"Finds slicing settings by words in their name or description, with their range, choices and default. Without arguments it lists the categories, the generic printers, the process variants and the materials.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\",\"description\":\"Words that all have to occur, such as support angle.\"},\"category\":{\"type\":\"string\"}},\"additionalProperties\":false},$LOOKS}"),
+        ("model_info", "{\"name\":\"model_info\",\"title\":\"Look at a model\",\"description\":\"Says what is in STL, 3MF or OBJ files: size, volume, triangles and whether the surface is closed.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"models\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":50}},\"required\":[\"models\"],\"additionalProperties\":false},$LOOKS}"),
+        ("check_gcode", "{\"name\":\"check_gcode\",\"title\":\"Check a G-code file\",\"description\":\"Looks a G-code file from any slicer over for mistakes: lines off the bed, printing cold, missing or zero feed rates, extruding while retracted, volumetric flow spikes above 40 mm3/s, placeholders left unfilled, extreme temperatures. It does not judge print quality.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"bed\":{\"type\":\"array\",\"items\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"minItems\":3,\"maxItems\":3,\"description\":\"Width, depth and height that the printer reaches, in mm. Without it the room is not checked.\"}},\"required\":[\"file\"],\"additionalProperties\":false},$LOOKS}"),
+        ("calibrate", "{\"name\":\"calibrate\",\"title\":\"Write a calibration print\",\"description\":${std.json.encode(about)},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":$names,\"description\":\"Which test print.\"},\"from\":{\"type\":\"number\",\"description\":\"First value to try. Each kind has a usual range.\"},\"to\":{\"type\":\"number\",\"description\":\"Last value to try.\"},\"step\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"description\":\"Difference between the values.\"},$SETUP,\"output\":{\"type\":\"string\",\"description\":\"Path of the G-code file to write, ending in .gcode.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"}},\"required\":[\"kind\",\"output\"],\"additionalProperties\":false},$WRITES}"),
+        ("convert_model", "{\"name\":\"convert_model\",\"title\":\"Convert models\",\"description\":\"Writes the models, turned, scaled and copied as asked, as one STL or 3MF file. With repair, drops degenerate or duplicate triangles and fixes winding. Gives the number of objects and triangles and the open edges before and after.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"models\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":50,\"description\":\"Paths of STL, 3MF or OBJ files.\"},\"output\":{\"type\":\"string\",\"description\":\"Path of the file to write, ending in .stl or .3mf.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"},\"repair\":{\"type\":\"boolean\",\"description\":\"Drop degenerate or duplicate triangles and unify winding on unsound meshes. False by default.\"},$LAYOUT,\"arrange\":{\"type\":\"boolean\",\"description\":\"Stand the models on the plate beside each other. True by default.\"}},\"required\":[\"models\",\"output\"],\"additionalProperties\":false},$WRITES}"),
+        ("analyze_printability", "{\"name\":\"analyze_printability\",\"title\":\"Analyze printability\",\"description\":\"Runs pre-flight design-for-manufacturing checks without writing G-code: bed fit, floating islands, overhangs, bridges, bed adhesion, thin walls and actionable setting recommendations.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE},\"required\":[\"models\"],\"additionalProperties\":false},$LOOKS}"),
+        ("find_orientation", "{\"name\":\"find_orientation\",\"title\":\"Find best orientation\",\"description\":\"Evaluates and ranks candidate build-plate orientations for overhangs, bed contact, height, stability and optionally exact sliced time, filament and support mass.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$MODELS,$SETUP,$SCALE_COPIES,\"goal\":{\"type\":\"string\",\"enum\":[\"balanced\",\"min_supports\",\"max_adhesion\",\"min_height\",\"fastest\"],\"description\":\"Optimization goal. balanced by default.\"},\"top_n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":12,\"description\":\"How many ranked orientations to return. 5 by default.\"},\"candidates\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":24,\"items\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3},\"description\":\"Custom [rx, ry, rz] degree triples to evaluate instead of auto-generated candidates.\"},\"evaluate_slice\":{\"type\":\"boolean\",\"description\":\"Slice top fitting candidates for exact print time, filament, support mass, layers and warnings. True by default.\"}},\"required\":[\"models\"],\"additionalProperties\":false},$LOOKS}"),
+        ("render_preview", "{\"name\":\"render_preview\",\"title\":\"Render toolpath preview\",\"description\":\"Renders sliced toolpaths to a PNG image (returned inline by default) or writes a PNG or SVG file to disk with layer range and role legend metadata.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"view\":{\"type\":\"string\",\"enum\":[\"isometric\",\"layer\",\"top\",\"front\",\"side\"],\"description\":\"Camera view. isometric by default.\"},\"width\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":1600,\"description\":\"Image width in pixels. 640 by default.\"},\"height\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":1600,\"description\":\"Image height in pixels. 480 by default.\"},\"layer\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Single layer index for layer view.\"},\"z_mm\":{\"type\":\"number\",\"minimum\":0,\"description\":\"Height in mm for layer view.\"},\"layer_from\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"First layer index to render.\"},\"layer_to\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Last layer index to render.\"},\"layer_max\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Alias for layer_to; cannot be combined with layer_to.\"},\"output\":{\"type\":\"string\",\"description\":\"Optional path of the file to write, ending in .png or .svg.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"},\"return_image\":{\"type\":\"boolean\",\"description\":\"Return the PNG as an MCP image content block. True when output is omitted, false when output is given.\"}},\"required\":[\"models\"],\"additionalProperties\":false},$WRITES}"),
     ]
+    let list: Vec<str> = []
+    for entry in all {
+        if read_only && is_write_only_tool(entry.0) { continue }
+        list.push(entry.1.clone())
+    }
     "[${std.text.join(list, ",")}]"
 }
 
@@ -65,17 +75,28 @@ pub fn makoslicer.call_tool(name: str, args: std.json.Value) -> str needs { std.
 
 /// Runs a tool, slicing with the sessions that `cache` holds.
 priv fn call_tool_cached(name: str, args: std.json.Value, mut cache: SessionCache) -> ToolReply needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+    provide { std.sys.Stdio.Null } {
+        let progress = progress_none()
+        call_tool_with_policy(name, args, mut cache, mcp_policy_open(), mut progress)?
+    }
+}
+
+/// Runs a tool under `policy`, emitting optional progress notifications to `progress`.
+priv fn call_tool_with_policy(name: str, args: std.json.Value, mut cache: SessionCache, policy: McpPolicy, mut progress: Progress) -> ToolReply needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop } {
+    if policy.read_only && is_write_only_tool(name) {
+        fail makoslicer.Stop { why: "Tool $name is disabled in read-only mode." }
+    }
     match name {
-        "slice" => text_reply(slice_tool(args, mut cache)?),
-        "compare_settings" => text_reply(compare_tool(args, mut cache)?),
+        "slice" => text_reply(slice_tool(args, mut cache, policy)?),
+        "compare_settings" => text_reply(compare_tool(args, mut cache, policy, mut progress)?),
         "list_settings" => text_reply(settings_tool(args)?),
-        "model_info" => text_reply(info_tool(args)?),
-        "check_gcode" => text_reply(check_tool(args)?),
-        "calibrate" => text_reply(calibrate_tool(args)?),
-        "convert_model" => text_reply(convert_tool(args)?),
-        "analyze_printability" => text_reply(analyze_tool(args, mut cache)?),
-        "find_orientation" => text_reply(orient_tool(args)?),
-        "render_preview" => preview_tool(args, mut cache)?,
+        "model_info" => text_reply(info_tool(args, policy)?),
+        "check_gcode" => text_reply(check_tool(args, policy)?),
+        "calibrate" => text_reply(calibrate_tool(args, policy)?),
+        "convert_model" => text_reply(convert_tool(args, policy)?),
+        "analyze_printability" => text_reply(analyze_tool(args, mut cache, policy)?),
+        "find_orientation" => text_reply(orient_tool(args, policy, mut progress)?),
+        "render_preview" => preview_tool(args, mut cache, policy)?,
         _ => fail makoslicer.Stop { why: "There is no tool called $name." },
     }
 }
@@ -157,12 +178,15 @@ priv fn expand_home(p: str) -> str needs { std.sys.Env } fails { makoslicer.Stop
     fail makoslicer.Stop { why: "HOME is not set, so $p can't be expanded." }
 }
 
-/// The files named by `key`, whose names end in one of `ends`, with `~/` expanded.
-priv fn paths_in(args: std.json.Value, key: str, ends: [str], what: str) -> Vec<str> needs { std.sys.Env } fails { makoslicer.Stop } {
+/// The files named by `key`, whose names end in one of `ends`, with `~/` expanded and policy checked.
+priv fn paths_in(args: std.json.Value, key: str, ends: [str], what: str, policy: McpPolicy) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
     let found = texts(args, key)?
     named(found, ends, what)?
     let out: Vec<str> = []
-    for f in found { out.push(expand_home(f)?) }
+    for f in found {
+        let expanded = expand_home(f)?
+        out.push(check_read_path(policy, expanded)?)
+    }
     out
 }
 
@@ -241,13 +265,14 @@ priv fn preview_json(file: Option<str>, rendered: makoslicer.Rendered, bytes: u6
     "{$file_part\"view\":${std.json.encode(rendered.view.clone())},\"width\":${rendered.width},\"height\":${rendered.height},\"layer_from\":${rendered.layer_from},\"layer_to\":${rendered.layer_to},\"total_layers\":${rendered.total_layers},\"segments_drawn\":${rendered.segments_drawn},\"bytes\":$bytes,\"legend\":{${std.text.join(legend_rows, ",")}},\"reused\":${list_of(reused)},\"notes\":${list_of(notes)},\"ignored_settings\":${list_of(ignored)},\"render_ms\":$ms}"
 }
 
-/// The file that a tool writes: a full name that ends in one of `ends`, which does not exist yet
-/// unless `overwrite` is true.
-priv fn output_in(args: std.json.Value, ends: [str], what: str) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+/// The file that a tool writes: a full name that ends in one of `ends`, allowed by `policy`,
+/// which does not exist yet unless `overwrite` is true.
+priv fn output_in(args: std.json.Value, ends: [str], what: str, policy: McpPolicy) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
     if member(args, "output") is .Some(v) { if !(v is .Str { .. }) { fail makoslicer.Stop { why: "output has to be a text." } } }
     let .Some(raw) = text_member(args, "output") else { fail makoslicer.Stop { why: "output is missing: give the path of $what file to write." } }
     named([raw.clone()], ends, what)?
-    let file = expand_home(raw)?
+    let expanded = expand_home(raw)?
+    let file = check_write_path(policy, expanded)?
     let replace = flag(args, "overwrite", false)?
     let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(file)?) } catch { std.sys.IoError { .. } => .None }
     if existing is .Some(st) {
@@ -263,9 +288,9 @@ priv fn blank_args(move models: Vec<str>) -> SliceArgs {
 }
 
 /// The options that choose the settings: printer, variant, material, profiles and changes.
-priv fn setup_in(args: std.json.Value, move models: Vec<str>) -> SliceArgs needs { std.sys.Env } fails { makoslicer.Stop } {
+priv fn setup_in(args: std.json.Value, move models: Vec<str>, policy: McpPolicy) -> SliceArgs needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
     let a = blank_args(move models)
-    a.profile = paths_in(args, "profiles", [".json"], "a profile")?
+    a.profile = paths_in(args, "profiles", [".json"], "a profile", policy)?
     for key in ["preset", "variant", "material"] { if member(args, key) is .Some(v) { if !(v is .Str { .. }) { fail makoslicer.Stop { why: "$key has to be a text." } } } }
     a.set = pairs(member(args, "settings"))?
     a.preset = text_member(args, "preset")
@@ -286,10 +311,10 @@ priv fn layout_in(args: std.json.Value, mut a: SliceArgs) fails { makoslicer.Sto
 }
 
 /// The options of the command line that `args` stand for.
-priv fn options_in(args: std.json.Value) -> SliceArgs needs { std.sys.Env } fails { makoslicer.Stop } {
-    let models = paths_in(args, "models", MODEL_ENDS, "a model")?
+priv fn options_in(args: std.json.Value, policy: McpPolicy) -> SliceArgs needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+    let models = paths_in(args, "models", MODEL_ENDS, "a model", policy)?
     if models.is_empty() { fail makoslicer.Stop { why: "models is missing: give the path of at least one STL, 3MF or OBJ file." } }
-    let a = setup_in(args, move models)?
+    let a = setup_in(args, move models, policy)?
     layout_in(args, mut a)?
     a
 }
@@ -305,20 +330,35 @@ priv fn outcome(made: engine.Sliced, notes: [str]) -> str {
     "\"print_seconds\":${makoslicer.fixed(st.seconds, 0)},\"print_time\":\"${makoslicer.clock(st.seconds)}\",\"filament_g\":${two(grams)},\"filament_m\":${two(length / 1000.0)},\"layers\":${st.layers},${stats_json(st)},\"warnings\":${list_of(all)}"
 }
 
-/// Checks `text`, the G-code of `s`, writes it to `file` and gives the full name of the file.
-priv fn write_checked(text: Vec<u8>, s: conf.Settings, file: str) -> str needs { std.sys.Fs } fails { makoslicer.Stop } {
+/// Atomically writes `bytes` to `file` after re-checking `policy` and refusing symlinks or
+/// non-ordinary targets. Never follows a symlink or overwrites a hardlink target in place.
+priv fn save_mcp(policy: McpPolicy, file: str, replace: bool, bytes: [u8]) -> str needs { std.sys.Fs } fails { makoslicer.Stop } {
+    let target = check_write_path(policy, file)?
+    let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(target)?) } catch { std.sys.IoError { .. } => .None }
+    if existing is .Some(st) {
+        if !replace { fail makoslicer.Stop { why: "$file exists already. Choose another name, or set overwrite to true if the user wants it replaced." } }
+        if st.kind != .File { fail makoslicer.Stop { why: "$file is not an ordinary file and cannot be overwritten." } }
+    }
+    std.sys.Fs.write_atomic(target, bytes) catch {
+        std.sys.IoError { .. } => fail makoslicer.Stop { why: "can't write $file; does its folder exist?" },
+    }
+    std.sys.Fs.resolve(target) catch { std.sys.IoError { .. } => target }
+}
+
+/// Checks `text`, the G-code of `s`, writes it atomically to `file` under `policy` and gives the full name of the file.
+priv fn write_checked(text: Vec<u8>, s: conf.Settings, file: str, policy: McpPolicy, replace: bool) -> str needs { std.sys.Fs } fails { makoslicer.Stop } {
     let r = makoslicer.review(text, (s.bed_size_x, s.bed_size_y, s.printable_height))
     if !r.problems.is_empty() { fail makoslicer.Stop { why: "The G-code did not pass its own check, so no file was written: ${std.text.join(r.problems, " ")}" } }
-    save(file, text) catch { makoslicer.Stop { why } => fail makoslicer.Stop { why: "$why; does its folder exist?" } }
-    std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => file.clone() }
+    save_mcp(policy, file, replace, text.view_of())?
 }
 
 priv fn ms_since(begin: u64) -> str { makoslicer.fixed((std.perf.now_ns() - begin).to_f64() / 1.0e6, 0) }
 
-priv fn slice_tool(args: std.json.Value, mut cache: SessionCache) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+priv fn slice_tool(args: std.json.Value, mut cache: SessionCache, policy: McpPolicy) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
     only(args, ["models", "preset", "variant", "material", "profiles", "scale", "rotate", "copies", "settings", "output", "overwrite"])?
-    let a = options_in(args)?
-    let file = output_in(args, GCODE_ENDS, "a G-code")?
+    let a = options_in(args, policy)?
+    let file = output_in(args, GCODE_ENDS, "a G-code", policy)?
+    let replace = flag(args, "overwrite", false)?
     let begin = std.perf.now_ns()
     let notes: Vec<str> = []
     let ignored: Vec<str> = []
@@ -328,13 +368,13 @@ priv fn slice_tool(args: std.json.Value, mut cache: SessionCache) -> str needs {
     let said = outcome(made, notes)
     let engine.Sliced { out, .. } = move made
     let gcode.Out { text, .. } = move out
-    let where_ = write_checked(text, s, file)?
+    let where_ = write_checked(text, s, file, policy, replace)?
     "{\"file\":${std.json.encode(where_)},$said,\"ignored_settings\":${list_of(ignored)},\"slicing_ms\":${ms_since(begin)}}"
 }
 
-priv fn compare_tool(args: std.json.Value, mut cache: SessionCache) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+priv fn compare_tool(args: std.json.Value, mut cache: SessionCache, policy: McpPolicy, mut progress: Progress) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop } {
     only(args, ["models", "preset", "variant", "material", "profiles", "scale", "rotate", "copies", "settings", "variants"])?
-    let a = options_in(args)?
+    let a = options_in(args, policy)?
     let .Some(.List { items }) = member(args, "variants") else { fail makoslicer.Stop { why: "variants has to be a list of objects such as {\"name\": \"fine\", \"settings\": {\"layer_height\": 0.12}}." } }
     if items.len() == 0 || items.len() > 100 { fail makoslicer.Stop { why: "Give 1 to 100 variants." } }
     let begin = std.perf.now_ns()
@@ -357,6 +397,7 @@ priv fn compare_tool(args: std.json.Value, mut cache: SessionCache) -> str needs
             outcome(made, [])
         } catch { makoslicer.Stop { why } => "\"error\":${std.json.encode(why)}" }
         rows.push("{\"name\":${std.json.encode(label)},$row}")
+        progress_emit(mut progress, i + 1, items.len(), "Completed variant ${i + 1}/${items.len()}: $label")
     }
     "{\"variants\":[${std.text.join(rows, ",")}],\"notes\":${list_of(notes)},\"ignored_settings\":${list_of(ignored)},\"slicing_ms\":${ms_since(begin)}}"
 }
@@ -393,9 +434,9 @@ priv fn settings_tool(args: std.json.Value) -> str fails { makoslicer.Stop } {
     "{\"settings\":[${std.text.join(found, ",")}],\"total\":$total}"
 }
 
-priv fn info_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+priv fn info_tool(args: std.json.Value, policy: McpPolicy) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
     only(args, ["models"])?
-    let files = paths_in(args, "models", MODEL_ENDS, "a model")?
+    let files = paths_in(args, "models", MODEL_ENDS, "a model", policy)?
     if files.is_empty() || files.len() > 50 { fail makoslicer.Stop { why: "Give the paths of 1 to 50 models." } }
     let rows: Vec<str> = []
     for f in files {
@@ -405,11 +446,11 @@ priv fn info_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs }
     "{\"objects\":[${std.text.join(rows, ",")}]}"
 }
 
-priv fn check_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+priv fn check_tool(args: std.json.Value, policy: McpPolicy) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
     only(args, ["file", "bed"])?
     let .Some(raw) = text_member(args, "file") else { fail makoslicer.Stop { why: "file is missing: give the path of a G-code file." } }
     named([raw.clone()], GCODE_ENDS, "a G-code")?
-    let file = expand_home(raw)?
+    let file = check_read_path(policy, expand_home(raw)?)?
     let bed = numbers_of(args, "bed")? ?? [0.0, 0.0, 0.0]
     if member(args, "bed") is .Some(_) && !(bed[0] > 0.0 && bed[1] > 0.0 && bed[2] > 0.0) { fail makoslicer.Stop { why: "bed takes three sizes above 0: width, depth and height in mm." } }
     let r = makoslicer.review(read_file(file)?, (bed[0], bed[1], bed[2]))
@@ -424,11 +465,12 @@ priv fn kind_in(args: std.json.Value) -> (str, calib.Kind) fails { makoslicer.St
     fail makoslicer.Stop { why: "there is no test print called $name; the kinds are $names." }
 }
 
-priv fn calibrate_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+priv fn calibrate_tool(args: std.json.Value, policy: McpPolicy) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
     only(args, ["kind", "from", "to", "step", "preset", "variant", "material", "profiles", "settings", "output", "overwrite"])?
     let kind = kind_in(args)?
-    let a = setup_in(args, [])?
-    let file = output_in(args, GCODE_ENDS, "a G-code")?
+    let a = setup_in(args, [], policy)?
+    let file = output_in(args, GCODE_ENDS, "a G-code", policy)?
+    let replace = flag(args, "overwrite", false)?
     let usual = calib.usual(kind.1)
     let (from, to, step) = (optional_number(args, "from")? ?? usual.0, optional_number(args, "to")? ?? usual.1, optional_number(args, "step")? ?? usual.2)
     let begin = std.perf.now_ns()
@@ -444,16 +486,17 @@ priv fn calibrate_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys
     let said = outcome(made, notes)
     let engine.Sliced { out, .. } = move made
     let gcode.Out { text, .. } = move out
-    let where_ = write_checked(text, s, file)?
+    let where_ = write_checked(text, s, file, policy, replace)?
     "{\"file\":${std.json.encode(where_)},\"kind\":${std.json.encode(kind.0)},\"from\":${plain(from)},\"to\":${plain(to)},\"step\":${plain(step)},$said,\"ignored_settings\":${list_of(ignored)},\"slicing_ms\":${ms_since(begin)}}"
 }
 
 /// Drops degenerate or duplicate triangles and unifies winding on unsound meshes.
-priv fn convert_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+priv fn convert_tool(args: std.json.Value, policy: McpPolicy) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
     only(args, ["models", "output", "overwrite", "repair", "scale", "rotate", "copies", "arrange"])?
-    let models = paths_in(args, "models", MODEL_ENDS, "a model")?
+    let models = paths_in(args, "models", MODEL_ENDS, "a model", policy)?
     if models.is_empty() || models.len() > 50 { fail makoslicer.Stop { why: "Give the paths of 1 to 50 models." } }
-    let file = output_in(args, [".stl", ".3mf"], "a 3MF or STL")?
+    let file = output_in(args, [".stl", ".3mf"], "a 3MF or STL", policy)?
+    let replace = flag(args, "overwrite", false)?
     let a = blank_args(move models)
     layout_in(args, mut a)?
     let (repair, arrange) = (flag(args, "repair", false)?, flag(args, "arrange", true)?)
@@ -489,8 +532,7 @@ priv fn convert_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.F
         notes.push("The models do not fit on the plate; they stay where the file puts them.")
     }
     let bytes = if std.text.ascii_lower_str(file).ends_with(".stl") { model.write_stl(engine.joined(scene)) } else { model.write_3mf(scene) }
-    save(file, bytes) catch { makoslicer.Stop { why } => fail makoslicer.Stop { why: "$why; does its folder exist?" } }
-    let where_ = std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => file.clone() }
+    let where_ = save_mcp(policy, file, replace, bytes.view_of())?
     "{\"file\":${std.json.encode(where_)},\"objects\":${scene.objects.len()},\"triangles\":${triangles_in(scene)},\"bytes\":${bytes.len()},\"repaired\":${list_of(repaired)},\"open_edges_before\":$before,\"open_edges_after\":$after,\"notes\":${list_of(notes)}}"
 }
 
@@ -504,9 +546,9 @@ priv fn parse_preview_view(name: str) -> makoslicer.PreviewView fails { makoslic
     fail makoslicer.Stop { why: "there is no preview view called $name; the views are isometric, layer, top, front, side." }
 }
 
-priv fn analyze_tool(args: std.json.Value, mut cache: SessionCache) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+priv fn analyze_tool(args: std.json.Value, mut cache: SessionCache, policy: McpPolicy) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
     only(args, ["models", "preset", "variant", "material", "profiles", "scale", "rotate", "copies", "settings"])?
-    let a = options_in(args)?
+    let a = options_in(args, policy)?
     let begin = std.perf.now_ns()
     let notes: Vec<str> = []
     let ignored: Vec<str> = []
@@ -533,9 +575,9 @@ priv fn candidates_in(args: std.json.Value) -> Vec<[f64; 3]> fails { makoslicer.
     out
 }
 
-priv fn orient_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+priv fn orient_tool(args: std.json.Value, policy: McpPolicy, mut progress: Progress) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop } {
     only(args, ["models", "preset", "variant", "material", "profiles", "scale", "copies", "settings", "goal", "top_n", "candidates", "evaluate_slice"])?
-    let a = options_in(args)?
+    let a = options_in(args, policy)?
     let goal = if member(args, "goal") is .Some(v) {
         if v is .Str { value } { parse_orient_goal(value)? } else { fail makoslicer.Stop { why: "goal has to be a text." } }
     } else {
@@ -551,13 +593,23 @@ priv fn orient_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs
     let wrong = s.problems()
     if !wrong.is_empty() { fail makoslicer.Stop { why: wrong[0].clone() } }
     let scene = objects_from(a)?
-    let results = engine.find_orientation(scene, s, goal, top_n, custom.view_of(), evaluate_slice)
+    let st = engine.orient_begin(scene, s, goal, top_n, custom.view_of(), evaluate_slice)
+    let cand_count = engine.orient_candidate_count(st)
+    let slice_total = engine.orient_slice_total(st)
+    let total_steps = 1 + slice_total
+    progress_emit(mut progress, 1, total_steps, "Evaluated geometry for $cand_count orientations")
+    let k: u64 = 0
+    while engine.orient_slice_next(mut st) is .Some(label) {
+        k += 1
+        progress_emit(mut progress, 1 + k, total_steps, "Sliced orientation $k/$slice_total: $label")
+    }
+    let results = engine.orient_finish(mut st)
     orient_json(goal, results, notes, ignored, ms_since(begin))
 }
 
-priv fn preview_tool(args: std.json.Value, mut cache: SessionCache) -> ToolReply needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
+priv fn preview_tool(args: std.json.Value, mut cache: SessionCache, policy: McpPolicy) -> ToolReply needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { makoslicer.Stop } {
     only(args, ["models", "preset", "variant", "material", "profiles", "scale", "rotate", "copies", "settings", "view", "width", "height", "layer", "z_mm", "layer_from", "layer_to", "layer_max", "output", "overwrite", "return_image"])?
-    let a = options_in(args)?
+    let a = options_in(args, policy)?
     let view = if member(args, "view") is .Some(v) {
         if v is .Str { value } { parse_preview_view(value)? } else { fail makoslicer.Stop { why: "view has to be a text." } }
     } else {
@@ -575,12 +627,16 @@ priv fn preview_tool(args: std.json.Value, mut cache: SessionCache) -> ToolReply
         fail makoslicer.Stop { why: "Give either layer_to or layer_max, not both." }
     }
     let hi: Option<u64> = if layer_to is .Some(x) { .Some(x) } else { layer_max }
+    if policy.read_only && member(args, "output") is .Some(_) {
+        fail makoslicer.Stop { why: "render_preview with output is disabled in read-only mode; omit output to return the preview image inline." }
+    }
     let output: Option<str> = if member(args, "output") is .Some(_) {
-        .Some(output_in(args, [".png", ".svg"], "a PNG or SVG")?)
+        .Some(output_in(args, [".png", ".svg"], "a PNG or SVG", policy)?)
     } else {
         let _ = flag(args, "overwrite", false)?
         .None
     }
+    let replace = flag(args, "overwrite", false)?
     let return_image = flag(args, "return_image", output.is_none())?
     if return_image && (width > 1024 || height > 1024) {
         fail makoslicer.Stop { why: "return_image is limited to 1024x1024 pixels; reduce width/height or pass output to save a larger image." }
@@ -605,14 +661,11 @@ priv fn preview_tool(args: std.json.Value, mut cache: SessionCache) -> ToolReply
         if want_svg {
             let svg_bytes = std.bytes.of_str(rendered.svg)
             bytes = svg_bytes.len()
-            save(file, svg_bytes) catch { makoslicer.Stop { why } => fail makoslicer.Stop { why: "$why; does its folder exist?" } }
+            saved_file = .Some(save_mcp(policy, file, replace, svg_bytes.view_of())?)
         } else {
-            let png_bytes = rendered.png.clone()
-            bytes = png_bytes.len()
-            save(file, png_bytes) catch { makoslicer.Stop { why } => fail makoslicer.Stop { why: "$why; does its folder exist?" } }
+            bytes = rendered.png.len()
+            saved_file = .Some(save_mcp(policy, file, replace, rendered.png.view_of())?)
         }
-        let resolved = std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => file.clone() }
-        saved_file = .Some(resolved)
     }
     let json = preview_json(saved_file, rendered, bytes, made.reused, notes, ignored, ms_since(begin))
     ToolReply { json, image_b64, image_mime: if return_image { "image/png" } else { "" } }

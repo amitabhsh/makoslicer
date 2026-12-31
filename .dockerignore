@@ -1,0 +1,10 @@
+.git
+dist
+makoslicer
+*.gcode
+*.png
+*.svg
+__pycache__
+*.pyc
+.DS_Store
+tmp

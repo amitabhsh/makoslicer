@@ -1,6 +1,6 @@
 # MakoSlicer for AI assistants (MCP)
 
-`makoslicer mcp` lets an AI assistant slice for you. It is a [Model Context Protocol](https://modelcontextprotocol.io) server that talks over standard input and output. Your assistant's app starts it; you don't run it yourself.
+`makoslicer mcp` lets an AI assistant slice for you. It is a [Model Context Protocol](https://modelcontextprotocol.io) server that talks over standard input and output by default, or over Streamable HTTP with `--http`. It also supports `--allow-dir` directory sandboxing and `--read-only` mode. Your assistant's app starts it, or you can run it as a local/containerized HTTP service.
 
 Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.md](UI.md) (preview in the browser). All settings are listed in [SETTINGS.md](SETTINGS.md).
 
@@ -10,6 +10,12 @@ Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.
 - [Setup](#setup)
 - [Check it by hand](#check-it-by-hand)
 - [The ten tools](#the-ten-tools)
+- [Prompts](#prompts)
+- [Resources](#resources)
+- [Progress notifications](#progress-notifications)
+- [Sandbox and read-only flags](#sandbox-and-read-only-flags)
+- [Streamable HTTP transport](#streamable-http-transport)
+- [Agent ecosystem and distribution](#agent-ecosystem-and-distribution)
 - [How errors come back](#how-errors-come-back)
 - [What to ask your assistant](#what-to-ask-your-assistant)
 - [Protocol versions](#protocol-versions)
@@ -148,8 +154,8 @@ printf '%s\n' \
 Two replies come back. The notification gets none. Then the input ends and the server exits.
 
 ```text
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"makoslicer","title":"MakoSlicer","version":"0.1.0"},"instructions":"MakoSlicer turns 3D models (STL, 3MF, OBJ) into G-code. …"}}
-{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"objects\":[{\"file\":\"cube20.stl\",\"name\":\"cube20\",\"size_mm\":[20.00,20.00,20.00],\"volume_cm3\":8.00,\"triangles\":12,\"closed\":true,\"open_edges\":0}]}"}],"structuredContent":{"objects":[{"file":"cube20.stl","name":"cube20","size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles":12,"closed":true,"open_edges":0}]},"isError":false}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{},"resources":{}},"serverInfo":{"name":"makoslicer","title":"MakoSlicer","version":"0.1.0"},"instructions":"MakoSlicer turns 3D models (STL, 3MF, OBJ) into G-code. …"}}
+{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"objects\":[{\"file\":\"cube20.stl\",\"name\":\"cube20\",\"size_mm\":[20.00,20.00,20.00],\"volume_cm3\":8.00,\"triangles\":12,\"closed\":true,\"open_edges\":0}]}"}],"structuredContent":{"objects":[{"file":"cube20.stl","name":"cube20","size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles\":12,\"closed\":true,\"open_edges\":0}]},"isError":false}}
 ```
 
 ## The ten tools
@@ -457,6 +463,80 @@ Saving a file to disk omits the inline image block and adds `file` to `structure
 {"file":"/private/tmp/m2doc/mcp_shark.png","view":"isometric","width":640,"height":480,"layer_from":0,"layer_to":229,"total_layers":230,"segments_drawn":85713,"bytes":31541,"legend":{"Outer wall":{"color":"#f08a24","segments":18646},"Inner wall":{"color":"#e8c547","segments":19306},"Overhang wall":{"color":"#3f6fe0","segments":808},"Sparse infill":{"color":"#b5473a","segments":16659},"Solid infill":{"color":"#9a62c7","segments":27448},"Top surface":{"color":"#e2527a","segments":285},"Bottom surface":{"color":"#5b8c5a","segments":495},"Bridge":{"color":"#54b4e4","segments":246},"Internal bridge":{"color":"#8fa8c9","segments":1820}},"reused":[],"notes":[],"ignored_settings":[],"render_ms":124}
 ```
 
+## Prompts
+
+`prompts/list` returns five built-in workflow prompts, and `prompts/get` expands one into a user message with concrete tool steps. All prompt arguments are strings.
+
+| Prompt | Required arguments | Optional arguments |
+|---|---|---|
+| `prepare-for-print` | `model` | `printer`, `material` |
+| `fix-printability` | `model` | `printer` |
+| `optimize-for-speed` | `model` | `max_minutes`, `printer`, `material` |
+| `optimize-for-strength` | `model` | `printer`, `material` |
+| `calibrate-filament` | `material` | `printer` |
+
+Passing an unknown prompt name, a non-string argument value, or a missing or blank required argument returns JSON-RPC error `-32602`.
+
+## Resources
+
+`resources/list` exposes four read-only `makoslicer://` resources, and `resources/read` returns them with `mimeType: "application/json"`.
+
+| URI | Contents |
+|---|---|
+| `makoslicer://presets` | All 3 built-in printer presets (`bed_size_mm`, `gcode_flavor`, `nozzle_diameter_mm`, speed, acceleration and jerk limits) |
+| `makoslicer://variants` | All 3 process variants (`0.12 Fine`, `0.20 Standard`, `0.28 Draft`) and their setting overrides |
+| `makoslicer://materials` | All 5 material presets (`PLA`, `PETG`, `ABS`, `ASA`, `TPU`) and their setting overrides |
+| `makoslicer://settings` | Full schema catalog of all 177 settings (`categories`, `total`, `settings`) |
+
+Requesting any other URI returns JSON-RPC error `-32002` (`"Resource not found"`) with `data.uri` naming the requested URI.
+
+## Progress notifications
+
+When a `tools/call` request includes `params._meta.progressToken` (a string or number) over stdio, MakoSlicer emits monotonic `notifications/progress` messages to stdout before the final reply:
+
+- `compare_settings`: once after each variant finishes (`1..N` of `N`).
+- `find_orientation`: once after geometry ranking (`1` of `1 + S`), then once after each sliced candidate (`2..1 + S`).
+
+If `progressToken` is omitted, no progress notifications are emitted. In Streamable HTTP mode (`--http`), progress notifications are suppressed because each `POST /mcp` returns a single JSON response.
+
+## Sandbox and read-only flags
+
+```sh
+makoslicer mcp --allow-dir /work/models --allow-dir /work/out --read-only
+```
+
+- **`--allow-dir DIR`** (repeatable): canonicalizes each directory at startup (`~` and `~/` expand from `HOME`) and fails immediately if any path is empty, missing, unresolvable or not a directory.
+  - File extension checks still run **before** `~/` expansion and directory checks, so disallowed extensions (such as `~/.zshrc`) fail on extension first.
+  - Reads resolve symlinks and reject `..` traversal, sibling prefix matches (for example `/work/allow2` when only `/work/allow` is allowed), and symlinks whose targets lie outside the allowed directories.
+  - Writes canonicalize the parent directory, reject writes through symlinked directories outside allowed roots, refuse live or dangling symlinks, and never overwrite non-ordinary files.
+- **`--read-only`**: `tools/list` exposes 7 tools (omitting `slice`, `calibrate` and `convert_model`). `tools/call` refuses those three tools and refuses `render_preview` when `output` is given (`isError: true`), while still allowing inline `render_preview` (PNG base64 with no file written).
+
+## Streamable HTTP transport
+
+```sh
+makoslicer mcp --http 127.0.0.1:7374 --allow-dir /work
+makoslicer mcp --http 0.0.0.0:7374 --token "$MAKOSLICER_MCP_TOKEN" --allow-dir /work --read-only
+```
+
+- **Bind address (`--http HOST:PORT`)**: supports `127.0.0.1:7374`, `localhost:7374`, `:7374`, `[::1]:7374`, `0.0.0.0:7374`, `[::]:7374`, and other valid IPv4/IPv6 `HOST:PORT` pairs.
+- **Authentication (`--token SECRET` or `MAKOSLICER_MCP_TOKEN`)**: required when binding to a non-loopback address (startup refuses non-loopback binds without a non-empty token). Passing `--token` without `--http` is also refused at startup.
+- **Endpoints**:
+  - `GET /health`: returns `200 OK` with `{"ok":true,"server":"makoslicer","version":"0.1.0","read_only":false,"sandboxed":false,"tools":10}` (`tools` is `7` with `--read-only`). Other methods return `405` with `Allow: GET`.
+  - `POST /mcp`: accepts one JSON-RPC message (`Content-Type: application/json`) and returns `200 OK` with a JSON-RPC reply, or `202 Accepted` with an empty body for notifications.
+- **HTTP status checks**:
+  - `401` (`WWW-Authenticate: Bearer`) when a token is configured and `Authorization: Bearer ...` is missing or mismatches (constant-time comparison).
+  - `403` when `Origin` is not empty or a matching loopback HTTP origin (`http://127.0.0.1:PORT`, `http://localhost:PORT`, `http://[::1]:PORT`), or when a loopback listener receives a non-loopback `Host` header.
+  - `400` on malformed request lines, invalid UTF-8, `Transfer-Encoding` (send `Content-Length`), invalid/duplicate `Content-Length`, or missing `Host` on non-loopback binds; `404` on unknown paths; `405` with `Allow` on wrong methods; `413` above 16,000,000-byte bodies; `415` on non-JSON `Content-Type`; `431` above 65,536-byte headers.
+- Combines cleanly with `--allow-dir` and `--read-only`.
+
+## Agent ecosystem and distribution
+
+- [tools/install.sh](../tools/install.sh): POSIX release installer with `--version`, `--dir`, `--repo` and `--dry-run`, SHA-256 verification, and MCP registration snippets for Claude Code, Codex, Claude Desktop and Cursor.
+- [Dockerfile](../Dockerfile): multi-stage container image pinning Blood `0.0.26` with SHA-256 verification and a non-root runtime user for CLI and `--http` MCP deployments.
+- [skills/makoslicer/SKILL.md](../skills/makoslicer/SKILL.md): agent skill documenting the 7-step autonomous workflow, all 10 tools, 5 prompts, 4 resources and safety rules.
+- [server.json](../server.json): MCP server registry metadata (`io.github.amitabhsh/makoslicer`).
+- [examples/agent_workflow.py](../examples/agent_workflow.py): Python 3 standard-library workflow client supporting both stdio (`--makoslicer`) and Streamable HTTP (`--http`, `--token`).
+
 ## How errors come back
 
 There are two kinds.
@@ -482,8 +562,9 @@ There is no argument called colour. This tool takes models, preset, variant, mat
 | -32600 | `The message has no method.` | |
 | -32600 | `An id has to be text or a number.` | |
 | -32600 | `The message is too long.` | over 16,000,000 bytes; the server then exits |
-| -32601 | `There is no method called resources/list.` | only tools are offered |
-| -32602 | `There is no tool called print.` | |
+| -32601 | `There is no method called sampling/createMessage.` | unknown method (tools, prompts and resources are offered) |
+| -32602 | `There is no tool called print.` | unknown tool, or invalid prompt/resource params |
+| -32002 | `Resource not found` | unknown `makoslicer://` URI (includes `data.uri`) |
 | -32022 | `Unsupported protocol version` | see [Protocol versions](#protocol-versions) |
 
 ## What to ask your assistant
@@ -552,7 +633,7 @@ A new G-code file gets the usual permissions of your system. A replaced file kee
 
 ### What this does not protect against
 
-- **No folder sandbox.** The server runs with your rights. It can use any path you can, if the name ends correctly. The assistant picks the paths. Use your client's approval prompts.
+- **No folder sandbox by default.** Without `--allow-dir`, the server runs with your rights and can use any path you can whose extension matches. Pass `--allow-dir` (and `--read-only` if writes are not needed) to restrict access to approved directories. Use your client's approval prompts too.
 - **The ending says nothing about the content.** Symbolic links are followed when reading, so `x.gcode` can point to any file. `check_gcode` quotes a line with an unfilled placeholder back to the assistant.
 - **`overwrite` is the assistant's choice.** It can replace any regular file you can write whose extension matches the tool (`slice`, `calibrate`, `convert_model`, `render_preview`). Existing symbolic links and special files are refused even when `overwrite` is `true`.
 - **Custom G-code is not vetted.** `settings` and profiles can set start and end G-code. It goes into the file. In our tests `M500` (save to the printer's memory), a move to `Z-5`, a 310 °C nozzle and `RUN_SHELL_COMMAND` were all accepted.
@@ -565,7 +646,7 @@ A new G-code file gets the usual permissions of your system. A replaced file kee
 - **One request at a time.** Later requests wait.
 - **Cancel does not stop work.** `notifications/cancelled` is ignored. The request finishes and its reply is still sent. A cancelled `slice` still writes its file.
 - **Message size:** 16,000,000 bytes per line. A longer one ends the server.
-- **Notifications** (messages without an `id`) get no reply and run no tool.
+- **Notifications** (messages without an `id`) get no JSON-RPC reply and run no tool (over `--http`, `POST /mcp` returns `202 Accepted` with an empty body).
 - **Variants:** 100. **Copies:** 200. **`model_info` files:** 50. **`list_settings` results:** 40.
 - **Time.** Thin layers and many variants take long. Measured on a shared 2-core Linux machine with other work running, with a 225,000-triangle Benchy:
 
