@@ -1,0 +1,44 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.amitabhsh/makoslicer",
+  "title": "MakoSlicer",
+  "description": "Headless 3D-printing slicer MCP server for model analysis, orientation, preview, and G-code.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "url": "https://github.com/amitabhsh/makoslicer",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/amitabhsh/makoslicer:0.1.0",
+      "version": "0.1.0",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Run MakoSlicer as a stdio MCP server (binary invocation: makoslicer mcp)"
+        }
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:7374/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Optional Bearer token matching --token or MAKOSLICER_MCP_TOKEN (required on non-loopback binds)",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

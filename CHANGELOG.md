@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added `--allow-dir DIR` (repeatable) and `--read-only` sandbox flags to `makoslicer mcp`: startup canonicalization, symlink/traversal containment on reads and writes, and read-only enforcement (exposing 7 tools and blocking file writes while keeping inline `render_preview`).
+- Added MCP `prompts/list` & `prompts/get` (5 workflow prompts: `prepare-for-print`, `fix-printability`, `optimize-for-speed`, `optimize-for-strength`, `calibrate-filament`), `resources/list` & `resources/read` (4 `makoslicer://` JSON resources: `presets`, `variants`, `materials`, `settings`), and monotonic stdio `notifications/progress` for `compare_settings` and `find_orientation` when `progressToken` is supplied.
+- Added Streamable HTTP transport (`makoslicer mcp --http HOST:PORT`, `--token SECRET` / `MAKOSLICER_MCP_TOKEN`) with `GET /health`, `POST /mcp`, DNS-rebinding `Origin`/`Host` validation, request limits, and mandatory Bearer auth on non-loopback binds.
+- Added packaging and agent ecosystem files: `tools/install.sh`, `Dockerfile` + `.dockerignore`, `server.json`, `skills/makoslicer/SKILL.md`, and `examples/agent_workflow.py`.
 - Added `analyze` CLI command and `analyze_printability` MCP tool for pre-flight printability checks without writing G-code: bed fit, floating islands, overhangs, bridges, bed adhesion, thin walls and typed setting recommendations.
 - Added `orient` CLI command and `find_orientation` MCP tool to evaluate and rank build-plate orientations (`balanced`, `min_supports`, `max_adhesion`, `min_height`, `fastest`), slicing top fitting candidates by default or ranking by geometry alone with `--no-slice` / `evaluate_slice: false`.
 - Added `preview` CLI command and `render_preview` MCP tool to render sliced toolpaths as PNG or SVG across `isometric`, `layer`, `top`, `front` and `side` views with per-role legend metadata; in MCP, returns an inline `image/png` content block by default (capped at `1024x1024` pixels when returned inline).
