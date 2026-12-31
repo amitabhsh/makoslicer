@@ -9,7 +9,7 @@ Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.
 - [What it does and doesn't do](#what-it-does-and-doesnt-do)
 - [Setup](#setup)
 - [Check it by hand](#check-it-by-hand)
-- [The seven tools](#the-seven-tools)
+- [The ten tools](#the-ten-tools)
 - [How errors come back](#how-errors-come-back)
 - [What to ask your assistant](#what-to-ask-your-assistant)
 - [Protocol versions](#protocol-versions)
@@ -20,11 +20,14 @@ Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.
 
 ## What it does and doesn't do
 
-It gives the assistant seven tools:
+It gives the assistant ten tools:
 
 | Tool | What it does | Writes a file? |
 |---|---|---|
 | `model_info` | size, volume and triangles of a model; is the surface closed? | no |
+| `analyze_printability` | bed fit, floating islands, overhangs, bridges, bed adhesion, thin walls and setting recommendations | no |
+| `find_orientation` | evaluate and rank build-plate orientations by geometry and optional slicing | no |
+| `render_preview` | render sliced toolpaths as an inline PNG image or a `.png` / `.svg` file with role legend | optional (`output`) |
 | `list_settings` | find settings, printer presets, process variants and materials | no |
 | `compare_settings` | time, filament, cost and role breakdown for up to 100 variants | no |
 | `slice` | make a G-code file | yes |
@@ -149,7 +152,7 @@ Two replies come back. The notification gets none. Then the input ends and the s
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"objects\":[{\"file\":\"cube20.stl\",\"name\":\"cube20\",\"size_mm\":[20.00,20.00,20.00],\"volume_cm3\":8.00,\"triangles\":12,\"closed\":true,\"open_edges\":0}]}"}],"structuredContent":{"objects":[{"file":"cube20.stl","name":"cube20","size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles":12,"closed":true,"open_edges":0}]},"isError":false}}
 ```
 
-## The seven tools
+## The ten tools
 
 A call is a `tools/call` request:
 
@@ -366,6 +369,94 @@ Here `broken.stl` was a cube missing one face, with one duplicate face and one d
 {"file":"/private/tmp/m1doc-test/plate.3mf","objects":4,"triangles":80,"bytes":5992,"repaired":[],"open_edges_before":0,"open_edges_after":0,"notes":[]}
 ```
 
+### analyze_printability
+
+Runs pre-flight design-for-manufacturing checks without writing G-code: bed fit, floating islands, overhangs, bridges, bed adhesion, thin walls and actionable setting recommendations. Shares the session cache with `slice`, `compare_settings` and `render_preview`, and reports any reused slicing stages in `reused`.
+
+Takes the shared arguments (`models`, `preset`, `variant`, `material`, `profiles`, `scale`, `rotate`, `copies`, `settings`).
+
+```json
+{"name":"analyze_printability","arguments":{"models":["/path/to/models/cube20.stl"]}}
+```
+
+```json
+{"objects":[{"name":"cube20","open_edges":0,"repaired":false,"size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles":12,"fits_bed":true,"fit_reason":""}],"fits_bed":true,"fit_reason":"","layers":100,"bed_contact_area_mm2":392.04,"height_mm":20.00,"min_footprint_span_mm":19.80,"stability_ratio":1.01,"brim_recommended":false,"floating_island_count":0,"floating_islands":[],"overhang_area_mm2":0.00,"overhang_layers":0,"worst_overhang_z_mm":0.00,"steepest_overhang_deg":0.00,"supports_recommended":false,"bridge_area_mm2":0.00,"bridge_layers":0,"max_bridge_span_mm":0.00,"thin_wall_layers":0,"dropped_area_mm2":0.00,"recommendations":[],"reused":[],"notes":[],"ignored_settings":[],"analysis_ms":1}
+```
+
+On a model with overhangs, low bed contact and floating islands:
+
+```json
+{"name":"analyze_printability","arguments":{"models":["/path/to/models/shark.stl"]}}
+```
+
+```json
+{"objects":[{"name":"shark","open_edges":0,"repaired":false,"size_mm":[159.00,60.00,46.00],"volume_cm3":76.02,"triangles":100060,"fits_bed":true,"fit_reason":""}],"fits_bed":true,"fit_reason":"","layers":230,"bed_contact_area_mm2":1586.66,"height_mm":46.00,"min_footprint_span_mm":14.43,"stability_ratio":3.19,"brim_recommended":true,"floating_island_count":2,"floating_islands":[{"layer":10,"z_mm":2.00,"area_mm2":48.00},{"layer":10,"z_mm":2.00,"area_mm2":48.00}],"overhang_area_mm2":666.68,"overhang_layers":5,"worst_overhang_z_mm":8.00,"steepest_overhang_deg":90.00,"supports_recommended":true,"bridge_area_mm2":296.79,"bridge_layers":2,"max_bridge_span_mm":23.33,"thin_wall_layers":0,"dropped_area_mm2":0.00,"recommendations":[{"issue":"floating_islands","severity":"error","message":"Found 2 floating island(s) starting in mid-air without support.","suggested_settings":{"enable_support":true}},{"issue":"overhangs","severity":"warning","message":"Detected 666.7 mm² of overhang (steepest 90.0°) without supports enabled.","suggested_settings":{"enable_support":true,"support_type":"tree(auto)"}},{"issue":"low_bed_adhesion","severity":"warning","message":"Low bed contact (1586.7 mm²) for a 46.0 mm tall print. Add a brim to improve adhesion.","suggested_settings":{"brim_type":"outer_only","brim_width":5}},{"issue":"long_bridges","severity":"warning","message":"Longest bridge spans 23.3 mm, which may sag without support or slower bridge speed.","suggested_settings":{"enable_support":true}}],"reused":[],"notes":[],"ignored_settings":[],"analysis_ms":38}
+```
+
+### find_orientation
+
+Evaluates and ranks candidate build-plate orientations for overhangs, bed contact area, height and stability. By default (`evaluate_slice: true`), it slices the top fitting candidates to report exact `print_seconds`, `print_time`, `filament_g`, `support_g`, `layers` and `warnings`.
+
+Takes `models`, `preset`, `variant`, `material`, `profiles`, `scale`, `copies` and `settings` (no `rotate`, since it searches orientations), plus:
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `goal` | text | `balanced` (default), `min_supports`, `max_adhesion`, `min_height` or `fastest` |
+| `top_n` | whole number | 1 to 12 ranked orientations to return. Default 5 |
+| `candidates` | list of `[rx, ry, rz]` | 1 to 24 custom degree triples instead of auto-generated candidates |
+| `evaluate_slice` | true or false | slice top fitting candidates for exact print time, filament and support mass. Default true |
+
+```json
+{"name":"find_orientation","arguments":{"models":["/path/to/models/tee.stl"]}}
+```
+
+```json
+{"goal":"balanced","orientations":[{"rank":1,"rotate":[90,0,0],"label":"rotate X +90","fits_bed":true,"bed_contact_area_mm2":1664.04,"overhang_area_mm2":0.00,"height_mm":20.00,"stability_ratio":0.33,"score":91.87,"sliced":true,"print_seconds":1610,"print_time":"27 min","filament_g":15.39,"support_g":0.00,"layers":100,"warnings":[]},{"rank":2,"rotate":[-90,0,0],"label":"rotate X -90","fits_bed":true,"bed_contact_area_mm2":1664.04,"overhang_area_mm2":0.00,"height_mm":20.00,"stability_ratio":0.33,"score":91.87,"sliced":true,"print_seconds":1592,"print_time":"27 min","filament_g":15.26,"support_g":0.00,"layers":100,"warnings":[]},{"rank":3,"rotate":[180,0,0],"label":"upside down (-Z up)","fits_bed":true,"bed_contact_area_mm2":2372.04,"overhang_area_mm2":0.00,"height_mm":60.00,"stability_ratio":3.03,"score":90.60,"sliced":true,"print_seconds":3052,"print_time":"51 min","filament_g":15.49,"support_g":0.00,"layers":300,"warnings":[]},{"rank":4,"rotate":[0,90,0],"label":"rotate Y +90","fits_bed":true,"bed_contact_area_mm2":194.04,"overhang_area_mm2":1000.00,"height_mm":120.00,"stability_ratio":12.24,"score":24.55,"sliced":true,"print_seconds":5592,"print_time":"1 h 33 min","filament_g":18.46,"support_g":3.85,"layers":600,"warnings":[]},{"rank":5,"rotate":[0,-90,0],"label":"rotate Y -90","fits_bed":true,"bed_contact_area_mm2":194.04,"overhang_area_mm2":1000.00,"height_mm":120.00,"stability_ratio":12.24,"score":24.54,"sliced":false}],"notes":[],"ignored_settings":[],"orient_ms":28}
+```
+
+### render_preview
+
+Renders sliced toolpaths to a PNG image (returned inline by default) or writes a `.png` or `.svg` file to disk, with layer range and per-role color legend metadata. Shares the session cache with `slice`, `compare_settings` and `analyze_printability`.
+
+Takes the shared arguments (`models`, `preset`, `variant`, `material`, `profiles`, `scale`, `rotate`, `copies`, `settings`), plus:
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `view` | text | `isometric` (default), `layer`, `top`, `front` or `side` |
+| `width` | whole number | 128 to 1600 pixels. Default 640 |
+| `height` | whole number | 128 to 1600 pixels. Default 480 |
+| `layer` | whole number | 0 or greater; single layer index for `layer` view |
+| `z_mm` | number | 0 or greater; height in mm for `layer` view |
+| `layer_from` | whole number | 0 or greater; first layer index to render |
+| `layer_to` | whole number | 0 or greater; last layer index to render |
+| `layer_max` | whole number | alias for `layer_to`; cannot be combined with `layer_to` |
+| `output` | path | optional `.png` or `.svg` file to write. The folder must exist |
+| `overwrite` | true or false | replace an existing file. Default false |
+| `return_image` | true or false | return the PNG as an MCP image content block. Defaults to `true` when `output` is omitted, `false` when `output` is given |
+
+When `return_image` is `true`:
+- `width` and `height` are each capped at `1024` pixels (larger sizes require passing `output` with `return_image: false`).
+- `result.content` holds two items: the JSON metadata as a `text` block, followed by `{"type":"image","data":"<base64>","mimeType":"image/png"}`, alongside `structuredContent`.
+- When `output` is given, its extension (`.png` or `.svg`) is checked before `~/` expansion, existing files require `overwrite: true`, and non-ordinary files (such as symlinks or directories) are never overwritten.
+
+```json
+{"name":"render_preview","arguments":{"models":["/path/to/models/tee.stl"],"view":"isometric"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"view\":\"isometric\",\"width\":640,\"height\":480,\"layer_from\":0,\"layer_to\":299,\"total_layers\":300,\"segments_drawn\":12651,\"bytes\":17918,\"legend\":{\"Outer wall\":{\"color\":\"#f08a24\",\"segments\":1198},…},\"reused\":[\"cut\",\"walls\",\"surfaces\"],\"notes\":[],\"ignored_settings\":[],\"render_ms\":26}"},{"type":"image","data":"<base64 23892 chars>","mimeType":"image/png"}],"structuredContent":{"view":"isometric","width":640,"height":480,"layer_from":0,"layer_to":299,"total_layers":300,"segments_drawn":12651,"bytes":17918,"legend":{"Outer wall":{"color":"#f08a24","segments":1198},"Inner wall":{"color":"#e8c547","segments":1198},"Overhang wall":{"color":"#3f6fe0","segments":12},"Sparse infill":{"color":"#b5473a","segments":6398},"Solid infill":{"color":"#9a62c7","segments":2814},"Top surface":{"color":"#e2527a","segments":255},"Bottom surface":{"color":"#5b8c5a","segments":76},"Bridge":{"color":"#54b4e4","segments":190},"Internal bridge":{"color":"#8fa8c9","segments":510}},"reused":["cut","walls","surfaces"],"notes":[],"ignored_settings":[],"render_ms":26},"isError":false}}
+```
+
+Saving a file to disk omits the inline image block and adds `file` to `structuredContent`:
+
+```json
+{"name":"render_preview","arguments":{"models":["/path/to/models/shark.stl"],"output":"/private/tmp/m2doc/mcp_shark.png","overwrite":true}}
+```
+
+```json
+{"file":"/private/tmp/m2doc/mcp_shark.png","view":"isometric","width":640,"height":480,"layer_from":0,"layer_to":229,"total_layers":230,"segments_drawn":85713,"bytes":31541,"legend":{"Outer wall":{"color":"#f08a24","segments":18646},"Inner wall":{"color":"#e8c547","segments":19306},"Overhang wall":{"color":"#3f6fe0","segments":808},"Sparse infill":{"color":"#b5473a","segments":16659},"Solid infill":{"color":"#9a62c7","segments":27448},"Top surface":{"color":"#e2527a","segments":285},"Bottom surface":{"color":"#5b8c5a","segments":495},"Bridge":{"color":"#54b4e4","segments":246},"Internal bridge":{"color":"#8fa8c9","segments":1820}},"reused":[],"notes":[],"ignored_settings":[],"render_ms":124}
+```
+
 ## How errors come back
 
 There are two kinds.
@@ -402,6 +493,9 @@ These show the tools we expect an assistant to use. We did not test this with a 
 | You say | Likely tools |
 |---|---|
 | "How big is `/home/you/models/benchy.stl`? Is it watertight?" | `model_info` |
+| "Will `shark.stl` need supports or a brim before I slice it?" | `analyze_printability` |
+| "Which way should I orient `tee.stl` to avoid supports and print faster?" | `find_orientation` |
+| "Show me layer 114 and an isometric preview of `shark.stl`." | `render_preview` |
 | "What setting controls the support angle?" | `list_settings` |
 | "Is 0.12 mm much slower than 0.2 mm for this part? Don't write anything." | `compare_settings` |
 | "Which infill density keeps this under 20 g?" | `compare_settings` |
@@ -415,7 +509,7 @@ Give full paths. Say which printer and filament you have.
 
 ## Protocol versions
 
-The server speaks both styles of MCP. Between requests, it keeps only an in-memory LRU session cache of the 3 most recently used scenes (keyed by resolved model path, file size/mtime/ctime/inode/device, scale, rotation, copies, and bed size). Repeated `slice` or `compare_settings` calls for the same models and placing skip re-reading, placing, and cutting, and any change to a model file on disk invalidates its entry automatically.
+The server speaks both styles of MCP. Between requests, it keeps only an in-memory LRU session cache of the 3 most recently used scenes (keyed by resolved model path, file size/mtime/ctime/inode/device, scale, rotation, copies, and bed size). Repeated `slice`, `compare_settings`, `analyze_printability`, and `render_preview` calls for the same models and placing skip re-reading, placing, and cutting (and reuse unchanged slicing stages), and any change to a model file on disk invalidates its entry automatically.
 
 - **2026-07-28.** There is no handshake. Each request names the version in `params._meta["io.modelcontextprotocol/protocolVersion"]`. `server/discover` lists what is supported. Results carry `resultType` and the server's name.
 - **2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05.** The client starts with `initialize`. If it asks for a version not in this list, the server answers `2025-11-25`.
@@ -435,6 +529,9 @@ With the Python SDK 2.4.1, the default mode connected with `2026-07-28` and `mod
 | Tool | Reads | Writes |
 |---|---|---|
 | `model_info` | `.stl` `.3mf` `.obj` | nothing |
+| `analyze_printability` | models, `.json` profiles | nothing |
+| `find_orientation` | models, `.json` profiles | nothing |
+| `render_preview` | models, `.json` profiles | nothing, or one `.png` or `.svg` file when `output` is given |
 | `compare_settings` | models, `.json` profiles | nothing |
 | `slice` | models, `.json` profiles | one `.gcode` `.gco` `.gc` `.g` file |
 | `check_gcode` | `.gcode` `.gco` `.gc` `.g` | nothing |
@@ -444,7 +541,7 @@ With the Python SDK 2.4.1, the default mode connected with `2026-07-28` and `mod
 
 - Only the paths given in the call are used.
 - A file is refused by its **name ending** before it is opened and before `~/` is expanded.
-- An existing file is not replaced unless the call has `"overwrite": true`.
+- An existing file is not replaced unless the call has `"overwrite": true`, and outputs checked with `lstat` refuse to overwrite non-ordinary files (such as symlinks, directories, devices or pipes).
 - Before writing, `slice` and `calibrate` run the `check_gcode` checks against the configured bed. If one fails, there is no file:
 
   ```text
@@ -457,7 +554,7 @@ A new G-code file gets the usual permissions of your system. A replaced file kee
 
 - **No folder sandbox.** The server runs with your rights. It can use any path you can, if the name ends correctly. The assistant picks the paths. Use your client's approval prompts.
 - **The ending says nothing about the content.** Symbolic links are followed when reading, so `x.gcode` can point to any file. `check_gcode` quotes a line with an unfilled placeholder back to the assistant.
-- **`overwrite` is the assistant's choice.** It can replace any G-code file you can write. (If the output is itself a symbolic link, the link is replaced and its target is left alone.)
+- **`overwrite` is the assistant's choice.** It can replace any regular file you can write whose extension matches the tool (`slice`, `calibrate`, `convert_model`, `render_preview`). Existing symbolic links and special files are refused even when `overwrite` is `true`.
 - **Custom G-code is not vetted.** `settings` and profiles can set start and end G-code. It goes into the file. In our tests `M500` (save to the printer's memory), a move to `Z-5`, a 310 °C nozzle and `RUN_SHELL_COMMAND` were all accepted.
 - **The bed check trusts the settings.** If the preset, profile or `settings` give the wrong bed size, a file can pass and still not fit your printer.
 - **Large files.** Devices and pipes are refused, and so are files over 2 GB, but a large model can still use a lot of memory.
