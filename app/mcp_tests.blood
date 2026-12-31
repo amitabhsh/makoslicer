@@ -165,12 +165,23 @@ test "expand_home resolves tilde using HOME and refuses unset or empty HOME" {
     }
 }
 
-test "tool_list exposes all 7 tools in exact order" {
-    let want: [str; 7] = ["slice", "compare_settings", "list_settings", "model_info", "check_gcode", "calibrate", "convert_model"]
+test "tool_list exposes all 10 tools in exact order" {
+    let want: [str; 10] = [
+        "slice",
+        "compare_settings",
+        "list_settings",
+        "model_info",
+        "check_gcode",
+        "calibrate",
+        "convert_model",
+        "analyze_printability",
+        "find_orientation",
+        "render_preview",
+    ]
     let parsed = parse_json(makoslicer.tool_list())?
     let .List { items } = parsed else { assert false; return }
-    assert items.len() == 7
-    for i in 0..7 {
+    assert items.len() == 10
+    for i in 0..10 {
         assert text_member(items[i], "name") == .Some(want[i].clone())
         assert makoslicer.has_tool(want[i])
     }
@@ -181,7 +192,7 @@ test "list_settings with no args returns categories, printers, variants and mate
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
             let cache = session_cache_new()
-            let out = call_tool_cached("list_settings", parse_json("{}")?, mut cache)?
+            let out = call_tool_cached("list_settings", parse_json("{}")?, mut cache)?.json
             let obj = parse_json(out)?
             let cats = json_texts(member(obj, "categories"))
             let printers = json_texts(member(obj, "printers"))
@@ -347,6 +358,226 @@ test "mcp convert_model writes 3mf and stl, enforces overwrite and repairs meshe
             let repaired = json_texts(member(o5, "repaired"))
             assert repaired.len() == 1 && repaired[0] == "open_cube"
             assert std.sys.Fs.exists(rep_out)?
+        }
+    }
+}
+
+/// Calls an MCP tool using a shared `SessionCache` and returns the parsed `result` object.
+priv fn rpc_call_cached(mut cache: SessionCache, id: u64, name: str, args_json: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":$args_json}}"
+    let reply = answer_line_cached(std.bytes.of_str(req).view_of(), mut cache) ?? ""
+    let root = parse_json(reply)?
+    member(root, "result") ?? std.json.Value.Null
+}
+
+/// Builds a closed L-shaped mesh with an unsupported overhanging arm (tall block + protruding shelf at z=5..10).
+priv fn mcp_overhang_mesh() -> model.Mesh {
+    let base = mcp_cube_mesh(10.0, 10.0, 10.0)
+    let arm = mcp_cube_mesh(20.0, 10.0, 4.0)
+    let verts: Vec<model.V3> = [v for v in base.verts]
+    for v in arm.verts { verts.push(model.v3(v.x + 10.0, v.y, v.z + 6.0)) }
+    let tris: Vec<model.Tri> = [t for t in base.tris]
+    let off: u32 = base.verts.len().to_u32()
+    for t in arm.tris { tris.push(model.Tri { a: t.a + off, b: t.b + off, c: t.c + off }) }
+    model.Mesh { verts, tris }
+}
+
+/// Builds a mesh containing a base box and a separate floating box above it.
+priv fn mcp_floating_mesh() -> model.Mesh {
+    let base = mcp_cube_mesh(10.0, 10.0, 4.0)
+    let top = mcp_cube_mesh(6.0, 6.0, 4.0)
+    let verts: Vec<model.V3> = [v for v in base.verts]
+    for v in top.verts { verts.push(model.v3(v.x + 2.0, v.y + 2.0, v.z + 7.0)) }
+    let tris: Vec<model.Tri> = [t for t in base.tris]
+    let off: u32 = base.verts.len().to_u32()
+    for t in top.tris { tris.push(model.Tri { a: t.a + off, b: t.b + off, c: t.c + off }) }
+    model.Mesh { verts, tris }
+}
+
+test "mcp analyze_printability inspects clean and overhang/floating geometry and reuses cache with slice" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_mcp_an")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            let over = dir.join("over.stl")?
+            let flt = dir.join("float.stl")?
+            let out_gc = dir.join("cube.gcode")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+            std.sys.Fs.write(over, model.write_stl(mcp_overhang_mesh()))?
+            std.sys.Fs.write(flt, model.write_stl(mcp_floating_mesh()))?
+
+            // Clean cube: fits bed, no overhangs, no floating islands, then slice reuses stages.
+            let cache = session_cache_new()
+            let r1 = rpc_call_cached(mut cache, 1, "analyze_printability", "{\"models\":[${std.json.encode(cube)}]}")?
+            assert member(r1, "isError") == .Some(.Bool { value: false })
+            let o1 = member(r1, "structuredContent") ?? std.json.Value.Null
+            assert member(o1, "fits_bed") == .Some(.Bool { value: true })
+            assert (json_num(o1, "bed_contact_area_mm2") ?? 0.0) > 90.0
+            assert (json_num(o1, "height_mm") ?? 0.0) > 9.5
+            assert (json_num(o1, "floating_island_count") ?? -1.0) == 0.0
+            assert (json_num(o1, "overhang_area_mm2") ?? -1.0) < 0.5
+            assert member(o1, "supports_recommended") == .Some(.Bool { value: false })
+            assert json_num(o1, "analysis_ms") is .Some(_)
+            assert cache.misses == 1 && cache.hits == 0
+
+            // Slice on the same cache hits the session created by analyze_printability.
+            let s_res = rpc_call_cached(mut cache, 2, "slice", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_gc)}}")?
+            assert member(s_res, "isError") == .Some(.Bool { value: false })
+            assert cache.hits == 1
+            assert std.sys.Fs.exists(out_gc)?
+
+            // Analyze again hits cache and reports reused stages.
+            let r2 = rpc_call_cached(mut cache, 3, "analyze_printability", "{\"models\":[${std.json.encode(cube)}]}")?
+            let o2 = member(r2, "structuredContent") ?? std.json.Value.Null
+            let reused = json_texts(member(o2, "reused"))
+            assert reused.contains("cut") && reused.contains("walls") && reused.contains("surfaces")
+
+            // Overhang geometry triggers overhang detection and typed suggested_settings.
+            let (e_ov, _, sc_ov) = rpc_call_tool(4, "analyze_printability", "{\"models\":[${std.json.encode(over)}]}")?
+            assert !e_ov
+            let o_ov = sc_ov ?? std.json.Value.Null
+            assert (json_num(o_ov, "overhang_area_mm2") ?? 0.0) > 2.0
+            assert member(o_ov, "supports_recommended") == .Some(.Bool { value: true })
+            let found_enable = false
+            if member(o_ov, "recommendations") is .Some(.List { items }) {
+                for i in 0..items.len() {
+                    if member(items[i], "suggested_settings") is .Some(ss) {
+                        if member(ss, "enable_support") == .Some(.Bool { value: true }) { found_enable = true }
+                    }
+                }
+            }
+            assert found_enable
+
+            // Floating island geometry flags floating_island_count >= 1.
+            let (e_fl, _, sc_fl) = rpc_call_tool(5, "analyze_printability", "{\"models\":[${std.json.encode(flt)}]}")?
+            assert !e_fl
+            let o_fl = sc_fl ?? std.json.Value.Null
+            assert (json_num(o_fl, "floating_island_count") ?? 0.0) >= 1.0
+            assert member(o_fl, "supports_recommended") == .Some(.Bool { value: true })
+        }
+    }
+}
+
+test "mcp find_orientation supports goals, candidates, evaluate_slice and validates inputs" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_mcp_or")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let box_path = dir.join("tall.stl")?
+            std.sys.Fs.write(box_path, model.write_stl(mcp_cube_mesh(10.0, 10.0, 30.0)))?
+
+            // Geometry-only min_height with evaluate_slice: false prefers lying flat (height ~10 mm).
+            let a_geom = "{\"models\":[${std.json.encode(box_path)}],\"goal\":\"min_height\",\"top_n\":3,\"evaluate_slice\":false}"
+            let (e1, _, sc1) = rpc_call_tool(30, "find_orientation", a_geom)?
+            assert !e1
+            let o1 = sc1 ?? std.json.Value.Null
+            assert text_member(o1, "goal") == .Some("min_height")
+            assert json_num(o1, "orient_ms") is .Some(_)
+            let .Some(.List { items: or1 }) = member(o1, "orientations") else { assert false; return }
+            assert or1.len() == 3
+            assert json_num(or1[0], "rank") == .Some(1.0)
+            assert member(or1[0], "sliced") == .Some(.Bool { value: false })
+            assert member(or1[0], "print_seconds") is .None
+            assert (json_num(or1[0], "height_mm") ?? 99.0) < 12.0
+
+            // Custom candidates with evaluate_slice: true return sliced stats.
+            let a_cand = "{\"models\":[${std.json.encode(box_path)}],\"goal\":\"fastest\",\"top_n\":2,\"candidates\":[[0,0,0],[90,0,0]],\"evaluate_slice\":true}"
+            let (e2, _, sc2) = rpc_call_tool(31, "find_orientation", a_cand)?
+            assert !e2
+            let o2 = sc2 ?? std.json.Value.Null
+            let .Some(.List { items: or2 }) = member(o2, "orientations") else { assert false; return }
+            assert or2.len() == 2
+            assert member(or2[0], "sliced") == .Some(.Bool { value: true })
+            assert (json_num(or2[0], "print_seconds") ?? 0.0) > 0.0
+            assert text_member(or2[0], "print_time") is .Some(_)
+            assert (json_num(or2[0], "layers") ?? 0.0) > 10.0
+
+            // Validation failures: bad goal, out-of-range top_n, empty/bad candidates, rotate rejected.
+            let (e_g, _, _) = rpc_call_tool(32, "find_orientation", "{\"models\":[${std.json.encode(box_path)}],\"goal\":\"bogus\"}")?
+            assert e_g
+            let (e_n0, _, _) = rpc_call_tool(33, "find_orientation", "{\"models\":[${std.json.encode(box_path)}],\"top_n\":0}")?
+            assert e_n0
+            let (e_n13, _, _) = rpc_call_tool(34, "find_orientation", "{\"models\":[${std.json.encode(box_path)}],\"top_n\":13}")?
+            assert e_n13
+            let (e_c0, _, _) = rpc_call_tool(35, "find_orientation", "{\"models\":[${std.json.encode(box_path)}],\"candidates\":[]}")?
+            assert e_c0
+            let (e_c2, _, _) = rpc_call_tool(36, "find_orientation", "{\"models\":[${std.json.encode(box_path)}],\"candidates\":[[0,0]]}")?
+            assert e_c2
+            let (e_rot, _, _) = rpc_call_tool(37, "find_orientation", "{\"models\":[${std.json.encode(box_path)}],\"rotate\":[0,0,0]}")?
+            assert e_rot
+        }
+    }
+}
+
+test "mcp render_preview returns inline PNG image block, writes PNG/SVG and enforces guards" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_mcp_pv")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            let out_png = dir.join("preview.png")?
+            let out_svg = dir.join("preview.svg")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(12.0, 12.0, 8.0)))?
+
+            // Default call returns both text and PNG image content blocks with valid PNG header.
+            let cache = session_cache_new()
+            let r1 = rpc_call_cached(mut cache, 40, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"view\":\"isometric\",\"width\":200,\"height\":150}")?
+            assert member(r1, "isError") == .Some(.Bool { value: false })
+            let .Some(.List { items: content }) = member(r1, "content") else { assert false; return }
+            assert content.len() == 2
+            assert text_member(content[0], "type") == .Some("text")
+            assert text_member(content[1], "type") == .Some("image")
+            assert text_member(content[1], "mimeType") == .Some("image/png")
+            let b64 = text_member(content[1], "data") ?? ""
+            let png_bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)?
+            assert png_bytes.len() > 33
+            assert png_bytes[0] == 137 && png_bytes[1] == 80 && png_bytes[2] == 78 && png_bytes[3] == 71
+            let sc1 = member(r1, "structuredContent") ?? std.json.Value.Null
+            assert text_member(sc1, "view") == .Some("isometric")
+            assert json_num(sc1, "width") == .Some(200.0) && json_num(sc1, "height") == .Some(150.0)
+            assert (json_num(sc1, "segments_drawn") ?? 0.0) > 10.0
+            assert member(sc1, "legend") is .Some(.Object { .. })
+            assert member(sc1, "file") is .None
+            assert json_num(sc1, "bytes") == .Some(png_bytes.len().to_f64())
+
+            // Output PNG defaults return_image to false (single text content block) and writes valid file.
+            let r2 = rpc_call_cached(mut cache, 41, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_png)},\"view\":\"layer\",\"layer\":0,\"width\":160,\"height\":128}")?
+            assert member(r2, "isError") == .Some(.Bool { value: false })
+            let .Some(.List { items: c2 }) = member(r2, "content") else { assert false; return }
+            assert c2.len() == 1
+            assert std.sys.Fs.exists(out_png)?
+            let disk_png = std.sys.Fs.read(out_png)?
+            assert disk_png.len() > 33 && disk_png[0] == 137 && disk_png[1] == 80
+            let sc2 = member(r2, "structuredContent") ?? std.json.Value.Null
+            assert text_member(sc2, "file") is .Some(_)
+            assert json_num(sc2, "layer_from") == .Some(0.0) && json_num(sc2, "layer_to") == .Some(0.0)
+
+            // Overwrite protection rejects existing file unless overwrite: true.
+            let (e_ow1, t_ow1, _) = rpc_call_tool(42, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_png)}}")?
+            assert e_ow1 && t_ow1.contains("exists already")
+            let (e_ow2, _, _) = rpc_call_tool(43, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_png)},\"overwrite\":true}")?
+            assert !e_ow2
+
+            // Output SVG writes valid SVG document.
+            let (e_svg, _, sc_svg) = rpc_call_tool(44, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_svg)},\"view\":\"top\",\"layer_from\":0,\"layer_max\":2,\"width\":160,\"height\":128}")?
+            assert !e_svg
+            let svg_text = std.sys.Fs.read_text(out_svg)?
+            assert svg_text.starts_with("<svg ") && svg_text.contains("</svg>")
+            let o_svg = sc_svg ?? std.json.Value.Null
+            assert json_num(o_svg, "layer_from") == .Some(0.0) && json_num(o_svg, "layer_to") == .Some(2.0)
+
+            // Guard rails: extension checked before ~/ expansion, return_image > 1024 refused, bad view/width, layer_to+layer_max conflict.
+            let (e_ext, t_ext, _) = rpc_call_tool(45, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"output\":\"~/.zshrc\"}")?
+            assert e_ext && t_ext.contains("has to end in")
+            let (e_big, t_big, _) = rpc_call_tool(46, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"width\":1200,\"height\":480}")?
+            assert e_big && t_big.contains("1024")
+            let (e_vw, _, _) = rpc_call_tool(47, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"view\":\"bottom\"}")?
+            assert e_vw
+            let (e_w, _, _) = rpc_call_tool(48, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"width\":64}")?
+            assert e_w
+            let (e_conf, t_conf, _) = rpc_call_tool(49, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"layer_to\":5,\"layer_max\":6}")?
+            assert e_conf && t_conf.contains("not both")
         }
     }
 }

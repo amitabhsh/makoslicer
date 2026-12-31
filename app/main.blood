@@ -7,6 +7,9 @@ MakoSlicer 0.1 - a 3D-printing slicer
   makoslicer MODEL                    open MODEL in the live preview
   makoslicer serve [MODEL] [--port N] the same, or an empty plate
   makoslicer slice MODEL... -o FILE   write G-code
+  makoslicer analyze MODEL...         check printability without writing G-code
+  makoslicer orient MODEL...          rank build-plate orientations
+  makoslicer preview MODEL... -o FILE render sliced toolpaths as PNG or SVG
   makoslicer mcp                      serve AI assistants over the Model Context Protocol
   makoslicer check FILE...            look G-code over for mistakes; fails when it finds one
   makoslicer info MODEL...            say what is in a file
@@ -14,7 +17,7 @@ MakoSlicer 0.1 - a 3D-printing slicer
   makoslicer calibrate KIND -o FILE   write a test print; without KIND, list them
   makoslicer convert MODEL... -o FILE write the plate as one 3MF or STL file
 
-Options for slice and serve
+Options for slice, analyze, orient, preview and serve
   -p, --profile FILE   read settings from a JSON profile (may be repeated)
   -s, --set KEY=VALUE  change one setting (may be repeated)
       --preset NAME    start from one of MakoSlicer's printers
@@ -22,14 +25,29 @@ Options for slice and serve
       --material NAME  apply a filament: PLA, PETG, ABS, ASA or TPU
       --json           print the result as one line of JSON
       --scale N        make the models N times as large
-      --rotate X,Y,Z   turn the models, in degrees
+      --rotate X,Y,Z   turn the models, in degrees (not used by orient)
       --copies N       put every model on the plate N times
+
+Options for orient
+      --goal NAME      balanced, min_supports, max_adhesion, min_height or fastest
+      --top N          how many ranked orientations to show (1 to 12, default 5)
+      --no-slice       rank using geometry only without slicing top candidates
+
+Options for preview
+  -o, --output FILE    path ending in .png or .svg
+      --view NAME      isometric, layer, top, front or side (default isometric)
+      --layer N        single layer index for layer view
+      --z-mm Z         height in mm for layer view
+      --layer-from N   first layer index to draw
+      --layer-to N     last layer index to draw
+      --width W        image width in pixels (128 to 1600, default 640)
+      --height H       image height in pixels (128 to 1600, default 480)
 
 Options for check
       --bed X,Y,Z      the printer's room in mm, to find lines that are off it
 
 Settings are applied in this order: preset, variant, material, profiles, --set.
---json is also understood by info, check, settings, convert and calibrate.
+--json is also understood by info, check, settings, convert, calibrate, analyze, orient and preview.
 
 Options for calibrate
       --from N --to N --step N   the values to try
@@ -97,6 +115,74 @@ priv struct SettingsArgs {
     json: bool,
 }
 
+@derive(cli.Command)
+priv struct OrientArgs {
+    @cli.Command(positional: true, help: "Models")
+    models: Vec<str>,
+    @cli.Command(value_name: "NAME", help: "Optimization goal")
+    goal: Option<str>,
+    @cli.Command(value_name: "N", help: "How many ranked orientations to show")
+    top: Option<u64>,
+    @cli.Command(help: "Skip slicing top candidates")
+    no_slice: bool,
+    @cli.Command(value_name: "NAME", help: "Printer to start from")
+    preset: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Process variant to apply")
+    variant: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Material to apply")
+    material: Option<str>,
+    @cli.Command(short: "p", value_name: "FILE", help: "Profile to read")
+    profile: Vec<str>,
+    @cli.Command(short: "s", value_name: "KEY=VALUE", help: "Setting to change")
+    set: Vec<str>,
+    @cli.Command(value_name: "N", help: "Size factor")
+    scale: Option<f64>,
+    @cli.Command(value_name: "N", help: "How many of each model")
+    copies: Option<u64>,
+    @cli.Command(help: "Print JSON")
+    json: bool,
+}
+
+@derive(cli.Command)
+priv struct PreviewArgs {
+    @cli.Command(positional: true, help: "Models")
+    models: Vec<str>,
+    @cli.Command(short: "o", value_name: "FILE", help: "Where to write the PNG or SVG")
+    output: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Camera view")
+    view: Option<str>,
+    @cli.Command(value_name: "N", help: "Single layer index for layer view")
+    layer: Option<u64>,
+    @cli.Command(value_name: "Z", help: "Height in mm for layer view")
+    z_mm: Option<f64>,
+    @cli.Command(value_name: "N", help: "First layer index to draw")
+    layer_from: Option<u64>,
+    @cli.Command(value_name: "N", help: "Last layer index to draw")
+    layer_to: Option<u64>,
+    @cli.Command(value_name: "W", help: "Image width in pixels")
+    width: Option<u64>,
+    @cli.Command(value_name: "H", help: "Image height in pixels")
+    height: Option<u64>,
+    @cli.Command(value_name: "NAME", help: "Printer to start from")
+    preset: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Process variant to apply")
+    variant: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Material to apply")
+    material: Option<str>,
+    @cli.Command(short: "p", value_name: "FILE", help: "Profile to read")
+    profile: Vec<str>,
+    @cli.Command(short: "s", value_name: "KEY=VALUE", help: "Setting to change")
+    set: Vec<str>,
+    @cli.Command(value_name: "N", help: "Size factor")
+    scale: Option<f64>,
+    @cli.Command(value_name: "X,Y,Z", help: "Degrees to turn")
+    rotate: Option<str>,
+    @cli.Command(value_name: "N", help: "How many of each model")
+    copies: Option<u64>,
+    @cli.Command(help: "Print JSON")
+    json: bool,
+}
+
 /// A sentence for the person at the keyboard about why the program can't go on.
 @derive(std.Show)
 pub struct makoslicer.Stop { pub why: str }
@@ -128,6 +214,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs
     let rest: Vec<str> = args.slice(1, args.len())
     match args[0] {
         "slice" => slice_command(cli.parse<SliceArgs>(rest)?)?,
+        "analyze" => analyze_command(cli.parse<SliceArgs>(rest)?)?,
+        "orient" => orient_command(move cli.parse<OrientArgs>(rest)?)?,
+        "preview" => preview_command(move cli.parse<PreviewArgs>(rest)?)?,
         "serve" => serve_command(cli.parse<SliceArgs>(rest)?)?,
         "mcp" => makoslicer.mcp()?,
         "check" => return check_command(cli.parse<CheckArgs>(rest)?)?,
@@ -287,6 +376,120 @@ priv fn slice_command(a: SliceArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks
     say(notes)
     let read_ms = (std.perf.now_ns() - begin).to_f64() / 1.0e6
     finish(a, engine.Session.new(move scene), s, notes, ignored, begin, read_ms)?
+}
+
+priv fn analyze_command(a: SliceArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    if a.models.is_empty() { fail makoslicer.Stop { why: "name a model to analyze" } }
+    let begin = std.perf.now_ns()
+    let notes: Vec<str> = []
+    let ignored: Vec<str> = []
+    let s = settings_from(a, mut notes, mut ignored)?
+    let scene = scene_from(a, s, mut notes)?
+    say(notes)
+    let session = engine.Session.new(move scene)
+    let analysis = session.analyze(s, false) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
+    if a.json {
+        std.sys.Stdio.write_out("${analysis_json(analysis, notes, ignored, ms_since(begin))}\n")?
+        return
+    }
+    let fit = if analysis.fits_bed { "fits bed" } else { "does not fit (${analysis.fit_reason})" }
+    std.sys.Stdio.write_out("Printability: $fit, ${analysis.layers} layers, height ${fixed(analysis.height_mm, 1)} mm\n")?
+    std.sys.Stdio.write_out("  bed contact: ${fixed(analysis.bed_contact_area_mm2, 1)} mm2, stability ratio: ${fixed(analysis.stability_ratio, 2)}, brim: ${if analysis.brim_recommended { "recommended" } else { "no" }}\n")?
+    std.sys.Stdio.write_out("  floating islands: ${analysis.floating_island_count}, overhangs: ${fixed(analysis.overhang_area_mm2, 1)} mm2 (steepest ${fixed(analysis.steepest_overhang_deg, 1)} deg), supports: ${if analysis.supports_recommended { "recommended" } else { "no" }}\n")?
+    std.sys.Stdio.write_out("  bridges: ${fixed(analysis.bridge_area_mm2, 1)} mm2 (max span ${fixed(analysis.max_bridge_span_mm, 1)} mm), thin wall layers: ${analysis.thin_wall_layers} (${fixed(analysis.dropped_area_mm2, 1)} mm2)\n")?
+    for r in analysis.recommendations {
+        std.sys.Stdio.write_out("  [${r.severity}] ${r.message}\n")?
+    }
+}
+
+priv fn orient_command(move a: OrientArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    if a.models.is_empty() { fail makoslicer.Stop { why: "name a model to orient" } }
+    let goal = if a.goal is .Some(name) { parse_orient_goal(name)? } else { engine.OrientGoal.Balanced }
+    let top_n = a.top ?? 5
+    if top_n == 0 || top_n > 12 { fail makoslicer.Stop { why: "top takes a whole number from 1 to 12" } }
+    let slice_a = SliceArgs {
+        models: move a.models,
+        preset: move a.preset,
+        variant: move a.variant,
+        material: move a.material,
+        profile: move a.profile,
+        set: move a.set,
+        scale: a.scale,
+        copies: a.copies,
+        json: a.json,
+        ..blank_args([]),
+    }
+    let begin = std.perf.now_ns()
+    let notes: Vec<str> = []
+    let ignored: Vec<str> = []
+    let s = settings_from(slice_a, mut notes, mut ignored)?
+    let scene = objects_from(slice_a)?
+    say(notes)
+    let results = engine.find_orientation(scene, s, goal, top_n, [], !a.no_slice)
+    if a.json {
+        std.sys.Stdio.write_out("${orient_json(goal, results, notes, ignored, ms_since(begin))}\n")?
+        return
+    }
+    std.sys.Stdio.write_out("Orientations (goal: ${engine.OrientGoal.name(goal)}):\n")?
+    for r in results {
+        let rot = "${plain(r.rotate[0])},${plain(r.rotate[1])},${plain(r.rotate[2])}"
+        let fit = if r.fits_bed { "fits" } else { "no-fit" }
+        let extra = if r.sliced { ", ${clock(r.print_seconds)}, ${fixed(r.filament_g, 1)} g, support ${fixed(r.support_g, 1)} g" } else { "" }
+        std.sys.Stdio.write_out("  #${r.rank} ${r.label} [$rot] $fit score=${fixed(r.score, 1)} contact=${fixed(r.bed_contact_area_mm2, 1)} mm2 overhang=${fixed(r.overhang_area_mm2, 1)} mm2 height=${fixed(r.height_mm, 1)} mm$extra\n")?
+    }
+}
+
+priv fn preview_command(move a: PreviewArgs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    if a.models.is_empty() { fail makoslicer.Stop { why: "name a model to preview" } }
+    let .Some(raw_file) = a.output else { fail makoslicer.Stop { why: "name the file to write with -o FILE.png or -o FILE.svg" } }
+    let file = raw_file.clone()
+    let low = std.text.ascii_lower_str(file)
+    let want_svg = low.ends_with(".svg")
+    if !low.ends_with(".png") && !want_svg { fail makoslicer.Stop { why: "the name of the file to write has to end in .png or .svg" } }
+    let view = if a.view is .Some(name) { parse_preview_view(name)? } else { makoslicer.PreviewView.Isometric }
+    let width = a.width ?? 640
+    let height = a.height ?? 480
+    if width < 128 || width > 1600 { fail makoslicer.Stop { why: "width takes a whole number from 128 to 1600" } }
+    if height < 128 || height > 1600 { fail makoslicer.Stop { why: "height takes a whole number from 128 to 1600" } }
+    if a.z_mm is .Some(z) && (!z.is_finite() || z < 0.0) { fail makoslicer.Stop { why: "z-mm has to be a finite number 0 or greater" } }
+    let slice_a = SliceArgs {
+        models: move a.models,
+        preset: move a.preset,
+        variant: move a.variant,
+        material: move a.material,
+        profile: move a.profile,
+        set: move a.set,
+        scale: a.scale,
+        rotate: move a.rotate,
+        copies: a.copies,
+        json: a.json,
+        ..blank_args([]),
+    }
+    let begin = std.perf.now_ns()
+    let notes: Vec<str> = []
+    let ignored: Vec<str> = []
+    let s = settings_from(slice_a, mut notes, mut ignored)?
+    let scene = scene_from(slice_a, s, mut notes)?
+    say(notes)
+    let session = engine.Session.new(move scene)
+    let made = session.slice(s, false) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
+    let opts = makoslicer.RenderOpts { view, width, height, layer: a.layer, z_mm: a.z_mm, layer_from: a.layer_from, layer_to: a.layer_to }
+    let rendered = makoslicer.render_plan(made.plan, s, opts, want_svg)
+    let bytes: u64 = 0
+    if want_svg {
+        let svg_bytes = std.bytes.of_str(rendered.svg)
+        bytes = svg_bytes.len()
+        save(file, svg_bytes)?
+    } else {
+        let png_bytes = rendered.png.clone()
+        bytes = png_bytes.len()
+        save(file, png_bytes)?
+    }
+    if a.json {
+        std.sys.Stdio.write_out("${preview_json(.Some(file), rendered, bytes, made.reused, notes, ignored, ms_since(begin))}\n")?
+        return
+    }
+    std.sys.Stdio.write_out("$file: ${rendered.view} ${rendered.width}x${rendered.height}, layers ${rendered.layer_from}..${rendered.layer_to} of ${rendered.total_layers}, ${rendered.segments_drawn} segments, $bytes bytes\n")?
 }
 
 /// Writes a file that others may read, as other programs do. One that exists keeps its permissions.
