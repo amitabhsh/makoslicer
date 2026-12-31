@@ -1,0 +1,460 @@
+/// Unit tests for pre-flight printability analysis (`engine.Session.analyze`).
+namespace engine
+
+/// Builds a closed axis-aligned box with outward winding.
+priv fn add_box(mut c: Vec<model.V3>, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) {
+    let p: Vec<model.V3> = [
+        model.v3(x0, y0, z0), model.v3(x1, y0, z0), model.v3(x1, y1, z0), model.v3(x0, y1, z0),
+        model.v3(x0, y0, z1), model.v3(x1, y0, z1), model.v3(x1, y1, z1), model.v3(x0, y1, z1),
+    ]
+    let t: Vec<u64> = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
+    for i in t { c.push(p[i]) }
+}
+
+/// A single-object scene made from raw triangle corners.
+priv fn one_scene(name: str, corners: [model.V3]) -> model.Scene {
+    model.Scene { objects: [model.Object { name: name.clone(), mesh: model.weld(corners) }] }
+}
+
+/// Looks up a recommendation by issue key.
+priv fn find_rec(a: engine.Analysis, issue: str) -> Option<engine.Recommendation> {
+    for r in a.recommendations {
+        if r.issue == issue { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// Whether `r` suggests `(key, value)`.
+priv fn suggests_bool(r: engine.Recommendation, key: str, want: bool) -> bool {
+    for kv in r.suggested_settings {
+        if kv.0 == key && kv.1 is .Bool(v) && v == want { return true }
+    }
+    false
+}
+
+/// Whether `r` suggests a matching text value for `key`.
+priv fn suggests_text(r: engine.Recommendation, key: str, want: str) -> bool {
+    for kv in r.suggested_settings {
+        if kv.0 == key && kv.1 is .Text(v) && v == want { return true }
+    }
+    false
+}
+
+/// Whether `r` suggests a matching numeric value for `key`.
+priv fn suggests_num(r: engine.Recommendation, key: str, want: f64) -> bool {
+    for kv in r.suggested_settings {
+        if kv.0 == key && kv.1 is .Num(v) && (v - want).abs() < 1.0e-6 { return true }
+    }
+    false
+}
+
+/// Whether `xs` contains `want`.
+priv fn has_str(xs: [str], want: str) -> bool {
+    for x in xs { if x == want { return true } }
+    false
+}
+
+test "analyze clean 20mm cube reports zero issues" {
+    provide { std.tasks.PoolTasks } {
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 120.0, 120.0, 20.0)
+        let e = engine.Session.new(one_scene("cube", c))
+        let a = e.analyze(conf.Settings.default(), true) catch { engine.Refused { .. } => assert false }
+        assert a.fits_bed
+        assert a.fit_reason == ""
+        assert a.objects.len() == 1
+        assert a.objects[0].open_edges == 0
+        assert !a.objects[0].repaired
+        assert a.objects[0].triangles == 12
+        assert (a.objects[0].volume_cm3 - 8.0).abs() < 0.01
+        assert (a.objects[0].size_mm[0] - 20.0).abs() < 0.01
+        assert (a.objects[0].size_mm[1] - 20.0).abs() < 0.01
+        assert (a.objects[0].size_mm[2] - 20.0).abs() < 0.01
+        assert a.layers == 100
+        // Default elefant_foot_compensation (0.1 mm) insets layer 0 to 19.8 x 19.8 mm.
+        assert (a.bed_contact_area_mm2 - 392.04).abs() < 0.5
+        assert (a.height_mm - 20.0).abs() < 0.05
+        assert (a.min_footprint_span_mm - 19.8).abs() < 0.05
+        assert (a.stability_ratio - (20.0 / 19.8)).abs() < 0.05
+        assert !a.brim_recommended
+        assert a.floating_island_count == 0
+        assert a.floating_islands.is_empty()
+        assert a.overhang_area_mm2 == 0.0
+        assert a.overhang_layers == 0
+        assert a.worst_overhang_z_mm == 0.0
+        assert a.steepest_overhang_deg == 0.0
+        assert !a.supports_recommended
+        assert a.bridge_area_mm2 == 0.0
+        assert a.bridge_layers == 0
+        assert a.max_bridge_span_mm == 0.0
+        assert a.thin_wall_layers == 0
+        assert a.dropped_area_mm2 == 0.0
+        assert a.recommendations.is_empty()
+        assert a.reused.is_empty()
+    }
+}
+
+test "analyze reports open edges and repair recommendation" {
+    provide { std.tasks.PoolTasks } {
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 120.0, 120.0, 20.0)
+        // Drop one triangle to create 3 open edges before repair.
+        let open_corners: Vec<model.V3> = []
+        for i in 0..c.len() - 3 { open_corners.push(c[i]) }
+        let e = engine.Session.new(one_scene("open_box", open_corners))
+        let a = e.analyze(conf.Settings.default(), false) catch { engine.Refused { .. } => assert false }
+        assert a.objects[0].open_edges == 3
+        assert a.objects[0].repaired
+        let .Some(rec) = find_rec(a, "mesh_open_edges") else { assert false }
+        assert rec.severity == "warning"
+    }
+}
+
+test "analyze oversized height and bed still computes metrics without refusing" {
+    provide { std.tasks.PoolTasks } {
+        let tall: Vec<model.V3> = []
+        add_box(mut tall, 100.0, 100.0, 0.0, 110.0, 110.0, 300.0)
+        let e = engine.Session.new(one_scene("tall_pillar", tall))
+        let a = e.analyze(conf.Settings.default(), true) catch { engine.Refused { .. } => assert false }
+        assert !a.fits_bed
+        assert a.fit_reason.contains("printable height")
+        assert !a.objects[0].fits_bed
+        assert (a.height_mm - 300.0).abs() < 0.5
+        assert a.layers == 1500
+        assert a.brim_recommended
+        let .Some(bed_rec) = find_rec(a, "bed_fit") else { assert false }
+        assert bed_rec.severity == "error"
+        assert bed_rec.suggested_settings.is_empty()
+
+        let wide: Vec<model.V3> = []
+        add_box(mut wide, 240.0, 100.0, 0.0, 270.0, 110.0, 10.0)
+        let ew = engine.Session.new(one_scene("wide_bar", wide))
+        let aw = ew.analyze(conf.Settings.default(), false) catch { engine.Refused { .. } => assert false }
+        assert !aw.fits_bed
+        assert aw.fit_reason.contains("bed width/depth")
+        assert aw.layers == 50
+    }
+}
+
+test "analyze floating islands detected and capped at 20" {
+    provide { std.tasks.PoolTasks } {
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 120.0, 120.0, 3.0)
+        add_box(mut c, 105.0, 105.0, 5.0, 115.0, 115.0, 8.0)
+        let e = engine.Session.new(one_scene("float_one", c))
+        let a = e.analyze(conf.Settings.default(), false) catch { engine.Refused { .. } => assert false }
+        assert a.floating_island_count == 1
+        assert a.floating_islands.len() == 1
+        assert (a.floating_islands[0].z_mm - 5.0).abs() < 0.25
+        assert (a.floating_islands[0].area_mm2 - 100.0).abs() < 1.0
+        assert a.steepest_overhang_deg >= 89.9
+        assert a.supports_recommended
+        let .Some(rec) = find_rec(a, "floating_islands") else { assert false }
+        assert rec.severity == "error"
+        assert suggests_bool(rec, "enable_support", true)
+
+        let many: Vec<model.V3> = []
+        add_box(mut many, 10.0, 10.0, 0.0, 20.0, 20.0, 1.0)
+        for k in 0..25 {
+            let x = 30.0 + (k % 5).to_f32() * 10.0
+            let y = 10.0 + (k / 5).to_f32() * 10.0
+            let z = 3.0 + (k % 3).to_f32() * 2.0
+            add_box(mut many, x, y, z, x + 4.0, y + 4.0, z + 1.0)
+        }
+        let em = engine.Session.new(one_scene("float_many", many))
+        let am = em.analyze(conf.Settings.default(), false) catch { engine.Refused { .. } => assert false }
+        assert am.floating_island_count == 25
+        assert am.floating_islands.len() == 20
+        // Deterministic ordering: layer ascending, area descending within a layer.
+        for i in 1..am.floating_islands.len() {
+            let prev = am.floating_islands[i - 1]
+            let cur = am.floating_islands[i]
+            assert prev.layer < cur.layer || (prev.layer == cur.layer && prev.area_mm2 >= cur.area_mm2)
+        }
+    }
+}
+
+test "analyze overhangs report angle, area, and support recommendation" {
+    provide { std.tasks.PoolTasks } {
+        // Stem on bed plus wide cantilever ledge at Z=5..7.
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 110.0, 110.0, 5.0)
+        add_box(mut c, 100.0, 100.0, 5.0, 130.0, 110.0, 7.0)
+        let e = engine.Session.new(one_scene("ledge", c))
+        let s = conf.Settings.default()
+        let a = e.analyze(s, false) catch { engine.Refused { .. } => assert false }
+        assert a.floating_island_count == 0
+        assert a.overhang_area_mm2 > 2.0
+        assert a.overhang_layers > 0
+        assert (a.worst_overhang_z_mm - 5.0).abs() < 0.25
+        assert (a.steepest_overhang_deg - 90.0).abs() < 0.5
+        assert a.supports_recommended
+        let .Some(rec) = find_rec(a, "overhangs") else { assert false }
+        assert rec.severity == "warning"
+        assert suggests_bool(rec, "enable_support", true)
+        assert suggests_text(rec, "support_type", "tree(auto)")
+
+        s.enable_support = true
+        let a_sup = e.analyze(s, false) catch { engine.Refused { .. } => assert false }
+        assert find_rec(a_sup, "overhangs") is .None
+        assert find_rec(a_sup, "floating_islands") is .None
+    }
+}
+
+test "analyze tall narrow tower recommends brim" {
+    provide { std.tasks.PoolTasks } {
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 104.0, 104.0, 40.0)
+        let e = engine.Session.new(one_scene("tower", c))
+        let s = conf.Settings.default()
+        let a = e.analyze(s, false) catch { engine.Refused { .. } => assert false }
+        // Default elefant_foot_compensation (0.1 mm) insets layer 0 to 3.8 x 3.8 mm.
+        assert (a.bed_contact_area_mm2 - 14.44).abs() < 0.5
+        assert (a.height_mm - 40.0).abs() < 0.1
+        assert (a.min_footprint_span_mm - 3.8).abs() < 0.1
+        assert (a.stability_ratio - (40.0 / 3.8)).abs() < 0.2
+        assert a.brim_recommended
+        let .Some(rec) = find_rec(a, "low_bed_adhesion") else { assert false }
+        assert rec.severity == "warning"
+        assert suggests_text(rec, "brim_type", "outer_only")
+        assert suggests_num(rec, "brim_width", 5.0)
+
+        s.brim_type = .Outer
+        let a_brim = e.analyze(s, false) catch { engine.Refused { .. } => assert false }
+        assert find_rec(a_brim, "low_bed_adhesion") is .None
+    }
+}
+
+test "analyze bridge span detection and recommendation" {
+    provide { std.tasks.PoolTasks } {
+        // Two pillars separated by a 20 mm gap bridged at Z=5..7.
+        let c: Vec<model.V3> = []
+        add_box(mut c, 90.0, 100.0, 0.0, 96.0, 110.0, 5.0)
+        add_box(mut c, 116.0, 100.0, 0.0, 122.0, 110.0, 5.0)
+        add_box(mut c, 90.0, 100.0, 5.0, 122.0, 110.0, 7.0)
+        let e = engine.Session.new(one_scene("bridge", c))
+        let s = conf.Settings.default()
+        let a = e.analyze(s, false) catch { engine.Refused { .. } => assert false }
+        assert a.bridge_area_mm2 > 100.0
+        assert a.bridge_layers > 0
+        assert a.max_bridge_span_mm >= 19.0
+        let .Some(rec) = find_rec(a, "long_bridges") else { assert false }
+        assert rec.severity == "warning"
+        assert suggests_bool(rec, "enable_support", true)
+
+        s.enable_support = true
+        let a_sup = e.analyze(s, false) catch { engine.Refused { .. } => assert false }
+        let .Some(rec_sup) = find_rec(a_sup, "long_bridges") else { assert false }
+        assert suggests_num(rec_sup, "bridge_speed", 25.0)
+    }
+}
+
+test "analyze detects dropped thin fins under classic walls" {
+    provide { std.tasks.PoolTasks } {
+        // Standalone 0.15 mm x 10 mm thin fin (10 layers).
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 110.0, 100.15, 2.0)
+        let e = engine.Session.new(one_scene("thin_fin", c))
+        let s = conf.Settings.default()
+        s.wall_generator = .Classic
+        s.detect_thin_wall = false
+        let a = e.analyze(s, false) catch { engine.Refused { .. } => assert false }
+        assert a.thin_wall_layers > 0
+        assert a.dropped_area_mm2 > 0.1
+        let .Some(rec) = find_rec(a, "thin_walls") else { assert false }
+        assert rec.severity == "warning"
+        assert suggests_text(rec, "wall_generator", "arachne")
+
+        // Attached 0.15 mm x 10 mm thin fin protruding from a 20x20 cube.
+        let both: Vec<model.V3> = []
+        add_box(mut both, 100.0, 100.0, 0.0, 120.0, 120.0, 2.0)
+        add_box(mut both, 120.0, 109.9, 0.0, 130.0, 110.05, 2.0)
+        let eb = engine.Session.new(one_scene("cube_fin", both))
+        let ab = eb.analyze(s, false) catch { engine.Refused { .. } => assert false }
+        assert ab.thin_wall_layers > 0
+        assert ab.dropped_area_mm2 > 0.1
+    }
+}
+
+test "analyze caches cut, walls, and surfaces for subsequent slice" {
+    provide { std.tasks.PoolTasks } {
+        let s = conf.Settings.default()
+        let e = engine.Session.new(cache_scene(false))
+        let a1 = e.analyze(s, true) catch { engine.Refused { .. } => assert false }
+        assert a1.reused.is_empty()
+
+        let a2 = e.analyze(s, true) catch { engine.Refused { .. } => assert false }
+        assert has_str(a2.reused, "cut")
+        assert has_str(a2.reused, "walls")
+        assert has_str(a2.reused, "surfaces")
+
+        let sliced = e.slice(s, true) catch { engine.Refused { .. } => assert false }
+        assert has_str(sliced.reused, "cut")
+        assert has_str(sliced.reused, "walls")
+        assert has_str(sliced.reused, "surfaces")
+
+        let fresh = engine.Session.new(cache_scene(false))
+        let want = fresh.slice(s, false) catch { engine.Refused { .. } => assert false }
+        assert sliced.out.text == want.out.text
+
+        // Analyze after full slice reuses stages and preserves full readiness.
+        let a3 = e.analyze(s, true) catch { engine.Refused { .. } => assert false }
+        assert has_str(a3.reused, "cut")
+        assert has_str(a3.reused, "walls")
+        assert has_str(a3.reused, "surfaces")
+        let s2 = e.slice(s, true) catch { engine.Refused { .. } => assert false }
+        assert has_str(s2.reused, "infill")
+        assert has_str(s2.reused, "support")
+    }
+}
+
+test "analyze rejects empty scene and invalid settings" {
+    provide { std.tasks.PoolTasks } {
+        let empty = engine.Session.new(model.Scene { objects: [] })
+        let refused_empty = try {
+            let _ = empty.analyze(conf.Settings.default(), false)?
+            false
+        } catch { engine.Refused { .. } => true }
+        assert refused_empty
+
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 110.0, 110.0, 10.0)
+        let e = engine.Session.new(one_scene("ok", c))
+        let bad = conf.Settings.default()
+        bad.layer_height = 0.0
+        let refused_bad = try {
+            let _ = e.analyze(bad, false)?
+            false
+        } catch { engine.Refused { .. } => true }
+        assert refused_bad
+    }
+}
+
+test "analyze then slice with changed infill or support matches fresh slice" {
+    provide { std.tasks.PoolTasks } {
+        let s1 = conf.Settings.default()
+        let e = engine.Session.new(cache_scene(false))
+        let _ = e.analyze(s1, true) catch { engine.Refused { .. } => assert false }
+
+        let s2 = s1.clone()
+        s2.enable_support = true
+        s2.sparse_infill_pattern = .Gyroid
+        let got = e.slice(s2, true) catch { engine.Refused { .. } => assert false }
+        let fresh = engine.Session.new(cache_scene(false))
+        let want = fresh.slice(s2, false) catch { engine.Refused { .. } => assert false }
+        assert got.out.text == want.out.text
+
+        // After full slice, changing infill and running analyze before slice must stay exact.
+        let s3 = s2.clone()
+        s3.sparse_infill_pattern = .Honeycomb
+        let _ = e.analyze(s3, true) catch { engine.Refused { .. } => assert false }
+        let got3 = e.slice(s3, true) catch { engine.Refused { .. } => assert false }
+        let fresh3 = engine.Session.new(cache_scene(false))
+        let want3 = fresh3.slice(s3, false) catch { engine.Refused { .. } => assert false }
+        assert got3.out.text == want3.out.text
+    }
+}
+
+test "analyze caps layer slicing above MAX_ANALYZE_LAYERS" {
+    provide { std.tasks.PoolTasks } {
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 110.0, 110.0, 200.0)
+        let s = conf.Settings.default()
+        s.layer_height = 0.01
+        let e = engine.Session.new(one_scene("very_tall", c))
+        let a = e.analyze(s, true) catch { engine.Refused { .. } => assert false }
+        assert a.fits_bed
+        assert a.layers > MAX_ANALYZE_LAYERS
+        assert (a.height_mm - 200.0).abs() < 0.05
+        assert a.bed_contact_area_mm2 == 0.0
+        assert a.overhang_area_mm2 == 0.0
+        assert a.bridge_area_mm2 == 0.0
+        assert a.floating_island_count == 0
+        assert a.reused.is_empty()
+        let .Some(rec) = find_rec(a, "too_many_layers") else { assert false }
+        assert rec.severity == "warning"
+        assert rec.message.contains("10000") || rec.message.contains("10_000") || rec.message.contains("layer")
+    }
+}
+
+test "analyze handles NaN coordinates and fmt1 edge cases safely" {
+    provide { std.tasks.PoolTasks } {
+        assert fmt1(-0.04) == "0.0"
+        assert fmt1(0.0 / 0.0) == "0.0"
+        assert fmt1(1.0 / 0.0) == "0.0"
+        assert fmt1(-1.0 / 0.0) == "0.0"
+        assert fmt1(-1.26) == "-1.3"
+        assert fmt1(1.0e30) == "90000000000000000.0"
+
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 110.0, 110.0, 10.0)
+        let mesh = model.weld(c)
+        mesh.verts[0] = model.v3(0.0 / 0.0, 100.0, 0.0)
+        let e = engine.Session.new(model.Scene { objects: [model.Object { name: "nan_box", mesh: move mesh }] })
+        let a = e.analyze(conf.Settings.default(), false) catch { engine.Refused { .. } => assert false }
+        assert !a.fits_bed
+        assert !a.objects[0].fits_bed
+        assert a.objects[0].fit_reason == "mesh has non-finite coordinates"
+        assert a.objects[0].size_mm[0] == 0.0
+        assert a.objects[0].size_mm[1] == 0.0
+        assert a.objects[0].size_mm[2] == 0.0
+    }
+}
+
+test "analyze overhang area ignores support_expansion and bridge_no_support" {
+    provide { std.tasks.PoolTasks } {
+        let c: Vec<model.V3> = []
+        add_box(mut c, 90.0, 100.0, 0.0, 96.0, 110.0, 5.0)
+        add_box(mut c, 116.0, 100.0, 0.0, 122.0, 110.0, 5.0)
+        add_box(mut c, 90.0, 100.0, 5.0, 122.0, 110.0, 7.0)
+        let base_s = conf.Settings.default()
+        base_s.support_expansion = 0.0
+        base_s.bridge_no_support = false
+        let e1 = engine.Session.new(one_scene("bridge_raw", c))
+        let a1 = e1.analyze(base_s, false) catch { engine.Refused { .. } => assert false }
+        assert a1.overhang_area_mm2 > 2.0
+
+        let mod_s = base_s.clone()
+        mod_s.support_expansion = 5.0
+        mod_s.bridge_no_support = true
+        let e2 = engine.Session.new(one_scene("bridge_raw", c))
+        let a2 = e2.analyze(mod_s, false) catch { engine.Refused { .. } => assert false }
+        assert (a1.overhang_area_mm2 - a2.overhang_area_mm2).abs() < 1.0e-6
+    }
+}
+
+test "analyze tracks repair per object index and handles inverted winding and bad indices" {
+    provide { std.tasks.PoolTasks } {
+        let good_c: Vec<model.V3> = []
+        add_box(mut good_c, 50.0, 50.0, 0.0, 60.0, 60.0, 10.0)
+        let inv_c: Vec<model.V3> = []
+        add_box(mut inv_c, 80.0, 50.0, 0.0, 90.0, 60.0, 10.0)
+        let inv_mesh = model.weld(inv_c)
+        for t in mut inv_mesh.tris {
+            let tmp = t.b
+            t.b = t.c
+            t.c = tmp
+        }
+        assert inv_mesh.open_edges() == 0
+        assert !inv_mesh.is_sound()
+
+        let scene = model.Scene { objects: [
+            model.Object { name: "part", mesh: model.weld(good_c) },
+            model.Object { name: "part", mesh: move inv_mesh },
+        ] }
+        let e = engine.Session.new(move scene)
+        let a = e.analyze(conf.Settings.default(), false) catch { engine.Refused { .. } => assert false }
+        assert a.objects.len() == 2
+        assert !a.objects[0].repaired
+        assert a.objects[1].repaired
+        assert a.objects[1].open_edges == 0
+        let .Some(rec) = find_rec(a, "mesh_open_edges") else { assert false }
+        assert rec.message.contains("inverted winding")
+
+        // Out-of-bounds triangle index must be skipped safely without trapping.
+        let bad_verts: Vec<model.V3> = [model.v3(0.0, 0.0, 0.0), model.v3(1.0, 0.0, 0.0), model.v3(0.0, 1.0, 0.0)]
+        let bad_tris: Vec<model.Tri> = [model.Tri { a: 0, b: 1, c: 99 }]
+        let bad_scene = model.Scene { objects: [model.Object { name: "bad_idx", mesh: model.Mesh { verts: bad_verts, tris: bad_tris } }] }
+        assert mesh_steepest_overhang_deg(bad_scene) == 0.0
+    }
+}

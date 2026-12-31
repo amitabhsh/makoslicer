@@ -8,7 +8,12 @@ priv const MODERN: str = "2026-07-28"
 priv const OLDER: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
 priv const SERVER: str = "{\"name\":\"makoslicer\",\"title\":\"MakoSlicer\",\"version\":\"0.1.0\"}"
-priv const HOW_TO: str = "MakoSlicer turns 3D models (STL, 3MF, OBJ) into G-code. Call model_info first if you don't know the model's size. Use compare_settings to weigh options: it slices in milliseconds and writes nothing. Use list_settings to find the exact name of a setting, and the names of the printer presets, process variants and materials that slice, compare_settings and calibrate take. Settings apply in this order: preset, variant, material, profiles, settings. Printer settings start from a generic Marlin printer with a 250 mm bed, so ask the user for their printer, or for their OrcaSlicer JSON profiles, before a file is meant to be printed. calibrate writes a test print such as a temperature tower, and convert_model writes models as one STL or 3MF file. Pass every warning, and every ignored setting, on to the user. This server never talks to a printer."
+priv const HOW_TO: str = "MakoSlicer turns 3D models (STL, 3MF, OBJ) into G-code. Call model_info first if you don't know the model's size, analyze_printability to check overhangs, floating islands, bridges, thin walls and bed adhesion before slicing, find_orientation to rank better print orientations, and render_preview to visually inspect sliced toolpaths as a PNG or SVG. Use compare_settings to weigh options: it slices in milliseconds and writes nothing. Use list_settings to find the exact name of a setting, and the names of the printer presets, process variants and materials that slice, compare_settings and calibrate take. Settings apply in this order: preset, variant, material, profiles, settings. Printer settings start from a generic Marlin printer with a 250 mm bed, so ask the user for their printer, or for their OrcaSlicer JSON profiles, before a file is meant to be printed. calibrate writes a test print such as a temperature tower, and convert_model writes models as one STL or 3MF file. Pass every warning, and every ignored setting, on to the user. This server never talks to a printer."
+
+/// Output of one MCP tool invocation, with optional inline PNG image data.
+priv struct ToolReply { json: str, image_b64: Option<str>, image_mime: str }
+
+priv fn text_reply(move json: str) -> ToolReply { ToolReply { json, image_b64: .None, image_mime: "" } }
 /// The longest request that is read.
 priv const MAX_LINE: u64 = 16_000_000
 
@@ -106,8 +111,12 @@ priv fn answer_line_cached(line: [u8], mut cache: SessionCache) -> Option<str> n
             let args = member(params, "arguments") ?? nothing()
             if !makoslicer.has_tool(tool) { return .Some(failure(id, -32602, "There is no tool called $tool.")) }
             try {
-                let json = call_tool_cached(tool, args, mut cache)?
-                "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(json.clone())}}],\"structuredContent\":$json,\"isError\":false"
+                let reply = call_tool_cached(tool, args, mut cache)?
+                if reply.image_b64 is .Some(b64) {
+                    "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reply.json.clone())}},{\"type\":\"image\",\"data\":${std.json.encode(b64)},\"mimeType\":${std.json.encode(reply.image_mime)}}],\"structuredContent\":${reply.json},\"isError\":false"
+                } else {
+                    "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reply.json.clone())}}],\"structuredContent\":${reply.json},\"isError\":false"
+                }
             } catch {
                 makoslicer.Stop { why } => "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(why)}}],\"isError\":true",
             }

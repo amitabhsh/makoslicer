@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added `analyze` CLI command and `analyze_printability` MCP tool for pre-flight printability checks without writing G-code: bed fit, floating islands, overhangs, bridges, bed adhesion, thin walls and typed setting recommendations.
+- Added `orient` CLI command and `find_orientation` MCP tool to evaluate and rank build-plate orientations (`balanced`, `min_supports`, `max_adhesion`, `min_height`, `fastest`), slicing top fitting candidates by default or ranking by geometry alone with `--no-slice` / `evaluate_slice: false`.
+- Added `preview` CLI command and `render_preview` MCP tool to render sliced toolpaths as PNG or SVG across `isometric`, `layer`, `top`, `front` and `side` views with per-role legend metadata; in MCP, returns an inline `image/png` content block by default (capped at `1024x1024` pixels when returned inline).
+- Shared the 3-entry MCP session cache across `analyze_printability`, `render_preview`, `slice` and `compare_settings` (reporting `reused` slicing stages), and added `lstat`-based symlink and special-file overwrite guards on tool file outputs.
 - Added MCP tools `calibrate` (self-checked before writing) and `convert_model` (with optional `repair` to drop degenerate/duplicate triangles and unify winding on unsound meshes).
 - Added built-in process variants (`0.12 Fine`, `0.20 Standard`, `0.28 Draft`) and material presets (`PLA`, `PETG`, `ABS`, `ASA`, `TPU`) via `--variant` / `--material` and MCP arguments, applied in order: `preset`, `variant`, `material`, `profiles`, `settings`.
 - Added `cost`, `filament_g_by_tool`, `filament_mm_by_tool`, `by_role` (seconds per extrusion role), `warnings` and `ignored_settings` to slice/calibrate JSON output (and `compare_settings` in MCP), and `variants`/`materials` to `list_settings` and `settings --json`.

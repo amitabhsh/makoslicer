@@ -31,6 +31,9 @@ Always write `slice`. Without it, MakoSlicer opens the browser preview and keeps
 | Command | What it does |
 | --- | --- |
 | `slice MODEL... -o FILE` | Write G-code |
+| `analyze MODEL...` | Check printability without writing G-code |
+| `orient MODEL...` | Rank build-plate orientations |
+| `preview MODEL... -o FILE` | Render sliced toolpaths as PNG or SVG |
 | `info MODEL...` | Say what is in a model file |
 | `settings [TEXT]` | List settings, or those that match TEXT |
 | `calibrate [KIND] -o FILE` | Write a test print. Without KIND, list the kinds |
@@ -69,24 +72,74 @@ $ ./makoslicer convert cube20.stl gear.stl --copies 2 -o plate.3mf
 plate.3mf: 4 objects
 ```
 
+**analyze** runs pre-flight printability checks without writing G-code: bed fit, floating islands, overhangs, bridges, bed adhesion, thin walls and setting recommendations. It accepts the same setup and placement flags as `slice` (`-p`, `-s`, `--preset`, `--variant`, `--material`, `--scale`, `--rotate`, `--copies`, `--json`).
+
+```console
+$ ./makoslicer analyze models/tee.stl
+Printability: fits bed, 300 layers, height 60.0 mm
+  bed contact: 194.0 mm2, stability ratio: 6.12, brim: recommended
+  floating islands: 0, overhangs: 2200.0 mm2 (steepest 90.0 deg), supports: recommended
+  bridges: 2039.6 mm2 (max span 55.5 mm), thin wall layers: 0 (0.0 mm2)
+  [warning] Detected 2200.0 mm² of overhang (steepest 90.0°) without supports enabled.
+  [warning] Low bed contact (194.0 mm²) for a 60.0 mm tall print. Add a brim to improve adhesion.
+  [warning] Longest bridge spans 55.5 mm, which may sag without support or slower bridge speed.
+```
+
+**orient** evaluates candidate build-plate rotations and ranks them for overhangs, bed contact, height and stability. By default it slices top fitting candidates to report exact print time, filament weight and support weight; `--no-slice` skips slicing and ranks by geometry alone. It accepts `-p`, `-s`, `--preset`, `--variant`, `--material`, `--scale`, `--copies`, `--json`, `--goal`, `--top` and `--no-slice` (no `--rotate`).
+
+```console
+$ ./makoslicer orient models/tee.stl
+Orientations (goal: balanced):
+  #1 rotate X +90 [90,0,0] fits score=91.9 contact=1664.0 mm2 overhang=0.0 mm2 height=20.0 mm, 27 min, 15.4 g, support 0.0 g
+  #2 rotate X -90 [-90,0,0] fits score=91.9 contact=1664.0 mm2 overhang=0.0 mm2 height=20.0 mm, 27 min, 15.3 g, support 0.0 g
+  #3 upside down (-Z up) [180,0,0] fits score=90.6 contact=2372.0 mm2 overhang=0.0 mm2 height=60.0 mm, 51 min, 15.5 g, support 0.0 g
+  #4 rotate Y +90 [0,90,0] fits score=24.5 contact=194.0 mm2 overhang=1000.0 mm2 height=120.0 mm, 1 h 33 min, 18.5 g, support 3.9 g
+  #5 rotate Y -90 [0,-90,0] fits score=24.5 contact=194.0 mm2 overhang=1000.0 mm2 height=120.0 mm
+```
+
+```console
+$ ./makoslicer orient models/tee.stl --no-slice --top 3
+Orientations (goal: balanced):
+  #1 rotate X +90 [90,0,0] fits score=91.9 contact=1664.0 mm2 overhang=0.0 mm2 height=20.0 mm
+  #2 rotate X -90 [-90,0,0] fits score=91.9 contact=1664.0 mm2 overhang=0.0 mm2 height=20.0 mm
+  #3 upside down (-Z up) [180,0,0] fits score=90.6 contact=2372.0 mm2 overhang=0.0 mm2 height=60.0 mm
+```
+
+**preview** slices and renders toolpaths to a PNG or SVG file. `-o` is required and must end in `.png` or `.svg`. It accepts the same setup and placement flags as `slice`, plus `--view`, `--layer`, `--z-mm`, `--layer-from`, `--layer-to`, `--width`, `--height` and `--json`.
+
+```console
+$ ./makoslicer preview models/shark.stl -o shark.png --view isometric
+shark.png: isometric 640x480, layers 0..229 of 230, 85713 segments, 31541 bytes
+```
+
 ## Options
 
-For `slice`; the usage text says `serve` takes them too.
+For `slice`, `analyze`, `orient`, `preview` and `serve` (except `orient` does not take `--rotate` or `-o`, and `preview` requires `-o FILE.png` or `-o FILE.svg`):
 
 | Option | Takes | Default | Notes |
 | --- | --- | --- | --- |
-| `-o`, `--output FILE` | path | first model's path plus `.gcode` | Once only |
+| `-o`, `--output FILE` | path | first model's path plus `.gcode` | Once only; `preview` requires `.png` or `.svg` |
 | `-p`, `--profile FILE` | JSON profile | none | May repeat |
 | `-s`, `--set KEY=VALUE` | one setting | none | May repeat |
 | `--preset NAME` | a [preset](#presets) | built-in defaults | Once only |
 | `--variant NAME` | `0.12 Fine`, `0.20 Standard`, `0.28 Draft` | none | Process variant ([Presets](#presets)) |
 | `--material NAME` | `PLA`, `PETG`, `ABS`, `ASA`, `TPU` | none | Filament preset ([Presets](#presets)) |
-| `--json` | | off | Also understood by `info`, `check`, `settings`, `convert` and `calibrate` ([JSON output](#json-output)) |
+| `--json` | | off | Also understood by `info`, `check`, `settings`, `convert`, `calibrate`, `analyze`, `orient` and `preview` ([JSON output](#json-output)) |
 | `--scale N` | number above 0, up to 1000 | 1 | All axes, all models |
-| `--rotate X,Y,Z` | degrees | 0,0,0 | About X, then Y, then Z |
+| `--rotate X,Y,Z` | degrees | 0,0,0 | About X, then Y, then Z (`slice`, `analyze`, `preview`, `convert`, `serve`) |
 | `--copies N` | 1 to 200 | 1 | Of each model |
 | `--port N` | port | 7373 | `serve` only |
 | `--from`, `--to`, `--step` | numbers | by test | `calibrate` only |
+| `--goal NAME` | `balanced`, `min_supports`, `max_adhesion`, `min_height`, `fastest` | `balanced` | `orient` only |
+| `--top N` | 1 to 12 | 5 | `orient` only |
+| `--no-slice` | | off | `orient` only; rank using geometry without slicing top candidates |
+| `--view NAME` | `isometric`, `layer`, `top`, `front`, `side` | `isometric` | `preview` only |
+| `--layer N` | layer index (0 or greater) | middle layer | `preview` only, for `layer` view |
+| `--z-mm Z` | height in mm (0 or greater) | | `preview` only, for `layer` view |
+| `--layer-from N` | first layer index | 0 | `preview` only |
+| `--layer-to N` | last layer index | last layer | `preview` only |
+| `--width W` | pixels (128 to 1600) | 640 | `preview` only |
+| `--height H` | pixels (128 to 1600) | 480 | `preview` only |
 
 - `--set=layer_height=0.28` also works. Settings are not flags: `--layer_height=0.28` is an error.
 - `-o` refuses names ending in `.stl`, `.3mf` or `.obj`. It overwrites any other file without asking, profiles included.
@@ -182,7 +235,7 @@ $ grep "^; filament used\|cost" two.gcode
 ; total filament cost = 0.198
 ```
 
-`--json` is also supported on `info`, `check`, `settings`, `convert` and `calibrate` (with no kind, listing the kinds and their default ranges):
+`--json` is also supported on `info`, `check`, `settings`, `convert`, `calibrate` (with no kind, listing the kinds and their default ranges), `analyze`, `orient` and `preview`:
 
 ```console
 $ ./makoslicer info models/cube20.stl --json
@@ -199,6 +252,21 @@ $ ./makoslicer calibrate --json
 
 $ ./makoslicer check --bed 250,250,250 /tmp/m1doc-test/cli_cube.gcode --json
 {"ok":true,"files":[{"file":"/tmp/m1doc-test/cli_cube.gcode","ok":true,"problems":[],"notes":[],"lines":6576,"layers":100,"filament_m":1.17,"max_flow_mm3s":15.00,"printed_mm":{"from":[115.21,115.21,0.20],"to":[134.79,134.79,20.00]},"nozzle_degrees":[220.00],"bed_degrees":[55.00],"bed_checked":true}]}
+
+$ ./makoslicer analyze models/cube20.stl --json
+{"objects":[{"name":"cube20","open_edges":0,"repaired":false,"size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles":12,"fits_bed":true,"fit_reason":""}],"fits_bed":true,"fit_reason":"","layers":100,"bed_contact_area_mm2":392.04,"height_mm":20.00,"min_footprint_span_mm":19.80,"stability_ratio":1.01,"brim_recommended":false,"floating_island_count":0,"floating_islands":[],"overhang_area_mm2":0.00,"overhang_layers":0,"worst_overhang_z_mm":0.00,"steepest_overhang_deg":0.00,"supports_recommended":false,"bridge_area_mm2":0.00,"bridge_layers":0,"max_bridge_span_mm":0.00,"thin_wall_layers":0,"dropped_area_mm2":0.00,"recommendations":[],"reused":[],"notes":[],"ignored_settings":[],"analysis_ms":1}
+
+$ ./makoslicer analyze models/tee.stl --json
+{"objects":[{"name":"tee","open_edges":0,"repaired":false,"size_mm":[120.00,20.00,60.00],"volume_cm3":34.00,"triangles":28,"fits_bed":true,"fit_reason":""}],"fits_bed":true,"fit_reason":"","layers":300,"bed_contact_area_mm2":194.04,"height_mm":60.00,"min_footprint_span_mm":9.80,"stability_ratio":6.12,"brim_recommended":true,"floating_island_count":0,"floating_islands":[],"overhang_area_mm2":2200.00,"overhang_layers":1,"worst_overhang_z_mm":50.00,"steepest_overhang_deg":90.00,"supports_recommended":true,"bridge_area_mm2":2039.63,"bridge_layers":1,"max_bridge_span_mm":55.46,"thin_wall_layers":0,"dropped_area_mm2":0.00,"recommendations":[{"issue":"overhangs","severity":"warning","message":"Detected 2200.0 mm² of overhang (steepest 90.0°) without supports enabled.","suggested_settings":{"enable_support":true,"support_type":"tree(auto)"}},{"issue":"low_bed_adhesion","severity":"warning","message":"Low bed contact (194.0 mm²) for a 60.0 mm tall print. Add a brim to improve adhesion.","suggested_settings":{"brim_type":"outer_only","brim_width":5}},{"issue":"long_bridges","severity":"warning","message":"Longest bridge spans 55.5 mm, which may sag without support or slower bridge speed.","suggested_settings":{"enable_support":true}}],"reused":[],"notes":[],"ignored_settings":[],"analysis_ms":2}
+
+$ ./makoslicer orient models/tee.stl --json
+{"goal":"balanced","orientations":[{"rank":1,"rotate":[90,0,0],"label":"rotate X +90","fits_bed":true,"bed_contact_area_mm2":1664.04,"overhang_area_mm2":0.00,"height_mm":20.00,"stability_ratio":0.33,"score":91.87,"sliced":true,"print_seconds":1610,"print_time":"27 min","filament_g":15.39,"support_g":0.00,"layers":100,"warnings":[]},{"rank":2,"rotate":[-90,0,0],"label":"rotate X -90","fits_bed":true,"bed_contact_area_mm2":1664.04,"overhang_area_mm2":0.00,"height_mm":20.00,"stability_ratio":0.33,"score":91.87,"sliced":true,"print_seconds":1592,"print_time":"27 min","filament_g":15.26,"support_g":0.00,"layers":100,"warnings":[]},{"rank":3,"rotate":[180,0,0],"label":"upside down (-Z up)","fits_bed":true,"bed_contact_area_mm2":2372.04,"overhang_area_mm2":0.00,"height_mm":60.00,"stability_ratio":3.03,"score":90.60,"sliced":true,"print_seconds":3052,"print_time":"51 min","filament_g":15.49,"support_g":0.00,"layers":300,"warnings":[]},{"rank":4,"rotate":[0,90,0],"label":"rotate Y +90","fits_bed":true,"bed_contact_area_mm2":194.04,"overhang_area_mm2":1000.00,"height_mm":120.00,"stability_ratio":12.24,"score":24.55,"sliced":true,"print_seconds":5592,"print_time":"1 h 33 min","filament_g":18.46,"support_g":3.85,"layers":600,"warnings":[]},{"rank":5,"rotate":[0,-90,0],"label":"rotate Y -90","fits_bed":true,"bed_contact_area_mm2":194.04,"overhang_area_mm2":1000.00,"height_mm":120.00,"stability_ratio":12.24,"score":24.54,"sliced":false}],"notes":[],"ignored_settings":[],"orient_ms":28}
+
+$ ./makoslicer preview models/shark.stl -o shark.png --view isometric --json
+{"file":"shark.png","view":"isometric","width":640,"height":480,"layer_from":0,"layer_to":229,"total_layers":230,"segments_drawn":85713,"bytes":31541,"legend":{"Outer wall":{"color":"#f08a24","segments":18646},"Inner wall":{"color":"#e8c547","segments":19306},"Overhang wall":{"color":"#3f6fe0","segments":808},"Sparse infill":{"color":"#b5473a","segments":16659},"Solid infill":{"color":"#9a62c7","segments":27448},"Top surface":{"color":"#e2527a","segments":285},"Bottom surface":{"color":"#5b8c5a","segments":495},"Bridge":{"color":"#54b4e4","segments":246},"Internal bridge":{"color":"#8fa8c9","segments":1820}},"reused":[],"notes":[],"ignored_settings":[],"render_ms":93}
+
+$ ./makoslicer preview models/shark.stl -o shark_layer.png --view layer --json
+{"file":"shark_layer.png","view":"layer","width":640,"height":480,"layer_from":114,"layer_to":114,"total_layers":230,"segments_drawn":720,"bytes":17914,"legend":{"Outer wall":{"color":"#f08a24","segments":137},"Inner wall":{"color":"#e8c547","segments":137},"Sparse infill":{"color":"#b5473a","segments":96},"Solid infill":{"color":"#9a62c7","segments":350}},"reused":[],"notes":[],"ignored_settings":[],"render_ms":52}
 ```
 
 With no search text, `settings --json` returns `categories`, `printers`, `variants`, `materials`, `settings` (all 177) and `total`.

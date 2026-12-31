@@ -41,12 +41,15 @@ blood build makoslicer.main --release -o makoslicer
 ```sh
 ./makoslicer slice model.stl -o model.gcode
 ./makoslicer slice model.stl -o model.gcode --json          # the result as JSON, for scripts
+./makoslicer analyze model.stl                              # pre-flight checks: overhangs, islands, bridges, bed fit
+./makoslicer orient model.stl                               # rank build-plate orientations by geometry and slice time
+./makoslicer preview model.stl -o preview.png               # render sliced toolpaths as PNG or SVG
 ./makoslicer slice model.stl -o model.gcode -s layer_height=0.12 -s enable_support=1
 ./makoslicer slice model.stl -o model.gcode -p machine.json -p process.json -p filament.json
 ./makoslicer check model.gcode                              # look a G-code file over for mistakes
 ```
 
-Nothing is opened and nothing is asked; a failure ends with a sentence on standard error and a non-zero exit code. `--variant` and `--material` apply built-in process and filament presets, `-p` reads OrcaSlicer's JSON profiles too (and reports unsupported keys), and `--json` works across `slice`, `info`, `check`, `settings`, `convert` and `calibrate`.
+Nothing is opened and nothing is asked; a failure ends with a sentence on standard error and a non-zero exit code. `--variant` and `--material` apply built-in process and filament presets, `-p` reads OrcaSlicer's JSON profiles too (and reports unsupported keys), and `--json` works across `slice`, `analyze`, `orient`, `preview`, `info`, `check`, `settings`, `convert` and `calibrate`.
 
 **[Headless guide](docs/HEADLESS.md)**: every command and option, JSON fields, profiles, recipes for scripts and pipelines.
 
@@ -58,7 +61,7 @@ Nothing is opened and nothing is asked; a failure ends with a sentence on standa
 claude mcp add makoslicer -- /full/path/to/makoslicer mcp
 ```
 
-Then ask, for example, "How long would bracket.stl take at 0.2 and 0.28 mm layers, with and without supports?" The assistant gets seven tools: `slice`, `compare_settings`, `list_settings`, `model_info`, `check_gcode`, `calibrate` and `convert_model`, along with built-in process variants and material presets. It never talks to a printer, and it replaces a file only when told to.
+Then ask, for example, "How long would bracket.stl take at 0.2 and 0.28 mm layers, with and without supports?" The assistant gets ten tools: `slice`, `compare_settings`, `list_settings`, `model_info`, `check_gcode`, `calibrate`, `convert_model`, `analyze_printability`, `find_orientation` and `render_preview`, along with built-in process variants and material presets. It never talks to a printer, and it replaces a file only when told to.
 
 **[MCP guide](docs/MCP.md)**: setup for other assistants, every tool, what it can and can't reach on your computer.
 

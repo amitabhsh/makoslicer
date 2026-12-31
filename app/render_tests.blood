@@ -1,0 +1,417 @@
+namespace makoslicer
+
+/// Reads a big-endian `u32` from `bs` at byte offset `at`.
+priv fn read_u32_be(bs: [u8], at: u64) -> u32 {
+    let b0 = bs[at].to_u32()
+    let b1 = bs[at + 1].to_u32()
+    let b2 = bs[at + 2].to_u32()
+    let b3 = bs[at + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+/// Verifies PNG signature, all chunk CRCs, and extracts `(width, height, color_type, idat_bytes)`.
+priv fn inspect_png(png: [u8]) -> (u32, u32, u8, Vec<u8>) {
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    assert png.len() >= 33
+    for i in 0..8 { assert png[i] == sig[i] }
+
+    let at: u64 = 8
+    let width: u32 = 0
+    let height: u32 = 0
+    let color_type: u8 = 0
+    let idat: Vec<u8> = []
+    let saw_ihdr = false
+    let saw_iend = false
+
+    while at + 12 <= png.len() {
+        let len = read_u32_be(png, at).to_u64()
+        assert at + 12 + len <= png.len()
+        let tag_start = at + 4
+        let data_start = at + 8
+        let data_end = data_start + len
+        let got_crc = read_u32_be(png, data_end)
+        let calc_crc = std.hash.crc32(png[tag_start..data_end])
+        assert got_crc == calc_crc
+
+        let tag = std.bytes.to_str(png[tag_start..data_start]) ?? ""
+        if tag == "IHDR" {
+            assert len == 13
+            width = read_u32_be(png, data_start)
+            height = read_u32_be(png, data_start + 4)
+            assert png[data_start + 8] == 8
+            color_type = png[data_start + 9]
+            assert png[data_start + 10] == 0
+            assert png[data_start + 11] == 0
+            assert png[data_start + 12] == 0
+            saw_ihdr = true
+        } else if tag == "IDAT" {
+            for b in png[data_start..data_end] { idat.push(b) }
+        } else if tag == "IEND" {
+            assert len == 0
+            saw_iend = true
+        }
+        at = data_end + 4
+    }
+    assert at == png.len() && saw_ihdr && saw_iend
+    (width, height, color_type, idat)
+}
+
+/// Decodes an RGB PNG produced by `encode_png_rgb` back into row-major RGB pixels.
+priv fn decode_png_rgb(png: [u8]) -> (u32, u32, Vec<u8>) fails { std.compress.deflate.Error } {
+    let (w, h, color_type, idat) = inspect_png(png)
+    assert color_type == 2
+    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default())?
+    let stride = w.to_u64() * 3
+    assert raw.len() == h.to_u64() * (stride + 1)
+    let rgb: Vec<u8> = Vec.with_capacity(h.to_u64() * stride)
+    for y in 0..h.to_u64() {
+        let row_at = y * (stride + 1)
+        let ftype = raw[row_at]
+        assert ftype == 0 || ftype == 1
+        for x in 0..stride {
+            let s = raw[row_at + 1 + x]
+            let recon = if ftype == 0 || x < 3 {
+                s
+            } else {
+                let left = rgb[y * stride + x - 3]
+                ((s.to_u16() + left.to_u16()) & 255).to_u8()
+            }
+            rgb.push(recon)
+        }
+    }
+    (w, h, rgb)
+}
+
+/// Makes a horizontal open path in millimetres at fixed `width_um` and `role`.
+priv fn mm_line(x0: f64, y0: f64, x1: f64, y1: f64, role: path.Role, width_um: i64) -> path.Path {
+    path.Path {
+        pts: [
+            geom.pt((x0 * 1000.0).round().to_i64(), (y0 * 1000.0).round().to_i64()),
+            geom.pt((x1 * 1000.0).round().to_i64(), (y1 * 1000.0).round().to_i64()),
+        ],
+        role,
+        width: width_um,
+    }
+}
+
+/// Builds a closed square loop path in millimetres.
+priv fn mm_rect(x0: f64, y0: f64, x1: f64, y1: f64, role: path.Role) -> path.Path {
+    path.Path {
+        pts: [
+            geom.pt((x0 * 1000.0).round().to_i64(), (y0 * 1000.0).round().to_i64()),
+            geom.pt((x1 * 1000.0).round().to_i64(), (y0 * 1000.0).round().to_i64()),
+            geom.pt((x1 * 1000.0).round().to_i64(), (y1 * 1000.0).round().to_i64()),
+            geom.pt((x0 * 1000.0).round().to_i64(), (y1 * 1000.0).round().to_i64()),
+        ],
+        role,
+        width: 420,
+        closed: true,
+    }
+}
+
+/// Builds a 20x20x10 mm closed cube mesh placed on the plate.
+priv fn render_cube_mesh(dx: f32, dy: f32, dz: f32) -> model.Mesh {
+    let verts: Vec<model.V3> = [
+        model.v3(0.0, 0.0, 0.0),
+        model.v3(dx, 0.0, 0.0),
+        model.v3(dx, dy, 0.0),
+        model.v3(0.0, dy, 0.0),
+        model.v3(0.0, 0.0, dz),
+        model.v3(dx, 0.0, dz),
+        model.v3(dx, dy, dz),
+        model.v3(0.0, dy, dz),
+    ]
+    let t: [u32; 36] = [
+        0, 2, 1, 0, 3, 2,
+        4, 5, 6, 4, 6, 7,
+        0, 1, 5, 0, 5, 4,
+        3, 7, 6, 3, 6, 2,
+        0, 4, 7, 0, 7, 3,
+        1, 2, 6, 1, 6, 5,
+    ]
+    let tris: Vec<model.Tri> = []
+    for i in 0..12 { tris.push(model.Tri { a: t[3 * i], b: t[3 * i + 1], c: t[3 * i + 2] }) }
+    model.Mesh { verts, tris }
+}
+
+/// Counts pixels matching `(r, g, b)` within tolerance `tol`.
+priv fn count_color(rgb: [u8], r: u8, g: u8, b: u8, tol: i64) -> u64 {
+    let hits: u64 = 0
+    let n = rgb.len() / 3
+    for i in 0..n {
+        let dr = (rgb[i * 3].to_i64() - r.to_i64()).abs()
+        let dg = (rgb[i * 3 + 1].to_i64() - g.to_i64()).abs()
+        let db = (rgb[i * 3 + 2].to_i64() - b.to_i64()).abs()
+        if dr <= tol && dg <= tol && db <= tol { hits += 1 }
+    }
+    hits
+}
+
+test "preview_view parses canonical names and rejects unknown" {
+    assert makoslicer.preview_view("isometric") == .Some(.Isometric)
+    assert makoslicer.preview_view(" LAYER ") == .Some(.Layer)
+    assert makoslicer.preview_view("Top") == .Some(.Top)
+    assert makoslicer.preview_view("front") == .Some(.Front)
+    assert makoslicer.preview_view("side") == .Some(.Side)
+    assert makoslicer.preview_view("bottom") == .None
+    assert makoslicer.PreviewView.name(.Isometric) == "isometric"
+    assert makoslicer.PreviewView.name(.Layer) == "layer"
+    assert makoslicer.PreviewView.name(.Top) == "top"
+    assert makoslicer.PreviewView.name(.Front) == "front"
+    assert makoslicer.PreviewView.name(.Side) == "side"
+}
+
+test "encode_png_rgb round-trips RGB pixels with valid chunks and CRCs" {
+    let w: u64 = 17
+    let h: u64 = 11
+    let rgb: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            rgb.push(((x * 15 + y * 3) & 255).to_u8())
+            rgb.push(((y * 23 + 40) & 255).to_u8())
+            rgb.push((((x + y) * 19) & 255).to_u8())
+        }
+    }
+    let png = makoslicer.encode_png_rgb(w, h, rgb.view_of())
+    let (dw, dh, decoded) = decode_png_rgb(png.view_of())?
+    assert dw == 17 && dh == 11
+    assert decoded.len() == rgb.len()
+    for i in 0..rgb.len() { assert decoded[i] == rgb[i] }
+
+    assert makoslicer.encode_png_rgb(0, 10, rgb.view_of()).is_empty()
+    assert makoslicer.encode_png_rgb(10, 0, rgb.view_of()).is_empty()
+    assert makoslicer.encode_png_rgb(20, 20, rgb.view_of()).is_empty()
+}
+
+test "render_plan handles empty plan and zero dimensions without trapping" {
+    let plan = path.Plan { layers: [], objects: [] }
+    let s = conf.Settings {}
+    let opts = makoslicer.RenderOpts { view: .Isometric, width: 0, height: 0 }
+    let res = makoslicer.render_plan(plan, s, opts, true)
+    assert res.width > 0 && res.height > 0
+    assert res.total_layers == 0 && res.segments_drawn == 0
+    assert res.layer_from == 0 && res.layer_to == 0
+    assert res.legend.is_empty()
+    assert res.view == "isometric"
+    let (dw, dh, decoded) = decode_png_rgb(res.png.view_of())?
+    assert dw.to_u64() == res.width && dh.to_u64() == res.height
+    assert decoded.len() == res.width * res.height * 3
+    assert res.svg.starts_with("<svg ") && res.svg.contains("</svg>")
+}
+
+test "render_plan resolves layer range and z_mm selection" {
+    let l0 = path.Layer {
+        slab: path.Slab { bottom: 0, top: 200 },
+        paths: [mm_rect(10.0, 10.0, 30.0, 30.0, .Skirt)],
+        outline: geom.Polys.none(),
+    }
+    let l1 = path.Layer {
+        slab: path.Slab { bottom: 200, top: 400 },
+        paths: [mm_rect(10.0, 10.0, 30.0, 30.0, .OuterWall), mm_line(12.0, 12.0, 28.0, 28.0, .SparseFill, 450)],
+        outline: geom.Polys.none(),
+    }
+    let l2 = path.Layer {
+        slab: path.Slab { bottom: 400, top: 600 },
+        paths: [mm_rect(10.0, 10.0, 30.0, 30.0, .TopSurface)],
+        outline: geom.Polys.none(),
+    }
+    let plan = path.Plan { layers: [l0, l1, l2], objects: ["box"] }
+    let s = conf.Settings {}
+
+    // Default Layer picks middle (3 - 1) / 2 = 1.
+    let mid = makoslicer.render_plan(plan, s, makoslicer.RenderOpts { view: .Layer, width: 160, height: 120 }, false)
+    assert mid.layer_from == 1 && mid.layer_to == 1 && mid.total_layers == 3
+    assert mid.segments_drawn == 5
+    assert mid.legend.len() == 2
+    assert mid.legend[0].role == "Outer wall" && mid.legend[0].segments == 4 && mid.legend[0].color == "#f08a24"
+    assert mid.legend[1].role == "Sparse infill" && mid.legend[1].segments == 1 && mid.legend[1].color == "#b5473a"
+    assert mid.svg == ""
+
+    // Layer selected by z_mm closest to 0.58 mm -> layer 2 (top = 0.60 mm).
+    let by_z = makoslicer.render_plan(plan, s, makoslicer.RenderOpts { view: .Layer, width: 160, height: 120, z_mm: .Some(0.58) }, false)
+    assert by_z.layer_from == 2 && by_z.layer_to == 2
+    assert by_z.legend.len() == 1 && by_z.legend[0].role == "Top surface"
+
+    // Out-of-bounds layer clamps to last layer.
+    let clamped = makoslicer.render_plan(plan, s, makoslicer.RenderOpts { view: .Layer, width: 160, height: 120, layer: .Some(99) }, false)
+    assert clamped.layer_from == 2 && clamped.layer_to == 2
+
+    // Isometric layer_from..layer_to clamping and canonical legend ordering.
+    let iso = makoslicer.render_plan(plan, s, makoslicer.RenderOpts { view: .Isometric, width: 160, height: 120, layer_from: .Some(0), layer_to: .Some(2) }, true)
+    assert iso.layer_from == 0 && iso.layer_to == 2 && iso.segments_drawn == 13
+    assert iso.legend.len() == 4
+    assert iso.legend[0].role == "Outer wall"
+    assert iso.legend[1].role == "Sparse infill"
+    assert iso.legend[2].role == "Top surface"
+    assert iso.legend[3].role == "Skirt"
+}
+
+test "top, front, side occlusion and layer Y-up orientation" {
+    // Two crossing bars at different Z and Y:
+    // Layer 0 (z=0.2): OuterWall along y=20 from x=10..30 (orange #f08a24)
+    // Layer 1 (z=2.2): OverhangWall along x=20 from y=10..30 (blue #3f6fe0)
+    let l0 = path.Layer {
+        slab: path.Slab { bottom: 0, top: 200 },
+        paths: [mm_line(10.0, 20.0, 30.0, 20.0, .OuterWall, 1000)],
+        outline: geom.Polys.none(),
+    }
+    let l1 = path.Layer {
+        slab: path.Slab { bottom: 2000, top: 2200 },
+        paths: [mm_line(20.0, 10.0, 20.0, 30.0, .OverhangWall, 1000)],
+        outline: geom.Polys.none(),
+    }
+    let plan = path.Plan { layers: [l0, l1], objects: ["cross"] }
+    let s = conf.Settings {}
+
+    // In Top view, center pixel at (20, 20) must show Layer 1 OverhangWall (blue) occluding Layer 0 OuterWall (orange).
+    let top_res = makoslicer.render_plan(plan, s, makoslicer.RenderOpts { view: .Top, width: 128, height: 128 }, false)
+    let (_, _, top_rgb) = decode_png_rgb(top_res.png.view_of())?
+    let mid_off: u64 = (64 * 128 + 64) * 3
+    // OverhangWall is (63, 111, 224) with Z=max_z shade 1.06 -> blue dominant (B > 200, R < 80).
+    assert top_rgb[mid_off + 2].to_u64() > 200 && top_rgb[mid_off].to_u64() < 80
+
+    // In Layer view on layer 0 with two horizontal bars at y=10 (InnerWall) and y=30 (OuterWall),
+    // +Y points UP so OuterWall must appear in top half (py < 64) and InnerWall in bottom half (py > 64).
+    let orient_layer = path.Layer {
+        slab: path.Slab { bottom: 0, top: 200 },
+        paths: [
+            mm_line(10.0, 10.0, 30.0, 10.0, .InnerWall, 800),
+            mm_line(10.0, 30.0, 30.0, 30.0, .OuterWall, 800),
+        ],
+        outline: geom.Polys.none(),
+    }
+    let oplan = path.Plan { layers: [orient_layer], objects: ["orient"] }
+    let lay_res = makoslicer.render_plan(oplan, s, makoslicer.RenderOpts { view: .Layer, width: 128, height: 128, layer: .Some(0) }, false)
+    let (_, _, lay_rgb) = decode_png_rgb(lay_res.png.view_of())?
+    let top_half = lay_rgb.view_of()[0..64 * 128 * 3]
+    let bot_half = lay_rgb.view_of()[64 * 128 * 3..128 * 128 * 3]
+    // OuterWall (240, 138, 36) is in top half; InnerWall (232, 197, 71) is in bottom half.
+    assert count_color(top_half, 240, 138, 36, 4) > 20
+    assert count_color(top_half, 232, 197, 71, 4) == 0
+    assert count_color(bot_half, 232, 197, 71, 4) > 20
+    assert count_color(bot_half, 240, 138, 36, 4) == 0
+
+    // In Front view, looking from -Y toward +Y: bar at y=5 (Support green) occludes bar at y=25 (OuterWall orange).
+    let front_plan = path.Plan {
+        layers: [
+            path.Layer {
+                slab: path.Slab { bottom: 0, top: 200 },
+                paths: [
+                    mm_line(10.0, 25.0, 30.0, 25.0, .OuterWall, 1000),
+                    mm_line(10.0, 5.0, 30.0, 5.0, .Support, 1000),
+                ],
+                outline: geom.Polys.none(),
+            },
+        ],
+        objects: ["front"],
+    }
+    let fr_res = makoslicer.render_plan(front_plan, s, makoslicer.RenderOpts { view: .Front, width: 128, height: 128 }, true)
+    let (_, _, fr_rgb) = decode_png_rgb(fr_res.png.view_of())?
+    // Support (76, 175, 106) completely covers OuterWall (240, 138, 36) at the same Z.
+    assert count_color(fr_rgb.view_of(), 76, 175, 106, 4) > 40
+    assert count_color(fr_rgb.view_of(), 240, 138, 36, 4) == 0
+    assert fr_res.svg.contains("#4caf6a")
+
+    // In Side view, looking from +X toward -X: bar at x=25 (Bridge cyan) occludes bar at x=5 (OuterWall orange).
+    let side_plan = path.Plan {
+        layers: [
+            path.Layer {
+                slab: path.Slab { bottom: 0, top: 200 },
+                paths: [
+                    mm_line(5.0, 10.0, 5.0, 30.0, .OuterWall, 1000),
+                    mm_line(25.0, 10.0, 25.0, 30.0, .Bridge, 1000),
+                ],
+                outline: geom.Polys.none(),
+            },
+        ],
+        objects: ["side"],
+    }
+    let sd_res = makoslicer.render_plan(side_plan, s, makoslicer.RenderOpts { view: .Side, width: 128, height: 128 }, false)
+    let (_, _, sd_rgb) = decode_png_rgb(sd_res.png.view_of())?
+    assert count_color(sd_rgb.view_of(), 84, 180, 228, 4) > 40
+    assert count_color(sd_rgb.view_of(), 240, 138, 36, 4) == 0
+}
+
+test "render_plan renders a real sliced cube deterministically across all views" {
+    provide { std.tasks.PoolTasks } {
+        let s = conf.Settings {}
+        let scene = model.Scene {
+            objects: [model.Object { name: "cube", mesh: render_cube_mesh(20.0, 20.0, 6.0) }],
+        }
+        let _ = makoslicer.place(mut scene, s)
+        let session = engine.Session.new(move scene)
+        let sliced = session.slice(s, false)?
+        assert sliced.plan.layers.len() > 10
+
+        for view in [makoslicer.PreviewView.Isometric, .Layer, .Top, .Front, .Side] {
+            let opts = makoslicer.RenderOpts { view, width: 240, height: 180 }
+            let r1 = makoslicer.render_plan(sliced.plan, s, opts, true)
+            let r2 = makoslicer.render_plan(sliced.plan, s, opts, true)
+            assert r1.png.len() == r2.png.len()
+            for i in 0..r1.png.len() { assert r1.png[i] == r2.png[i] }
+            assert r1.svg == r2.svg
+            assert r1.width == 240 && r1.height == 180
+            assert r1.segments_drawn > 10
+            assert !r1.legend.is_empty()
+            let (dw, dh, rgb) = decode_png_rgb(r1.png.view_of())?
+            assert dw == 240 && dh == 180
+            let bg_pixels = count_color(rgb.view_of(), 20, 24, 32, 0)
+            assert bg_pixels < 240 * 180
+            assert r1.svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 240 180\" width=\"240\" height=\"180\">")
+            assert r1.svg.contains("<line ")
+        }
+    }
+}
+
+test "render_plan lists all 17 roles in canonical order and clamps inverted ranges" {
+    let paths: Vec<path.Path> = []
+    for i in 0..makoslicer.ROLES.len() {
+        let idx = makoslicer.ROLES.len() - 1 - i
+        let role = makoslicer.ROLES[idx].0
+        let y = 10.0 + idx.to_f64() * 2.0
+        paths.push(mm_line(10.0, y, 40.0, y, role, 420))
+    }
+    let l0 = path.Layer { slab: path.Slab { bottom: 0, top: 200 }, paths, outline: geom.Polys.none() }
+    let l1 = path.Layer { slab: path.Slab { bottom: 200, top: 400 }, paths: [mm_line(10.0, 10.0, 40.0, 10.0, .OuterWall, 420)], outline: geom.Polys.none() }
+    let plan = path.Plan { layers: [l0, l1], objects: ["roles"] }
+    let s = conf.Settings {}
+
+    let inv = makoslicer.render_plan(plan, s, makoslicer.RenderOpts { view: .Top, width: 160, height: 160, layer_from: .Some(5), layer_to: .Some(0) }, false)
+    assert inv.layer_from == 0 && inv.layer_to == 0
+    assert inv.segments_drawn == 17
+    assert inv.legend.len() == 17
+    for i in 0..17 {
+        assert inv.legend[i].role == makoslicer.ROLES[i].1
+        assert inv.legend[i].segments == 1
+        assert inv.legend[i].color.starts_with("#") && inv.legend[i].color.len() == 7
+    }
+}
+
+test "render_plan handles 100000 segments cleanly" {
+    let layers: Vec<path.Layer> = []
+    for li in 0..100 {
+        let paths: Vec<path.Path> = []
+        for row in 0..100 {
+            let pts: Vec<geom.Pt> = []
+            let y = (10000 + row * 400).to_i64()
+            for col in 0..11 {
+                let x = (10000 + col * 2000).to_i64()
+                pts.push(geom.pt(x, y))
+            }
+            let role = if row == 0 || row == 99 { path.Role.OuterWall } else { path.Role.SparseFill }
+            paths.push(path.Path { pts, role, width: 420 })
+        }
+        layers.push(path.Layer {
+            slab: path.Slab { bottom: (li * 200).to_i64(), top: ((li + 1) * 200).to_i64() },
+            paths,
+            outline: geom.Polys.none(),
+        })
+    }
+    let plan = path.Plan { layers, objects: ["dense"] }
+    let s = conf.Settings {}
+    let res = makoslicer.render_plan(plan, s, makoslicer.RenderOpts { view: .Isometric, width: 640, height: 480 }, false)
+    assert res.total_layers == 100
+    assert res.segments_drawn == 100000
+    let (dw, dh, _) = decode_png_rgb(res.png.view_of())?
+    assert dw == 640 && dh == 480
+}

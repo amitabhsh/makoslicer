@@ -1,0 +1,787 @@
+/// Pre-flight printability and design-for-manufacturing analysis without writing G-code.
+namespace engine
+
+/// Mesh and bed-fit summary for one object on the plate.
+pub struct engine.ObjectCheck {
+    pub name: str
+    pub open_edges: u64
+    pub repaired: bool
+    pub size_mm: [f64; 3]
+    pub volume_cm3: f64
+    pub triangles: u64
+    pub fits_bed: bool
+    pub fit_reason: str
+}
+
+/// One mid-air island that starts without support from the layer below.
+@derive(Copy, std.Show)
+pub struct engine.FloatingIsland {
+    pub layer: u64
+    pub z_mm: f64
+    pub area_mm2: f64
+}
+
+/// A typed setting value for actionable recommendations.
+pub enum engine.SettingValue { Bool(bool), Num(f64), Text(str) }
+
+/// One actionable printability recommendation.
+pub struct engine.Recommendation {
+    pub issue: str
+    pub severity: str
+    pub message: str
+    pub suggested_settings: Vec<(str, engine.SettingValue)>
+}
+
+/// Complete pre-flight printability analysis without writing G-code.
+pub struct engine.Analysis {
+    pub objects: Vec<engine.ObjectCheck>
+    pub fits_bed: bool
+    pub fit_reason: str
+    pub layers: u64
+    pub bed_contact_area_mm2: f64
+    pub height_mm: f64
+    pub min_footprint_span_mm: f64
+    pub stability_ratio: f64
+    pub brim_recommended: bool
+    pub floating_island_count: u64
+    pub floating_islands: Vec<engine.FloatingIsland>
+    pub overhang_area_mm2: f64
+    pub overhang_layers: u64
+    pub worst_overhang_z_mm: f64
+    pub steepest_overhang_deg: f64
+    pub supports_recommended: bool
+    pub bridge_area_mm2: f64
+    pub bridge_layers: u64
+    pub max_bridge_span_mm: f64
+    pub thin_wall_layers: u64
+    pub dropped_area_mm2: f64
+    pub recommendations: Vec<engine.Recommendation>
+    pub reused: Vec<str>
+}
+
+/// Maximum layer count analyzed layer-by-layer to bound memory and runtime.
+priv const MAX_ANALYZE_LAYERS: u64 = 10_000
+
+/// Runs pre-flight printability analysis on `e` under `asked` without writing G-code.
+/// Reuses cached cut, wall and surface stages when the model fits the bed and `keep` is true.
+pub fn engine.Session.analyze(mut e: engine.Session, asked: conf.Settings, keep: bool) -> engine.Analysis needs { std.tasks.Tasks } fails { engine.Refused } {
+    let s = engine.effective(asked)
+    let wrong = s.problems()
+    if !wrong.is_empty() { fail engine.Refused { why: wrong[0].clone() } }
+    if e.scene.objects.is_empty() { fail engine.Refused { why: "There is nothing on the plate." } }
+
+    let (objects, fits_bed, fit_reason) = check_objects(e, s)
+    let reused: Vec<str> = []
+
+    if fits_bed && keep {
+        let prev_ready = e.ready
+        let now = snapshot(s)
+        let dirty = changes(e.last, now)
+        let from: engine.Stage = dirty.from ?? .Write
+        if prev_ready < 3 || e.slabs.is_empty() || e.bodies.len() != e.scene.objects.len() || e.plate.is_empty() {
+            from = .Cut
+        }
+        e.last.clear()
+        e.ready = 0
+        if from is .Cut {
+            let (slabs, bodies, plate) = cut_unbounded(e.scene, s)?
+            if slabs.len() > MAX_ANALYZE_LAYERS {
+                return skipped_layer_analysis(e.scene, slabs.len(), move objects, fits_bed, move fit_reason, move reused)
+            }
+            e.slabs = move slabs
+            e.bodies = move bodies
+            e.plate = move plate
+            e.supports.clear()
+        } else {
+            reused.push("cut")
+            refresh_settings(mut e, s)?
+        }
+        if from <= engine.Stage.Walls {
+            for k in 0..e.bodies.len() {
+                let made = all_walls(e.bodies[k].outlines, e.slabs, e.bodies[k].s)
+                e.bodies[k].walls = move made
+            }
+        } else { reused.push("walls") }
+        if from <= engine.Stage.Surfaces {
+            let heights: Vec<i64> = [x.height() for x in e.slabs]
+            for k in 0..e.bodies.len() {
+                let inner: Vec<geom.Polys> = [w.inner.clone() for w in e.bodies[k].walls]
+                let made = surf.classify(e.bodies[k].outlines, inner, heights, e.bodies[k].s)
+                e.bodies[k].areas = move made
+            }
+        } else { reused.push("surfaces") }
+        let out = build_analysis(e.scene, e.slabs, e.bodies, e.plate, s, move objects, fits_bed, move fit_reason, move reused)
+        if strictly_in_bounds(e.slabs, e.plate, s) {
+            e.last = move now
+            e.ready = if prev_ready == 4 && from > engine.Stage.Infill && !dirty.support { 4 } else { 3 }
+        }
+        return out
+    }
+
+    if fits_bed && e.ready >= 3 && !e.slabs.is_empty() && e.bodies.len() == e.scene.objects.len() && !e.plate.is_empty() {
+        let now = snapshot(s)
+        let dirty = changes(e.last, now)
+        let from: engine.Stage = dirty.from ?? .Write
+        if from > engine.Stage.Surfaces {
+            reused.push("cut")
+            reused.push("walls")
+            reused.push("surfaces")
+            return build_analysis(e.scene, e.slabs, e.bodies, e.plate, s, move objects, fits_bed, move fit_reason, move reused)
+        }
+    }
+
+    let (slabs, bodies, plate) = cut_unbounded(e.scene, s)?
+    if slabs.len() > MAX_ANALYZE_LAYERS {
+        return skipped_layer_analysis(e.scene, slabs.len(), move objects, fits_bed, move fit_reason, move reused)
+    }
+    let heights: Vec<i64> = [x.height() for x in slabs]
+    for k in 0..bodies.len() {
+        let made = all_walls(bodies[k].outlines, slabs, bodies[k].s)
+        let inner: Vec<geom.Polys> = [w.inner.clone() for w in made]
+        let areas = surf.classify(bodies[k].outlines, inner, heights, bodies[k].s)
+        bodies[k].walls = move made
+        bodies[k].areas = move areas
+    }
+    build_analysis(e.scene, slabs, bodies, plate, s, move objects, fits_bed, move fit_reason, move reused)
+}
+
+/// Computes per-object mesh diagnostics and bed-fit checks with 0.01 mm edge tolerance.
+priv fn check_objects(e: engine.Session, s: conf.Settings) -> (Vec<engine.ObjectCheck>, bool, str) {
+    let tol: f64 = 0.01
+    let objects: Vec<engine.ObjectCheck> = Vec.with_capacity(e.scene.objects.len())
+    let all_fit = true
+    let plate_reason = ""
+    for k in 0..e.scene.objects.len() {
+        let o = e.scene.objects[k]
+        let open_edges = if k < e.orig_open_edges.len() { e.orig_open_edges[k] } else { 0 }
+        let repaired = if k < e.repaired_flags.len() { e.repaired_flags[k] } else { false }
+        let size_mm: [f64; 3] = [0.0, 0.0, 0.0]
+        let fits = true
+        let reason = ""
+        if !o.mesh.verts.is_empty() {
+            let finite_verts = for v in o.mesh.verts {
+                if !v.x.to_f64().is_finite() || !v.y.to_f64().is_finite() || !v.z.to_f64().is_finite() { break false }
+            } else { true }
+            if !finite_verts {
+                fits = false
+                reason = "mesh has non-finite coordinates"
+            } else {
+                let b = o.mesh.bounds()
+                let (min_x, min_y, min_z) = (b.min.x.to_f64(), b.min.y.to_f64(), b.min.z.to_f64())
+                let (max_x, max_y, max_z) = (b.max.x.to_f64(), b.max.y.to_f64(), b.max.z.to_f64())
+                if !min_x.is_finite() || !min_y.is_finite() || !min_z.is_finite() || !max_x.is_finite() || !max_y.is_finite() || !max_z.is_finite() {
+                    fits = false
+                    reason = "mesh has non-finite coordinates"
+                } else {
+                    let (sx, sy, sz) = (std.f64.max(max_x - min_x, 0.0), std.f64.max(max_y - min_y, 0.0), std.f64.max(max_z - min_z, 0.0))
+                    size_mm = [sx, sy, sz]
+                    if max_z > s.printable_height + tol {
+                        fits = false
+                        reason = "exceeds printable height (${fmt1(max_z)} mm > ${fmt1(s.printable_height)} mm)"
+                    } else if min_z < -tol {
+                        fits = false
+                        reason = "extends below the bed (${fmt1(min_z)} mm < 0.0 mm)"
+                    } else if min_x < -tol || max_x > s.bed_size_x + tol || min_y < -tol || max_y > s.bed_size_y + tol {
+                        fits = false
+                        reason = "exceeds bed width/depth (${fmt1(sx)} x ${fmt1(sy)} mm on ${fmt1(s.bed_size_x)} x ${fmt1(s.bed_size_y)} mm bed)"
+                    }
+                }
+            }
+        }
+        if !fits && all_fit {
+            all_fit = false
+            plate_reason = "${o.name}: $reason"
+        }
+        let vol = o.mesh.volume()
+        objects.push(engine.ObjectCheck {
+            name: o.name.clone(),
+            open_edges,
+            repaired,
+            size_mm,
+            volume_cm3: if vol.is_finite() { vol / 1000.0 } else { 0.0 },
+            triangles: o.mesh.tris.len(),
+            fits_bed: fits,
+            fit_reason: reason,
+        })
+    }
+    (objects, all_fit, plate_reason)
+}
+
+/// Cuts all objects into slabs and outlines without rejecting oversized bed/height bounds.
+/// Returns empty `bodies` and `plate` when the slab count exceeds `MAX_ANALYZE_LAYERS`.
+priv fn cut_unbounded(scene: model.Scene, s: conf.Settings) -> (Vec<path.Slab>, Vec<Body>, Vec<geom.Polys>) needs { std.tasks.Tasks } fails { engine.Refused } {
+    let slabs = if scene.objects.len() == 1 { cut.slabs(scene.objects[0].mesh, s) } else { cut.slabs(engine.joined(scene), s) }
+    if slabs.is_empty() { fail engine.Refused { why: "The model is thinner than half a layer." } }
+    if slabs.len() > MAX_ANALYZE_LAYERS { return (slabs, [], []) }
+    let bodies: Vec<Body> = Vec.with_capacity(scene.objects.len())
+    for o in scene.objects {
+        let own = settings_of(o, s)?
+        let outlines = cut.slice(o.mesh, slabs, own)
+        bodies.push(Body { flow: share_of(own, s), s: move own, outlines: move outlines, walls: [], areas: [], fills: [] })
+    }
+    let plate = if bodies.len() == 1 { bodies[0].outlines.clone() } else { together(bodies, slabs.len()) }
+    let b = geom.Box.none()
+    for p in plate {
+        let q = geom.bounds(p)
+        if !q.is_empty() { b = b.with(q.min).with(q.max) }
+    }
+    if b.is_empty() { fail engine.Refused { why: "No layer of the model has an area to print." } }
+    (slabs, bodies, plate)
+}
+
+/// Overall Z span in mm across finite mesh vertices.
+priv fn mesh_height_mm(scene: model.Scene) -> f64 {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for o in scene.objects {
+        for v in o.mesh.verts {
+            let z = v.z.to_f64()
+            if !z.is_finite() { continue }
+            lo = std.f64.min(lo, z)
+            hi = std.f64.max(hi, z)
+        }
+    }
+    if hi > lo && (hi - lo).is_finite() { hi - lo } else { 0.0 }
+}
+
+/// Mesh-only analysis result used when slicing would exceed `MAX_ANALYZE_LAYERS`.
+priv fn skipped_layer_analysis(
+    scene: model.Scene,
+    layer_count: u64,
+    move objects: Vec<engine.ObjectCheck>,
+    fits_bed: bool,
+    move fit_reason: str,
+    move reused: Vec<str>,
+) -> engine.Analysis {
+    let height_mm = mesh_height_mm(scene)
+    let steepest_overhang_deg = mesh_steepest_overhang_deg(scene)
+    let recommendations: Vec<engine.Recommendation> = []
+    add_mesh_recommendations(mut recommendations, fits_bed, fit_reason, objects)
+    recommendations.push(engine.Recommendation {
+        issue: "too_many_layers",
+        severity: "warning",
+        message: "Layer-by-layer slicing was skipped because the model has $layer_count layers (limit is $MAX_ANALYZE_LAYERS) at the current layer height. Increase layer_height or scale the model down for full analysis.",
+        suggested_settings: [],
+    })
+    engine.Analysis {
+        objects,
+        fits_bed,
+        fit_reason,
+        layers: layer_count,
+        bed_contact_area_mm2: 0.0,
+        height_mm,
+        min_footprint_span_mm: 0.0,
+        stability_ratio: 0.0,
+        brim_recommended: false,
+        floating_island_count: 0,
+        floating_islands: [],
+        overhang_area_mm2: 0.0,
+        overhang_layers: 0,
+        worst_overhang_z_mm: 0.0,
+        steepest_overhang_deg,
+        supports_recommended: false,
+        bridge_area_mm2: 0.0,
+        bridge_layers: 0,
+        max_bridge_span_mm: 0.0,
+        thin_wall_layers: 0,
+        dropped_area_mm2: 0.0,
+        recommendations,
+        reused,
+    }
+}
+
+/// Whether integer slab/plate coordinates stay strictly within the printer bounds so `slice` can reuse them.
+priv fn strictly_in_bounds(slabs: [path.Slab], plate: [geom.Polys], s: conf.Settings) -> bool {
+    if slabs.is_empty() || slabs[slabs.len() - 1].top > conf.um(s.printable_height) { return false }
+    let b = geom.Box.none()
+    for p in plate {
+        let q = geom.bounds(p)
+        if !q.is_empty() { b = b.with(q.min).with(q.max) }
+    }
+    if b.is_empty() { return false }
+    let (w, d) = (conf.um(s.bed_size_x), conf.um(s.bed_size_y))
+    b.min.x >= 0 && b.min.y >= 0 && b.max.x <= w && b.max.y <= d
+}
+
+/// Aggregates all DFM metrics and recommendations from cut, wall, and surface stages.
+priv fn build_analysis(
+    scene: model.Scene,
+    slabs: [path.Slab],
+    bodies: [Body],
+    plate: [geom.Polys],
+    s: conf.Settings,
+    move objects: Vec<engine.ObjectCheck>,
+    fits_bed: bool,
+    move fit_reason: str,
+    move reused: Vec<str>,
+) -> engine.Analysis needs { std.tasks.Tasks } {
+    let n = slabs.len()
+    let bed_contact_area_mm2 = if plate.is_empty() { 0.0 } else { plate[0].area_mm2() }
+    let height_mm = if n == 0 { 0.0 } else { slabs[n - 1].top.to_f64() / 1000.0 }
+    let foot_box = if plate.is_empty() { geom.Box.none() } else { geom.bounds(plate[0]) }
+    let min_footprint_span_mm = if foot_box.is_empty() {
+        0.0
+    } else {
+        std.f64.min((foot_box.max.x - foot_box.min.x).to_f64() / 1000.0, (foot_box.max.y - foot_box.min.y).to_f64() / 1000.0)
+    }
+    let stability_ratio = if min_footprint_span_mm <= 0.001 {
+        if height_mm > 0.0 { 999.0 } else { 0.0 }
+    } else {
+        height_mm / min_footprint_span_mm
+    }
+    let brim_recommended = (bed_contact_area_mm2 < 100.0 && height_mm > 20.0)
+        || (stability_ratio > 3.0 && height_mm > 15.0)
+        || (bed_contact_area_mm2 < 25.0 && height_mm > 5.0)
+
+    let rows: Vec<u64> = [i for i in 0..n]
+    let island_layers = std.tasks.par_map_dynamic(rows, 2, { i =>
+        if i == 0 { [] } else { layer_floating_islands(plate[i], plate[i - 1], i, slabs[i].bottom) }
+    })
+    let all_islands: Vec<engine.FloatingIsland> = []
+    for layer_list in move island_layers {
+        layer_list.sort_by { a, b => if a.area_mm2 > b.area_mm2 { .Less } else if a.area_mm2 < b.area_mm2 { .Greater } else { .Equal } }
+        for item in layer_list { all_islands.push(item) }
+    }
+    let floating_island_count = all_islands.len()
+    let floating_islands: Vec<engine.FloatingIsland> = []
+    let cap = std.num.min(floating_island_count, 20)
+    for i in 0..cap { floating_islands.push(all_islands[i]) }
+
+    let overhang_areas = std.tasks.par_map_dynamic(rows, 2, { i =>
+        if i == 0 { 0.0 } else { support.raw_overhang_area(plate[i], plate[i - 1], slabs[i].height(), s).area_mm2() }
+    })
+    let overhang_area_mm2 = 0.0
+    let overhang_layers: u64 = 0
+    let worst_area = 0.0
+    let worst_overhang_z_mm = 0.0
+    for i in 1..n {
+        let a = overhang_areas[i]
+        overhang_area_mm2 += a
+        if a > 0.05 {
+            overhang_layers += 1
+            if a > worst_area {
+                worst_area = a
+                worst_overhang_z_mm = slabs[i].bottom.to_f64() / 1000.0
+            }
+        }
+    }
+    let steepest_overhang_deg = mesh_steepest_overhang_deg(scene)
+    if floating_island_count > 0 { steepest_overhang_deg = std.f64.max(steepest_overhang_deg, 90.0) }
+    let supports_recommended = floating_island_count > 0 || overhang_area_mm2 > 2.0
+
+    let bridge_stats = std.tasks.par_map_dynamic(rows, 2, { i => layer_bridge_stats(bodies, i) })
+    let bridge_area_mm2 = 0.0
+    let bridge_layers: u64 = 0
+    let max_bridge_span_mm = 0.0
+    for st in bridge_stats {
+        bridge_area_mm2 += st.0
+        if st.0 > 0.05 { bridge_layers += 1 }
+        max_bridge_span_mm = std.f64.max(max_bridge_span_mm, st.1)
+    }
+
+    let thin_stats = std.tasks.par_map_dynamic(rows, 2, { i => layer_dropped_area(bodies, i) })
+    let thin_wall_layers: u64 = 0
+    let dropped_area_mm2 = 0.0
+    for d in thin_stats {
+        if d > 0.0 {
+            thin_wall_layers += 1
+            dropped_area_mm2 += d
+        }
+    }
+
+    let recommendations = make_recommendations(
+        fits_bed,
+        fit_reason,
+        objects,
+        floating_island_count,
+        overhang_area_mm2,
+        steepest_overhang_deg,
+        brim_recommended,
+        bed_contact_area_mm2,
+        height_mm,
+        max_bridge_span_mm,
+        thin_wall_layers,
+        dropped_area_mm2,
+        s,
+    )
+
+    engine.Analysis {
+        objects,
+        fits_bed,
+        fit_reason,
+        layers: n,
+        bed_contact_area_mm2,
+        height_mm,
+        min_footprint_span_mm,
+        stability_ratio,
+        brim_recommended,
+        floating_island_count,
+        floating_islands,
+        overhang_area_mm2,
+        overhang_layers,
+        worst_overhang_z_mm,
+        steepest_overhang_deg,
+        supports_recommended,
+        bridge_area_mm2,
+        bridge_layers,
+        max_bridge_span_mm,
+        thin_wall_layers,
+        dropped_area_mm2,
+        recommendations,
+        reused,
+    }
+}
+
+/// Finds all mid-air islands on layer `i` with area >= 0.05 mm² that lack support on `below`.
+priv fn layer_floating_islands(here: geom.Polys, below: geom.Polys, layer: u64, bottom_um: i64) -> Vec<engine.FloatingIsland> {
+    if here.is_empty() || here == below { return [] }
+    let out: Vec<engine.FloatingIsland> = []
+    let below_strips = geom.Strips.new(below)
+    let z_mm = bottom_um.to_f64() / 1000.0
+    for island in geom.islands(here) {
+        let area = island.area_mm2()
+        if area < 0.05 { continue }
+        let held = false
+        for l in island.loops {
+            if l.area2() <= 0 { continue }
+            for p in l.pts {
+                if below_strips.contains(p) {
+                    held = true
+                    break
+                }
+            }
+            if held { break }
+        }
+        if !held && geom.intersect(island, below).is_empty() {
+            out.push(engine.FloatingIsland { layer, z_mm, area_mm2: area })
+        }
+    }
+    out
+}
+
+/// Steepest downward overhang angle from vertical in degrees (0 = vertical, 90 = horizontal ceiling).
+priv fn mesh_steepest_overhang_deg(scene: model.Scene) -> f64 {
+    let steepest = 0.0
+    let rad_to_deg = 180.0 / std.f64.PI
+    for o in scene.objects {
+        let verts = o.mesh.verts.view_of()
+        let n_verts = verts.len()
+        for t in o.mesh.tris {
+            let (ia, ib, ic) = (t.a.to_u64(), t.b.to_u64(), t.c.to_u64())
+            if ia >= n_verts || ib >= n_verts || ic >= n_verts { continue }
+            let a = verts[ia]
+            let b = verts[ib]
+            let c = verts[ic]
+            let (az, bz, cz) = (a.z.to_f64(), b.z.to_f64(), c.z.to_f64())
+            if std.f64.max(az, std.f64.max(bz, cz)) <= 0.05 { continue }
+            let (ux, uy, uz) = (b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64(), bz - az)
+            let (vx, vy, vz) = (c.x.to_f64() - a.x.to_f64(), c.y.to_f64() - a.y.to_f64(), cz - az)
+            let (nx, ny, nz) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+            let len = (nx * nx + ny * ny + nz * nz).sqrt()
+            if !len.is_finite() || len <= 0.02 { continue }
+            let unz = nz / len
+            if unz < -1.0e-4 {
+                let deg = std.f64.asin(std.f64.clamp(-unz, 0.0, 1.0)) * rad_to_deg
+                steepest = std.f64.max(steepest, deg)
+            }
+        }
+    }
+    steepest
+}
+
+/// Total bridge area (mm²) and longest bridge span (mm) across all bodies on layer `i`.
+priv fn layer_bridge_stats(bodies: [Body], i: u64) -> (f64, f64) {
+    let area = 0.0
+    let max_span = 0.0
+    for b in bodies {
+        if i >= b.areas.len() { continue }
+        let br = b.areas[i].bridge
+        if br.is_empty() { continue }
+        area += br.area_mm2()
+        let span = longest_bridge_span(br, b.areas[i].bridge_angle)
+        max_span = std.f64.max(max_span, span)
+    }
+    (area, max_span)
+}
+
+/// Clips parallel rays along `angle_deg` across each bridge island and returns the longest span in mm.
+priv fn longest_bridge_span(bridge: geom.Polys, angle_deg: f64) -> f64 {
+    let (sine, cosine) = std.f64.sin_cos(angle_deg * 0.017453292519943295)
+    let best = 0.0
+    for island in geom.islands(bridge) {
+        let b = geom.bounds(island)
+        if b.is_empty() { continue }
+        let (cx, cy) = (((b.min.x + b.max.x) / 2).to_f64(), ((b.min.y + b.max.y) / 2).to_f64())
+        let half = geom.dist(b.min, b.max) / 2.0 + 1000.0
+        let step = std.f64.max(half / 20.0, 200.0)
+        let strips = geom.Strips.new(island)
+        let parts: Vec<geom.Line> = []
+        let off = -half + step / 2.0
+        while off < half {
+            let (x, y) = (cx - sine * off, cy + cosine * off)
+            let a = geom.pt((x - cosine * half).round().to_i64(), (y - sine * half).round().to_i64())
+            let c = geom.pt((x + cosine * half).round().to_i64(), (y + sine * half).round().to_i64())
+            strips.clip(geom.Line { pts: [a, c] }, mut parts)
+            off += step
+        }
+        if parts.is_empty() {
+            let a = geom.pt((cx - cosine * half).round().to_i64(), (cy - sine * half).round().to_i64())
+            let c = geom.pt((cx + cosine * half).round().to_i64(), (cy + sine * half).round().to_i64())
+            strips.clip(geom.Line { pts: [a, c] }, mut parts)
+        }
+        if !parts.is_empty() {
+            for l in parts {
+                best = std.f64.max(best, l.length() / 1000.0)
+            }
+        } else {
+            let (lo, hi) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+            for l in island.loops {
+                for p in l.pts {
+                    let proj = p.x.to_f64() * cosine + p.y.to_f64() * sine
+                    lo = std.f64.min(lo, proj)
+                    hi = std.f64.max(hi, proj)
+                }
+            }
+            if hi > lo { best = std.f64.max(best, (hi - lo) / 1000.0) }
+        }
+    }
+    best
+}
+
+/// Computes dropped thin-wall / unprinted outline area (mm²) across all bodies on layer `i`.
+priv fn layer_dropped_area(bodies: [Body], i: u64) -> f64 {
+    let dropped = 0.0
+    for b in bodies {
+        if i >= b.outlines.len() || i >= b.walls.len() || b.s.wall_loops == 0 { continue }
+        let outline = b.outlines[i]
+        if outline.is_empty() { continue }
+        let w = b.walls[i]
+        let near_um = std.num.max(conf.um(b.s.outer_wall_line_width), conf.um(b.s.nozzle_diameter)).to_f64()
+        let half_min = std.num.max(conf.um(b.s.min_feature_size), conf.um(b.s.nozzle_diameter) / 4)
+        for island in geom.islands(outline) {
+            let area = island.area_mm2()
+            let covered = has_wall_in_or_near(island, w.paths, near_um)
+            if !covered && geom.intersect(island, w.inner).is_empty() {
+                if area >= 0.05 { dropped += area }
+                continue
+            }
+            if half_min <= 0 { continue }
+            let narrow = geom.diff(island, geom.opened(island, half_min, geom.MITER))
+            if narrow.is_empty() { continue }
+            for n_isl in geom.islands(narrow) {
+                let n_area = n_isl.area_mm2()
+                if n_area < 0.05 { continue }
+                if !all_vertices_near_wall(n_isl, w.paths, near_um) {
+                    dropped += n_area
+                }
+            }
+        }
+    }
+    dropped
+}
+
+/// Whether any wall path vertex lies inside `island` or within `near_um` of its boundary.
+priv fn has_wall_in_or_near(island: geom.Polys, paths: [path.Path], near_um: f64) -> bool {
+    if paths.is_empty() { return false }
+    let box = geom.bounds(island)
+    let pad = near_um.ceil().to_i64()
+    let strips = geom.Strips.new(island)
+    for p in paths {
+        for q in p.pts {
+            if q.x < box.min.x - pad || q.x > box.max.x + pad || q.y < box.min.y - pad || q.y > box.max.y + pad {
+                continue
+            }
+            if strips.contains(q) || dist_to_polys(island, q) <= near_um { return true }
+        }
+    }
+    false
+}
+
+/// Whether every vertex of `island`'s outer loops lies within `near_um` of some wall path segment.
+priv fn all_vertices_near_wall(island: geom.Polys, paths: [path.Path], near_um: f64) -> bool {
+    if paths.is_empty() { return false }
+    let pad = near_um.ceil().to_i64()
+    let b = geom.bounds(island)
+    let nearby: Vec<u64> = []
+    for pi in 0..paths.len() {
+        let pb = path_box(paths[pi])
+        if pb.is_empty() { continue }
+        if pb.max.x + pad >= b.min.x && pb.min.x - pad <= b.max.x && pb.max.y + pad >= b.min.y && pb.min.y - pad <= b.max.y {
+            nearby.push(pi)
+        }
+    }
+    if nearby.is_empty() { return false }
+    for l in island.loops {
+        if l.area2() <= 0 { continue }
+        for v in l.pts {
+            if !vertex_near_paths(v, paths, nearby, near_um) { return false }
+        }
+    }
+    true
+}
+
+/// Bounding box of a path's vertices.
+priv fn path_box(p: path.Path) -> geom.Box {
+    let b = geom.Box.none()
+    for q in p.pts { b = b.with(q) }
+    b
+}
+
+/// Whether `v` is within `near_um` of any segment in the selected paths.
+priv fn vertex_near_paths(v: geom.Pt, paths: [path.Path], nearby: [u64], near_um: f64) -> bool {
+    for pi in nearby {
+        let p = paths[pi]
+        let n = p.pts.len()
+        if n == 0 { continue }
+        if n == 1 {
+            if geom.dist(v, p.pts[0]) <= near_um { return true }
+            continue
+        }
+        let start = if p.closed { p.pts[n - 1] } else { p.pts[0] }
+        let first: u64 = if p.closed { 0 } else { 1 }
+        let a = start
+        for j in first..n {
+            let b = p.pts[j]
+            if geom.dist_to(a, b, v) <= near_um { return true }
+            a = b
+        }
+    }
+    false
+}
+
+/// Minimum Euclidean distance from `q` to any boundary segment of `p`.
+priv fn dist_to_polys(p: geom.Polys, q: geom.Pt) -> f64 {
+    let best = std.f64.INFINITY
+    for l in p.loops {
+        let n = l.pts.len()
+        if n == 0 { continue }
+        let a = l.pts[n - 1]
+        for b in l.pts {
+            best = std.f64.min(best, geom.dist_to(a, b, q))
+            a = b
+        }
+    }
+    best
+}
+
+/// Appends bed-fit and mesh-repair recommendations computed from per-object diagnostics.
+priv fn add_mesh_recommendations(
+    mut out: Vec<engine.Recommendation>,
+    fits_bed: bool,
+    fit_reason: str,
+    objects: [engine.ObjectCheck],
+) {
+    if !fits_bed {
+        out.push(engine.Recommendation {
+            issue: "bed_fit",
+            severity: "error",
+            message: "Model does not fit the build volume: $fit_reason.",
+            suggested_settings: [],
+        })
+    }
+    let repaired_names: Vec<str> = []
+    let open_edges: u64 = 0
+    for o in objects {
+        if o.repaired {
+            repaired_names.push(o.name.clone())
+            open_edges += o.open_edges
+        }
+    }
+    if !repaired_names.is_empty() {
+        let names = std.text.join(repaired_names, ", ")
+        let message = if open_edges > 0 {
+            "Mesh had open edges and was automatically repaired ($names). Inspect sliced layers before printing."
+        } else {
+            "Mesh had inverted winding or degenerate triangles and was auto-repaired ($names). Inspect layers before printing."
+        }
+        out.push(engine.Recommendation {
+            issue: "mesh_open_edges",
+            severity: "warning",
+            message,
+            suggested_settings: [],
+        })
+    }
+}
+
+/// Builds the deterministic list of actionable printability recommendations.
+priv fn make_recommendations(
+    fits_bed: bool,
+    fit_reason: str,
+    objects: [engine.ObjectCheck],
+    floating_island_count: u64,
+    overhang_area_mm2: f64,
+    steepest_overhang_deg: f64,
+    brim_recommended: bool,
+    bed_contact_area_mm2: f64,
+    height_mm: f64,
+    max_bridge_span_mm: f64,
+    thin_wall_layers: u64,
+    dropped_area_mm2: f64,
+    s: conf.Settings,
+) -> Vec<engine.Recommendation> {
+    let out: Vec<engine.Recommendation> = []
+    add_mesh_recommendations(mut out, fits_bed, fit_reason, objects)
+    if floating_island_count > 0 && !s.enable_support {
+        out.push(engine.Recommendation {
+            issue: "floating_islands",
+            severity: "error",
+            message: "Found $floating_island_count floating island(s) starting in mid-air without support.",
+            suggested_settings: [("enable_support", .Bool(true))],
+        })
+    }
+    if overhang_area_mm2 > 2.0 && !s.enable_support {
+        out.push(engine.Recommendation {
+            issue: "overhangs",
+            severity: "warning",
+            message: "Detected ${fmt1(overhang_area_mm2)} mm² of overhang (steepest ${fmt1(steepest_overhang_deg)}°) without supports enabled.",
+            suggested_settings: [("enable_support", .Bool(true)), ("support_type", .Text("tree(auto)"))],
+        })
+    }
+    if brim_recommended && s.brim_type is .None && s.raft_layers == 0 {
+        out.push(engine.Recommendation {
+            issue: "low_bed_adhesion",
+            severity: "warning",
+            message: "Low bed contact (${fmt1(bed_contact_area_mm2)} mm²) for a ${fmt1(height_mm)} mm tall print. Add a brim to improve adhesion.",
+            suggested_settings: [("brim_type", .Text("outer_only")), ("brim_width", .Num(5.0))],
+        })
+    }
+    if max_bridge_span_mm > 15.0 {
+        let suggested: Vec<(str, engine.SettingValue)> = if !s.enable_support {
+            [("enable_support", .Bool(true))]
+        } else {
+            [("bridge_speed", .Num(25.0))]
+        }
+        out.push(engine.Recommendation {
+            issue: "long_bridges",
+            severity: "warning",
+            message: "Longest bridge spans ${fmt1(max_bridge_span_mm)} mm, which may sag without support or slower bridge speed.",
+            suggested_settings: suggested,
+        })
+    }
+    if thin_wall_layers > 0 && dropped_area_mm2 > 0.1 {
+        let suggested: Vec<(str, engine.SettingValue)> = if s.wall_generator is .Classic {
+            [("wall_generator", .Text("arachne"))]
+        } else if !s.detect_thin_wall {
+            [("detect_thin_wall", .Bool(true))]
+        } else {
+            []
+        }
+        out.push(engine.Recommendation {
+            issue: "thin_walls",
+            severity: "warning",
+            message: "Thin features totaling ${fmt1(dropped_area_mm2)} mm² across $thin_wall_layers layer(s) may be dropped.",
+            suggested_settings: suggested,
+        })
+    }
+    out
+}
+
+/// Formats a floating-point number with one decimal place.
+priv fn fmt1(v: f64) -> str {
+    if !v.is_finite() { return "0.0" }
+    let scaled = v.abs() * 10.0
+    if !scaled.is_finite() || scaled > 9.0e17 { scaled = 9.0e17 }
+    let tenths = scaled.round().to_i64()
+    let sign = if v < 0.0 && tenths > 0 { "-" } else { "" }
+    "${sign}${tenths / 10}.${tenths % 10}"
+}

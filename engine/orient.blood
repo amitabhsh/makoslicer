@@ -1,0 +1,679 @@
+/// Automatic build-plate orientation evaluation and ranking.
+namespace engine
+
+/// Optimization objective for orientation ranking.
+@derive(Copy, std.Eq, std.Show)
+pub enum engine.OrientGoal { Balanced, MinSupports, MaxAdhesion, MinHeight, Fastest }
+
+/// Ranked evaluation of one candidate orientation.
+pub struct engine.OrientResult {
+    pub rank: u64
+    pub rotate: [f64; 3]
+    pub label: str
+    pub fits_bed: bool
+    pub bed_contact_area_mm2: f64
+    pub overhang_area_mm2: f64
+    pub height_mm: f64
+    pub stability_ratio: f64
+    pub score: f64
+    pub sliced: bool
+    pub print_seconds: f64
+    pub filament_g: f64
+    pub support_g: f64
+    pub layers: u64
+    pub warnings: Vec<str>
+}
+
+/// Area-weighted cluster of similar triangle face normals.
+@derive(Copy)
+priv struct OrientCluster {
+    key: u64
+    sx: f64
+    sy: f64
+    sz: f64
+    area: f64
+}
+
+/// Candidate input passed to parallel geometry evaluation.
+priv struct OrientJob {
+    idx: u64
+    rotate: [f64; 3]
+    label: str
+}
+
+/// Intermediate metrics for one evaluated candidate orientation.
+priv struct OrientEval {
+    idx: u64
+    rotate: [f64; 3]
+    label: str
+    fits_bed: bool
+    bed_contact_area_mm2: f64
+    overhang_area_mm2: f64
+    height_mm: f64
+    stability_ratio: f64
+    score: f64
+    sliced: bool
+    slice_failed: bool = false
+    print_seconds: f64
+    filament_g: f64
+    support_g: f64
+    layers: u64
+    warnings: Vec<str>
+}
+
+/// Radians-to-degrees conversion factor.
+priv const ORIENT_RAD_TO_DEG: f64 = 57.29577951308232
+
+/// Cosine of 5 degrees, used to merge and deduplicate similar normals.
+priv const ORIENT_COS_5_DEG: f64 = 0.996
+
+/// Parses a goal name (`balanced`, `min_supports`, `max_adhesion`, `min_height`, `fastest`).
+pub fn engine.orient_goal(name: str) -> Option<engine.OrientGoal> {
+    let key = std.text.ascii_lower_str(name.trim())
+    match key {
+        "balanced" => .Some(.Balanced),
+        "min_supports" => .Some(.MinSupports),
+        "max_adhesion" => .Some(.MaxAdhesion),
+        "min_height" => .Some(.MinHeight),
+        "fastest" => .Some(.Fastest),
+        _ => .None,
+    }
+}
+
+/// Canonical lowercase name of a goal.
+pub fn engine.OrientGoal.name(g: engine.OrientGoal) -> str {
+    match g {
+        .Balanced => "balanced",
+        .MinSupports => "min_supports",
+        .MaxAdhesion => "max_adhesion",
+        .MinHeight => "min_height",
+        .Fastest => "fastest",
+    }
+}
+
+/// Rounds an angle in degrees to 0.1 degree precision and normalizes -0.0 and -180.0.
+priv fn orient_round_deg(deg: f64) -> f64 {
+    if !deg.is_finite() { return 0.0 }
+    let r = (deg * 10.0).round() / 10.0
+    if r == 0.0 { return 0.0 }
+    if r == -180.0 { return 180.0 }
+    r
+}
+
+/// Computes Euler angles `[rx, ry, 0.0]` so `rotate_x(rx).rotate_y(ry)` maps unit `(nx, ny, nz)` to `(0, 0, -1)`.
+priv fn orient_normal_to_rot(nx: f64, ny: f64, nz: f64) -> [f64; 3] {
+    let r_yz = std.f64.sqrt(ny * ny + nz * nz)
+    let rx = if r_yz > 1.0e-9 { std.f64.atan2(-ny, -nz) * ORIENT_RAD_TO_DEG } else { 0.0 }
+    let ry = std.f64.atan2(nx, r_yz) * ORIENT_RAD_TO_DEG
+    [orient_round_deg(rx), orient_round_deg(ry), 0.0]
+}
+
+/// Builds the rotation transform matching `app/main.blood` `transform_from`.
+priv fn orient_transform(rot: [f64; 3]) -> model.Transform {
+    model.Transform.identity().rotate_x(rot[0]).rotate_y(rot[1]).rotate_z(rot[2])
+}
+
+/// Returns the pre-rotation unit vector mapped to `(0, 0, -1)` by `orient_transform(rot)`.
+priv fn orient_down_normal(rot: [f64; 3]) -> (f64, f64, f64) {
+    let t = orient_transform(rot)
+    let dx = -t.m[8]
+    let dy = -t.m[9]
+    let dz = -t.m[10]
+    let len = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if len <= 1.0e-12 { return (0.0, 0.0, -1.0) }
+    (dx / len, dy / len, dz / len)
+}
+
+/// Computes unit normal and area in mm² of a triangle; returns area 0.0 for degenerate triangles.
+priv fn orient_tri_normal_area(a: model.V3, b: model.V3, c: model.V3) -> (f64, f64, f64, f64) {
+    let ux = (b.x - a.x).to_f64()
+    let uy = (b.y - a.y).to_f64()
+    let uz = (b.z - a.z).to_f64()
+    let vx = (c.x - a.x).to_f64()
+    let vy = (c.y - a.y).to_f64()
+    let vz = (c.z - a.z).to_f64()
+    let cx = uy * vz - uz * vy
+    let cy = uz * vx - ux * vz
+    let cz = ux * vy - uy * vx
+    let len = std.f64.sqrt(cx * cx + cy * cy + cz * cz)
+    let area = 0.5 * len
+    if !area.is_finite() || area < 1.0e-6 || len <= 1.0e-12 { return (0.0, 0.0, 0.0, 0.0) }
+    (cx / len, cy / len, cz / len, area)
+}
+
+/// Quantizes a unit normal onto an integer grid packed into a sortable `u64` key.
+priv fn orient_quant_key(nx: f64, ny: f64, nz: f64) -> u64 {
+    let qx = std.num.clamp((nx * 32.0).round().to_i64(), -32, 32) + 64
+    let qy = std.num.clamp((ny * 32.0).round().to_i64(), -32, 32) + 64
+    let qz = std.num.clamp((nz * 32.0).round().to_i64(), -32, 32) + 64
+    (qx.to_u64() << 16) | (qy.to_u64() << 8) | qz.to_u64()
+}
+
+/// Compares two floats descending without trusting NaN ordering.
+priv fn orient_cmp_desc(a: f64, b: f64) -> std.Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+/// Compares two floats ascending without trusting NaN ordering.
+priv fn orient_cmp_asc(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Extracts distinct planar face normal clusters sorted by total area descending.
+priv fn orient_clusters(scene: model.Scene) -> Vec<OrientCluster> {
+    let buckets: Map<u64, OrientCluster> = Map.new()
+    for o in scene.objects {
+        let verts = o.mesh.verts.view_of()
+        let n_verts = verts.len()
+        for t in o.mesh.tris {
+            let ia = t.a.to_u64()
+            let ib = t.b.to_u64()
+            let ic = t.c.to_u64()
+            if ia >= n_verts || ib >= n_verts || ic >= n_verts { continue }
+            let (nx, ny, nz, area) = orient_tri_normal_area(verts[ia], verts[ib], verts[ic])
+            if area <= 0.0 { continue }
+            let key = orient_quant_key(nx, ny, nz)
+            if buckets.get_view(key) is .Some(existing) {
+                buckets.insert(key, OrientCluster {
+                    key,
+                    sx: existing.sx + nx * area,
+                    sy: existing.sy + ny * area,
+                    sz: existing.sz + nz * area,
+                    area: existing.area + area,
+                })
+            } else {
+                buckets.insert(key, OrientCluster {
+                    key,
+                    sx: nx * area,
+                    sy: ny * area,
+                    sz: nz * area,
+                    area,
+                })
+            }
+        }
+    }
+    let raw: Vec<OrientCluster> = []
+    buckets.for_each { _, c => raw.push(c) }
+    raw.sort_by { a, b =>
+        let by_area = orient_cmp_desc(a.area, b.area)
+        if by_area is .Equal { a.key.cmp(b.key) } else { by_area }
+    }
+    let merged: Vec<OrientCluster> = []
+    for c in raw {
+        let clen = std.f64.sqrt(c.sx * c.sx + c.sy * c.sy + c.sz * c.sz)
+        if clen <= 1.0e-12 { continue }
+        let (cx, cy, cz) = (c.sx / clen, c.sy / clen, c.sz / clen)
+        let hit: Option<u64> = .None
+        for i in 0..merged.len() {
+            let m = merged[i]
+            let mlen = std.f64.sqrt(m.sx * m.sx + m.sy * m.sy + m.sz * m.sz)
+            if mlen <= 1.0e-12 { continue }
+            let dot = (m.sx * cx + m.sy * cy + m.sz * cz) / mlen
+            if dot > ORIENT_COS_5_DEG {
+                hit = .Some(i)
+                break
+            }
+        }
+        if hit is .Some(i) {
+            let m = merged[i]
+            merged[i] = OrientCluster {
+                key: m.key,
+                sx: m.sx + c.sx,
+                sy: m.sy + c.sy,
+                sz: m.sz + c.sz,
+                area: m.area + c.area,
+            }
+        } else {
+            merged.push(c)
+        }
+    }
+    merged.sort_by { a, b =>
+        let by_area = orient_cmp_desc(a.area, b.area)
+        if by_area is .Equal { a.key.cmp(b.key) } else { by_area }
+    }
+    merged
+}
+
+/// Returns true when any normal in `downs` is within ~5 degrees of `d`.
+priv fn orient_has_down(downs: [(f64, f64, f64)], d: (f64, f64, f64)) -> bool {
+    for e in downs {
+        if e.0 * d.0 + e.1 * d.1 + e.2 * d.2 > ORIENT_COS_5_DEG { return true }
+    }
+    false
+}
+
+/// Generates deterministic candidate orientations for `scene`: the 6 axis-aligned orientations
+/// plus up to 6 distinct largest planar face orientations aligned to -Z.
+pub fn engine.orient_candidates(scene: model.Scene) -> Vec<([f64; 3], str)> {
+    let out: Vec<([f64; 3], str)> = [
+        ([0.0, 0.0, 0.0], "as-is (+Z up)"),
+        ([180.0, 0.0, 0.0], "upside down (-Z up)"),
+        ([90.0, 0.0, 0.0], "rotate X +90"),
+        ([-90.0, 0.0, 0.0], "rotate X -90"),
+        ([0.0, 90.0, 0.0], "rotate Y +90"),
+        ([0.0, -90.0, 0.0], "rotate Y -90"),
+    ]
+    let downs: Vec<(f64, f64, f64)> = []
+    for c in out { downs.push(orient_down_normal(c.0)) }
+    let clusters = orient_clusters(scene)
+    let added: u64 = 0
+    for cl in clusters {
+        if added >= 6 { break }
+        let len = std.f64.sqrt(cl.sx * cl.sx + cl.sy * cl.sy + cl.sz * cl.sz)
+        if len <= 1.0e-12 { continue }
+        let rot = orient_normal_to_rot(cl.sx / len, cl.sy / len, cl.sz / len)
+        let down = orient_down_normal(rot)
+        if orient_has_down(downs, down) { continue }
+        added += 1
+        downs.push(down)
+        out.push((rot, "face $added"))
+    }
+    out
+}
+
+/// Returns a rotated, dropped-to-plate copy of `scene`, its max Z height in mm, and whether it fits the bed.
+priv fn orient_rotated_scene(scene: model.Scene, rot: [f64; 3], s: conf.Settings) -> (model.Scene, f64, bool) {
+    let t = orient_transform(rot)
+    let objects: Vec<model.Object> = Vec.with_capacity(scene.objects.len())
+    let height_mm = 0.0
+    let any_verts = false
+    for o in scene.objects {
+        let mesh = o.mesh.transformed(t)
+        if !mesh.verts.is_empty() {
+            any_verts = true
+            model.drop_to_plate(mut mesh)
+            let z_max = mesh.bounds().max.z.to_f64()
+            if z_max > height_mm { height_mm = z_max }
+        }
+        let own: Vec<(str, str)> = [(kv.0.clone(), kv.1.clone()) for kv in o.settings]
+        objects.push(model.Object { name: o.name.clone(), mesh: move mesh, tool: o.tool, settings: move own })
+    }
+    let rotated = model.Scene { objects: move objects }
+    let arranged = any_verts && model.arrange(mut rotated, s.bed_size_x, s.bed_size_y, 5.0)
+    let fits = arranged && height_mm > 0.0 && height_mm <= s.printable_height + 0.01
+    (move rotated, height_mm, fits)
+}
+
+/// Computes total downward-facing overhang triangle area above the first layer midpoint.
+priv fn orient_overhang_area(scene: model.Scene, first_layer_mm: f64, limit_nz: f64) -> f64 {
+    let z_cut = first_layer_mm * 0.5
+    let total = 0.0
+    for o in scene.objects {
+        let verts = o.mesh.verts.view_of()
+        let n_verts = verts.len()
+        for t in o.mesh.tris {
+            let ia = t.a.to_u64()
+            let ib = t.b.to_u64()
+            let ic = t.c.to_u64()
+            if ia >= n_verts || ib >= n_verts || ic >= n_verts { continue }
+            let a = verts[ia]
+            let b = verts[ib]
+            let c = verts[ic]
+            let top_z = std.f64.max(std.f64.max(a.z.to_f64(), b.z.to_f64()), c.z.to_f64())
+            if top_z <= z_cut { continue }
+            let (_, _, nz, area) = orient_tri_normal_area(a, b, c)
+            if area > 0.0 && nz < limit_nz { total += area }
+        }
+    }
+    total
+}
+
+/// Computes exact layer-0 bed contact area in mm² and minimum XY footprint span in mm.
+priv fn orient_footprint_metrics(scene: model.Scene, first_h: i64, s: conf.Settings) -> (f64, f64) needs { std.tasks.Tasks } {
+    let first_slab = path.Slab { bottom: 0, top: first_h }
+    let slabs: Vec<path.Slab> = [first_slab]
+    let parts: Vec<geom.Polys> = []
+    for o in scene.objects {
+        if o.mesh.tris.is_empty() || o.mesh.verts.is_empty() { continue }
+        let layers = cut.slice(o.mesh, slabs, s)
+        if !layers.is_empty() && !layers[0].is_empty() { parts.push(layers[0].clone()) }
+    }
+    if parts.is_empty() { return (0.0, 0.0) }
+    let plate0 = if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        let loops: Vec<geom.Loop> = []
+        for p in parts {
+            for l in p.loops { loops.push(l.clone()) }
+        }
+        geom.combine(loops, [], .Union)
+    }
+    let area = std.f64.max(plate0.area_mm2(), 0.0)
+    let bb = geom.bounds(plate0)
+    let min_span = if bb.is_empty() {
+        0.0
+    } else {
+        std.f64.min((bb.max.x - bb.min.x).to_f64() / 1000.0, (bb.max.y - bb.min.y).to_f64() / 1000.0)
+    }
+    (area, min_span)
+}
+
+/// Returns the first-layer height in micrometres clamped to a safe positive range.
+priv fn orient_first_layer_um(s: conf.Settings) -> i64 {
+    if s.initial_layer_print_height.is_finite() && s.initial_layer_print_height > 0.0 {
+        std.num.clamp(conf.um(s.initial_layer_print_height), 10, 5000)
+    } else {
+        200
+    }
+}
+
+/// Returns the overhang threshold as a downward Z normal cutoff.
+priv fn orient_limit_nz(s: conf.Settings) -> f64 {
+    let raw = if s.support_threshold_angle.is_finite() { s.support_threshold_angle } else { 30.0 }
+    let deg = std.f64.clamp(raw, 1.0, 90.0)
+    -std.f64.cos(deg * std.f64.PI / 180.0)
+}
+
+/// Evaluates rotation, height, bed fit, and overhang area for one candidate orientation.
+priv fn orient_eval_geom(scene: model.Scene, job: OrientJob, s: conf.Settings, first_h: i64, limit_nz: f64) -> OrientEval {
+    let (rotated, height_mm, fits_bed) = orient_rotated_scene(scene, job.rotate, s)
+    let overhang = orient_overhang_area(rotated, first_h.to_f64() / 1000.0, limit_nz)
+    OrientEval {
+        idx: job.idx,
+        rotate: job.rotate,
+        label: job.label.clone(),
+        fits_bed,
+        bed_contact_area_mm2: 0.0,
+        overhang_area_mm2: overhang,
+        height_mm,
+        stability_ratio: 0.0,
+        score: 0.0,
+        sliced: false,
+        slice_failed: false,
+        print_seconds: 0.0,
+        filament_g: 0.0,
+        support_g: 0.0,
+        layers: 0,
+        warnings: [],
+    }
+}
+
+/// Normalizes a lower-is-better metric into `[0.0, 1.0]`.
+priv fn orient_norm_low(v: f64, lo: f64, hi: f64) -> f64 {
+    if hi - lo <= 1.0e-9 { return 1.0 }
+    std.f64.clamp((hi - v) / (hi - lo), 0.0, 1.0)
+}
+
+/// Normalizes a higher-is-better metric into `[0.0, 1.0]`.
+priv fn orient_norm_high(v: f64, lo: f64, hi: f64) -> f64 {
+    if hi - lo <= 1.0e-9 { return 1.0 }
+    std.f64.clamp((v - lo) / (hi - lo), 0.0, 1.0)
+}
+
+/// Computes normalized geometric scores across all candidates for `goal`.
+priv fn orient_score_all(mut evals: Vec<OrientEval>, goal: engine.OrientGoal) {
+    if evals.is_empty() { return }
+    let (min_ov, max_ov) = (evals[0].overhang_area_mm2, evals[0].overhang_area_mm2)
+    let (min_ad, max_ad) = (evals[0].bed_contact_area_mm2, evals[0].bed_contact_area_mm2)
+    let (min_h, max_h) = (evals[0].height_mm, evals[0].height_mm)
+    let (min_st, max_st) = (evals[0].stability_ratio, evals[0].stability_ratio)
+    for e in evals {
+        min_ov = std.f64.min(min_ov, e.overhang_area_mm2)
+        max_ov = std.f64.max(max_ov, e.overhang_area_mm2)
+        min_ad = std.f64.min(min_ad, e.bed_contact_area_mm2)
+        max_ad = std.f64.max(max_ad, e.bed_contact_area_mm2)
+        min_h = std.f64.min(min_h, e.height_mm)
+        max_h = std.f64.max(max_h, e.height_mm)
+        min_st = std.f64.min(min_st, e.stability_ratio)
+        max_st = std.f64.max(max_st, e.stability_ratio)
+    }
+    for e in mut evals {
+        let low_ov = orient_norm_low(e.overhang_area_mm2, min_ov, max_ov)
+        let high_ad = orient_norm_high(e.bed_contact_area_mm2, min_ad, max_ad)
+        let low_h = orient_norm_low(e.height_mm, min_h, max_h)
+        let good_st = orient_norm_low(e.stability_ratio, min_st, max_st)
+        let raw = match goal {
+            .Balanced => 100.0 * (0.45 * low_ov + 0.25 * high_ad + 0.15 * low_h + 0.15 * good_st),
+            .MinSupports => 100.0 * (0.75 * low_ov + 0.15 * high_ad + 0.10 * good_st),
+            .MaxAdhesion => 100.0 * (0.65 * high_ad + 0.20 * good_st + 0.15 * low_ov),
+            .MinHeight => 100.0 * (0.70 * low_h + 0.20 * low_ov + 0.10 * high_ad),
+            .Fastest => 100.0 * (0.50 * low_h + 0.40 * low_ov + 0.10 * high_ad),
+        }
+        e.score = if e.fits_bed { raw } else { -1000.0 + raw * 0.01 }
+    }
+}
+
+/// Returns the filament assigned to `tool`, falling back to the last entry or defaults.
+priv fn orient_filament_for(s: conf.Settings, tool: u8) -> conf.Filament {
+    let n = s.filaments.len()
+    if n == 0 { return conf.Filament {} }
+    s.filaments[std.num.min(tool.to_u64(), n - 1)].clone()
+}
+
+/// Sums support and support-interface extrusion mass in grams from a sliced plan.
+priv fn orient_support_grams(plan: path.Plan, s: conf.Settings) -> f64 {
+    let total = 0.0
+    for layer in plan.layers {
+        let lh = layer.slab.height()
+        for p in layer.paths {
+            if !(p.role is .Support || p.role is .SupportInterface) { continue }
+            let h = if p.height > 0 { p.height } else { lh }
+            if h <= 0 { continue }
+            let w = if !p.widths.is_empty() {
+                let sum = 0.0
+                for wi in p.widths { sum += wi.to_f64() }
+                (sum / p.widths.len().to_f64()).round().to_i64()
+            } else {
+                p.width
+            }
+            if w <= 0 { continue }
+            let fil = orient_filament_for(s, p.tool)
+            let vol = path.section(w, h) * (p.length() / 1000.0) * p.flow * s.print_flow_ratio * fil.filament_flow_ratio
+            total += vol * fil.filament_density / 1000.0
+        }
+    }
+    total
+}
+
+/// Sanitizes a user-supplied Euler angle triple, replacing non-finite values with 0.0.
+priv fn orient_clean_rot(r: [f64; 3]) -> [f64; 3] {
+    [
+        if r[0].is_finite() { r[0] } else { 0.0 },
+        if r[1].is_finite() { r[1] } else { 0.0 },
+        if r[2].is_finite() { r[2] } else { 0.0 },
+    ]
+}
+
+/// Returns the sort tier for post-slice ordering:
+/// 0: sliced fit, 1: failed-slice fit, 2: unsliced fit, 3: non-fit.
+priv fn orient_tier(e: OrientEval) -> u64 {
+    if !e.fits_bed { return 3 }
+    if e.sliced { 0 } else if e.slice_failed { 1 } else { 2 }
+}
+
+/// Slices a candidate orientation and records print time, filament, support mass, and warnings.
+priv fn orient_slice_one(scene: model.Scene, mut e: OrientEval, s: conf.Settings) needs { std.tasks.Tasks } {
+    let (rotated, _, fits) = orient_rotated_scene(scene, e.rotate, s)
+    if !fits { return }
+    let slice_s = s.clone()
+    if e.overhang_area_mm2 > 2.0 && !slice_s.enable_support { slice_s.enable_support = true }
+    let session = engine.Session.new(move rotated)
+    let made = session.slice(slice_s, false) catch {
+        engine.Refused { why } => {
+            e.slice_failed = true
+            e.warnings.push(why)
+            return
+        }
+    }
+    let total_g = 0.0
+    for g in made.out.stats.filament_g { total_g += g }
+    e.sliced = true
+    e.print_seconds = made.out.stats.seconds
+    e.filament_g = total_g
+    e.support_g = orient_support_grams(made.plan, slice_s)
+    e.layers = made.out.stats.layers
+    e.warnings = move made.warnings
+}
+
+/// Re-ranks candidates using measured slice results and enforces tier ordering and monotonic scores.
+priv fn orient_rerank_sliced(mut evals: Vec<OrientEval>, goal: engine.OrientGoal) {
+    let by_fastest = false
+    let by_min_sup = false
+    if goal is .Fastest {
+        let min_t = 0.0
+        let max_t = 0.0
+        let found = false
+        for e in evals {
+            if !e.fits_bed || !e.sliced { continue }
+            if !found {
+                min_t = e.print_seconds
+                max_t = e.print_seconds
+                found = true
+            } else {
+                min_t = std.f64.min(min_t, e.print_seconds)
+                max_t = std.f64.max(max_t, e.print_seconds)
+            }
+        }
+        if found {
+            by_fastest = true
+            for e in mut evals {
+                if e.fits_bed && e.sliced {
+                    e.score = 100.0 * orient_norm_low(e.print_seconds, min_t, max_t)
+                }
+            }
+        }
+    } else if goal is .MinSupports {
+        let min_g = 0.0
+        let max_g = 0.0
+        let found = false
+        for e in evals {
+            if !e.fits_bed || !e.sliced { continue }
+            if !found {
+                min_g = e.support_g
+                max_g = e.support_g
+                found = true
+            } else {
+                min_g = std.f64.min(min_g, e.support_g)
+                max_g = std.f64.max(max_g, e.support_g)
+            }
+        }
+        if found && max_g - min_g > 1.0e-6 {
+            by_min_sup = true
+            for e in mut evals {
+                if e.fits_bed && e.sliced {
+                    let low_sg = orient_norm_low(e.support_g, min_g, max_g)
+                    e.score = 100.0 * (0.70 * low_sg + 0.30 * (e.score / 100.0))
+                }
+            }
+        }
+    }
+    evals.sort_by { a, b =>
+        let ta = orient_tier(a)
+        let tb = orient_tier(b)
+        if ta != tb { return ta.cmp(tb) }
+        if ta == 0 && by_fastest {
+            let by_t = orient_cmp_asc(a.print_seconds, b.print_seconds)
+            if !(by_t is .Equal) { return by_t }
+        }
+        let by_s = orient_cmp_desc(a.score, b.score)
+        if !(by_s is .Equal) { return by_s }
+        if ta == 0 && by_min_sup {
+            let by_g = orient_cmp_asc(a.support_g, b.support_g)
+            if !(by_g is .Equal) { return by_g }
+        }
+        a.idx.cmp(b.idx)
+    }
+    let has_prev = false
+    let prev_tier: u64 = 0
+    let prev_score = 0.0
+    let cap = std.f64.INFINITY
+    for e in mut evals {
+        let t = orient_tier(e)
+        if t >= 3 { break }
+        if has_prev && t > prev_tier {
+            cap = std.f64.min(cap, std.f64.max(prev_score - 0.01, 0.0))
+        }
+        if e.score > cap { e.score = cap }
+        has_prev = true
+        prev_tier = t
+        prev_score = e.score
+    }
+}
+
+/// Evaluates and ranks candidate orientations for `scene` under `s`.
+/// When `custom_candidates` is non-empty, evaluates those instead of auto-generated ones.
+/// When `evaluate_slice` is true, slices the top `min(top_n, 4)` fitting candidates for exact
+/// print time, filament, support mass, layer count and warnings.
+pub fn engine.find_orientation(
+    scene: model.Scene,
+    s: conf.Settings,
+    goal: engine.OrientGoal,
+    top_n: u64,
+    custom_candidates: [[f64; 3]],
+    evaluate_slice: bool,
+) -> Vec<engine.OrientResult> needs { std.tasks.Tasks } {
+    if scene.objects.is_empty() { return [] }
+    let has_tris = false
+    for o in scene.objects { if !o.mesh.tris.is_empty() && !o.mesh.verts.is_empty() { has_tris = true } }
+    if !has_tris { return [] }
+    let want = std.num.clamp(top_n, 1, 12)
+    let jobs: Vec<OrientJob> = []
+    if !custom_candidates.is_empty() {
+        for i in 0..custom_candidates.len() {
+            jobs.push(OrientJob { idx: i, rotate: orient_clean_rot(custom_candidates[i]), label: "custom ${i + 1}" })
+        }
+    } else {
+        let auto = engine.orient_candidates(scene)
+        for i in 0..auto.len() {
+            jobs.push(OrientJob { idx: i, rotate: auto[i].0, label: auto[i].1.clone() })
+        }
+    }
+    let first_h = orient_first_layer_um(s)
+    let limit_nz = orient_limit_nz(s)
+    let evals = std.tasks.par_map_dynamic(jobs, 1, { job => orient_eval_geom(scene, job, s, first_h, limit_nz) })
+    for i in 0..evals.len() {
+        let (rotated, _, _) = orient_rotated_scene(scene, evals[i].rotate, s)
+        let (area, min_span) = orient_footprint_metrics(rotated, first_h, s)
+        evals[i].bed_contact_area_mm2 = area
+        evals[i].stability_ratio = if min_span > 0.001 {
+            evals[i].height_mm / min_span
+        } else if evals[i].height_mm > 0.0 {
+            999.0
+        } else {
+            0.0
+        }
+    }
+    orient_score_all(mut evals, goal)
+    evals.sort_by { a, b =>
+        let by_score = orient_cmp_desc(a.score, b.score)
+        if by_score is .Equal { a.idx.cmp(b.idx) } else { by_score }
+    }
+    if evaluate_slice {
+        let max_slice = if goal is .Fastest {
+            std.num.min(std.num.max(want, 4), 6)
+        } else {
+            std.num.min(want, 4)
+        }
+        let sliced_count: u64 = 0
+        for i in 0..evals.len() {
+            if sliced_count >= max_slice { break }
+            if !evals[i].fits_bed { continue }
+            orient_slice_one(scene, mut evals[i], s)
+            sliced_count += 1
+        }
+        orient_rerank_sliced(mut evals, goal)
+    }
+    let limit = std.num.min(want, evals.len())
+    let out: Vec<engine.OrientResult> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        let e = evals[i]
+        out.push(engine.OrientResult {
+            rank: i + 1,
+            rotate: e.rotate,
+            label: e.label.clone(),
+            fits_bed: e.fits_bed,
+            bed_contact_area_mm2: e.bed_contact_area_mm2,
+            overhang_area_mm2: e.overhang_area_mm2,
+            height_mm: e.height_mm,
+            stability_ratio: e.stability_ratio,
+            score: e.score,
+            sliced: e.sliced,
+            print_seconds: e.print_seconds,
+            filament_g: e.filament_g,
+            support_g: e.support_g,
+            layers: e.layers,
+            warnings: [w.clone() for w in e.warnings],
+        })
+    }
+    out
+}
