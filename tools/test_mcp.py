@@ -1,5 +1,5 @@
 """Tests `makoslicer mcp` from the outside: python3 tools/test_mcp.py ./makoslicer MODEL.stl"""
-import json, os, pathlib, shutil, subprocess, sys, tempfile
+import base64, binascii, json, os, pathlib, shutil, struct, subprocess, sys, tempfile, zlib
 
 mako, model = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 failed = 0
@@ -34,12 +34,115 @@ class Server:
         assert r["id"] == self.n, r
         return r
 
-    def tool(self, name, **args):
+    def tool_raw(self, name, **args):
         r = self.ask("tools/call", {"name": name, "arguments": args})["result"]
+        if not r.get("isError"):
+            assert json.loads(r["content"][0]["text"]) == r["structuredContent"]
+        return r
+
+    def tool(self, name, **args):
+        r = self.tool_raw(name, **args)
         if r.get("isError"):
             return None, r["content"][0]["text"]
-        assert json.loads(r["content"][0]["text"]) == r["structuredContent"]
         return r["structuredContent"], ""
+
+
+def write_boxes_stl(path, boxes):
+    """Write an axis-aligned multi-box binary STL with outward triangle winding."""
+    tris = []
+    for x0, y0, z0, x1, y1, z1 in boxes:
+        v = [
+            (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+            (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+        ]
+        faces = [
+            ((0, 0, -1), (0, 2, 1)), ((0, 0, -1), (0, 3, 2)),
+            ((0, 0, 1), (4, 5, 6)), ((0, 0, 1), (4, 6, 7)),
+            ((0, -1, 0), (0, 1, 5)), ((0, -1, 0), (0, 5, 4)),
+            ((0, 1, 0), (3, 7, 6)), ((0, 1, 0), (3, 6, 2)),
+            ((-1, 0, 0), (0, 4, 7)), ((-1, 0, 0), (0, 7, 3)),
+            ((1, 0, 0), (1, 2, 6)), ((1, 0, 0), (1, 6, 5)),
+        ]
+        for n, (a, b, c) in faces:
+            tris.append((n, v[a], v[b], v[c]))
+    with open(path, "wb") as fh:
+        fh.write(b"MakoSlicer test STL".ljust(80, b"\x00"))
+        fh.write(struct.pack("<I", len(tris)))
+        for n, va, vb, vc in tris:
+            fh.write(struct.pack("<12fH", *n, *va, *vb, *vc, 0))
+
+
+def validate_png(raw, exp_w=None, exp_h=None):
+    """Pure-Python PNG validator verifying signature, chunk CRC32s, IHDR, IDAT zlib, and pixel variance."""
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False, "bad PNG signature"
+    pos = 8
+    chunks = []
+    idat = bytearray()
+    ihdr = None
+    while pos < len(raw):
+        if pos + 8 > len(raw):
+            return False, "truncated chunk header"
+        length, ctype = struct.unpack(">I4s", raw[pos:pos + 8])
+        pos += 8
+        if pos + length + 4 > len(raw):
+            return False, "truncated chunk body"
+        cdata = raw[pos:pos + length]
+        pos += length
+        crc_got, = struct.unpack(">I", raw[pos:pos + 4])
+        pos += 4
+        crc_exp = binascii.crc32(ctype + cdata) & 0xFFFFFFFF
+        if crc_got != crc_exp:
+            return False, f"CRC mismatch on {ctype!r}: {crc_got:#x} != {crc_exp:#x}"
+        chunks.append(ctype)
+        if ctype == b"IHDR":
+            if len(cdata) != 13:
+                return False, f"bad IHDR length {len(cdata)}"
+            ihdr = struct.unpack(">IIBBBBB", cdata)
+        elif ctype == b"IDAT":
+            idat.extend(cdata)
+        elif ctype == b"IEND":
+            if len(cdata) != 0:
+                return False, "non-empty IEND"
+    if not chunks or chunks[0] != b"IHDR" or chunks[-1] != b"IEND" or not idat:
+        return False, f"bad chunk sequence {chunks}"
+    width, height, bit_depth, color_type, comp, flt, interlace = ihdr
+    if bit_depth != 8 or color_type != 2 or comp != 0 or flt != 0 or interlace != 0:
+        return False, f"unexpected IHDR {ihdr}"
+    if exp_w is not None and width != exp_w:
+        return False, f"width {width} != {exp_w}"
+    if exp_h is not None and height != exp_h:
+        return False, f"height {height} != {exp_h}"
+    try:
+        decompressed = zlib.decompress(bytes(idat))
+    except zlib.error as exc:
+        return False, f"zlib decompress failed: {exc}"
+    stride = width * 3
+    expected_len = height * (1 + stride)
+    if len(decompressed) != expected_len:
+        return False, f"decompressed len {len(decompressed)} != {expected_len}"
+    colors = set()
+    non_bg = 0
+    bg = (20, 24, 32)
+    for y in range(height):
+        row_start = y * (1 + stride)
+        ftype = decompressed[row_start]
+        if ftype not in (0, 1):
+            return False, f"unsupported PNG filter {ftype} on row {y}"
+        row = bytearray(decompressed[row_start + 1:row_start + 1 + stride])
+        if ftype == 1:
+            for x in range(3, stride):
+                row[x] = (row[x] + row[x - 3]) & 0xFF
+        for x in range(0, stride, 3):
+            px = (row[x], row[x + 1], row[x + 2])
+            colors.add(px)
+            if px != bg:
+                non_bg += 1
+    if len(colors) < 3:
+        return False, f"too few distinct colors ({len(colors)}): {sorted(colors)[:5]}"
+    if non_bg < max(1, (width * height) // 100):
+        return False, f"too few non-background pixels ({non_bg}/{width * height})"
+    return True, f"{width}x{height} colors={len(colors)} non_bg={non_bg}"
 
 
 def main():
@@ -56,7 +159,21 @@ def main():
     e = s.ask("tools/list", meta={**META, "io.modelcontextprotocol/protocolVersion": "1900-01-01"})["error"]
     check("a version it can't serve is refused", e["code"] == -32022 and e["data"] == {"supported": ["2026-07-28"], "requested": "1900-01-01"}, e)
     old, new = s.ask("tools/list")["result"], s.ask("tools/list", meta=META)["result"]
-    check("seven tools in order", [t["name"] for t in old["tools"]] == ["slice", "compare_settings", "list_settings", "model_info", "check_gcode", "calibrate", "convert_model"])
+    check(
+        "ten tools in order",
+        [t["name"] for t in old["tools"]] == [
+            "slice",
+            "compare_settings",
+            "list_settings",
+            "model_info",
+            "check_gcode",
+            "calibrate",
+            "convert_model",
+            "analyze_printability",
+            "find_orientation",
+            "render_preview",
+        ],
+    )
     check("new results say that they are complete", new["resultType"] == "complete" and "resultType" not in old and new["tools"] == old["tools"])
     s.raw(b"nonsense\n")
     check("nonsense is a parse error", s.line()["error"]["code"] == -32700)
@@ -360,6 +477,261 @@ endsolid invtet
     p = cli("convert", model, "--copies", "2", "-o", "cli_out.3mf", "--json")
     ccv = json.loads(p.stdout) if p.returncode == 0 else None
     check("cli convert --json", p.returncode == 0 and ccv and ccv["objects"] == 2 and all(k in ccv for k in ("file", "objects", "triangles", "bytes")), p.stderr or p.stdout)
+
+    # Milestone 2: analyze_printability MCP tool.
+    r_sl_for_an, why_sl = s.tool("slice", models=[model], output="for_analyze.gcode")
+    r_an, why_an = s.tool("analyze_printability", models=[model])
+    an_obj0 = r_an["objects"][0] if r_an and r_an.get("objects") else {}
+    check(
+        "analyze_printability reports printability metrics on model",
+        r_sl_for_an
+        and r_an
+        and r_an["fits_bed"] is True
+        and r_an["layers"] > 0
+        and r_an["bed_contact_area_mm2"] > 0
+        and r_an["height_mm"] > 0
+        and r_an["min_footprint_span_mm"] > 0
+        and r_an["stability_ratio"] > 0
+        and len(r_an["objects"]) >= 1
+        and an_obj0.get("triangles", 0) > 0
+        and an_obj0.get("volume_cm3", 0) > 0
+        and len(an_obj0.get("size_mm", [])) == 3
+        and isinstance(r_an.get("recommendations"), list),
+        why_sl or why_an or r_an,
+    )
+    check(
+        "analyze_printability reuses cut, walls, and surfaces from prior slice",
+        r_an and all(stage in r_an.get("reused", []) for stage in ("cut", "walls", "surfaces")),
+        r_an,
+    )
+
+    floating_stl = os.path.join(d, "floating_t.stl")
+    write_boxes_stl(floating_stl, [(0, 0, 0, 10, 10, 5), (0, 0, 10, 10, 10, 15)])
+    r_fl, why_fl = s.tool("analyze_printability", models=[floating_stl])
+    check(
+        "analyze_printability detects floating islands, overhangs, and suggests supports",
+        r_fl
+        and r_fl["floating_island_count"] > 0
+        and r_fl["overhang_area_mm2"] > 0
+        and r_fl["steepest_overhang_deg"] >= 89.0
+        and r_fl["supports_recommended"] is True
+        and any(rec.get("suggested_settings", {}).get("enable_support") is True for rec in r_fl.get("recommendations", [])),
+        why_fl or r_fl,
+    )
+
+    r_big, why_big = s.tool("analyze_printability", models=[model], scale=100)
+    check(
+        "analyze_printability does not error on oversized model and reports bed_fit error",
+        r_big
+        and r_big["fits_bed"] is False
+        and bool(r_big.get("fit_reason"))
+        and any(rec.get("issue") == "bed_fit" and rec.get("severity") == "error" for rec in r_big.get("recommendations", [])),
+        why_big or r_big,
+    )
+
+    # Milestone 2: find_orientation MCP tool.
+    r_or, why_or = s.tool("find_orientation", models=[model], top_n=3)
+    or_rows = r_or.get("orientations", []) if r_or else []
+    check(
+        "find_orientation evaluates and ranks top 3 orientations with slicing",
+        r_or
+        and r_or.get("goal") == "balanced"
+        and len(or_rows) == 3
+        and [o["rank"] for o in or_rows] == [1, 2, 3]
+        and all(
+            len(o["rotate"]) == 3
+            and "fits_bed" in o
+            and isinstance(o["score"], (int, float))
+            and (not o["fits_bed"] or (o["sliced"] is True and o["print_seconds"] > 0 and bool(o.get("print_time")) and o["filament_g"] > 0 and o["layers"] > 0))
+            for o in or_rows
+        ),
+        why_or or r_or,
+    )
+
+    r_or_ns, why_ns = s.tool("find_orientation", models=[model], evaluate_slice=False, goal="min_height")
+    ns_rows = r_or_ns.get("orientations", []) if r_or_ns else []
+    check(
+        "find_orientation with evaluate_slice=False omits slice fields",
+        r_or_ns
+        and r_or_ns.get("goal") == "min_height"
+        and len(ns_rows) > 0
+        and all(o["sliced"] is False and "print_seconds" not in o for o in ns_rows),
+        why_ns or r_or_ns,
+    )
+
+    r_or_cust, why_cust = s.tool("find_orientation", models=[model], candidates=[[0, 0, 0], [90, 0, 0]], evaluate_slice=False)
+    cust_rows = r_or_cust.get("orientations", []) if r_or_cust else []
+    check(
+        "find_orientation evaluates exact custom candidates",
+        r_or_cust
+        and len(cust_rows) == 2
+        and sorted(o["rotate"] for o in cust_rows) == [[0, 0, 0], [90, 0, 0]],
+        why_cust or r_or_cust,
+    )
+
+    tall_stl = os.path.join(d, "tall_skinny.stl")
+    write_boxes_stl(tall_stl, [(0, 0, 0, 10, 10, 50)])
+    r_tall, why_tall = s.tool("find_orientation", models=[tall_stl], goal="min_height", evaluate_slice=False)
+    tall_rows = r_tall.get("orientations", []) if r_tall else []
+    check(
+        "find_orientation min_height lays tall skinny model flat",
+        r_tall and len(tall_rows) >= 1 and tall_rows[0]["rank"] == 1 and tall_rows[0]["height_mm"] <= 10.5,
+        why_tall or r_tall,
+    )
+
+    orient_bad = [
+        ("unknown goal", dict(models=[model], goal="impossible"), "goal"),
+        ("top_n=0", dict(models=[model], top_n=0), "top_n"),
+        ("top_n=13", dict(models=[model], top_n=13), "top_n"),
+        ("non-3-tuple candidate", dict(models=[model], candidates=[[0, 0]]), "three numbers"),
+        ("unknown arg rotate", dict(models=[model], rotate=[0, 0, 0]), "no argument called rotate"),
+    ]
+    for what, args, part in orient_bad:
+        ro, why_o = s.tool("find_orientation", **args)
+        check("find_orientation refuses " + what, ro is None and part in why_o, ro or why_o)
+
+    # Milestone 2: render_preview MCP tool (inline PNG + disk PNG/SVG + validation).
+    r_pre_sl, why_pre_sl = s.tool("slice", models=[model], output="for_preview.gcode")
+    res_iso = s.tool_raw("render_preview", models=[model])
+    sc_iso = res_iso.get("structuredContent") if not res_iso.get("isError") else None
+    content_iso = res_iso.get("content", [])
+    b64_ok, png_msg = (False, "missing image block")
+    if len(content_iso) == 2 and content_iso[1].get("type") == "image":
+        raw_png = base64.b64decode(content_iso[1]["data"], validate=True)
+        b64_ok, png_msg = validate_png(raw_png, exp_w=640, exp_h=480)
+    check(
+        "render_preview returns valid inline PNG image block and text block",
+        r_pre_sl
+        and not res_iso.get("isError")
+        and len(content_iso) == 2
+        and content_iso[0].get("type") == "text"
+        and json.loads(content_iso[0]["text"]) == sc_iso
+        and content_iso[1].get("type") == "image"
+        and content_iso[1].get("mimeType") == "image/png"
+        and b64_ok,
+        png_msg if not b64_ok else (why_pre_sl or res_iso),
+    )
+    legend = sc_iso.get("legend") if sc_iso else None
+    check(
+        "render_preview structuredContent has view, size, segments, legend, and reused stages",
+        sc_iso
+        and sc_iso.get("view") == "isometric"
+        and sc_iso.get("width") == 640
+        and sc_iso.get("height") == 480
+        and sc_iso.get("segments_drawn", 0) > 0
+        and sc_iso.get("total_layers", 0) > 0
+        and isinstance(legend, dict)
+        and len(legend) > 0
+        and all(
+            isinstance(role, str)
+            and isinstance(info.get("color"), str)
+            and info["color"].startswith("#")
+            and len(info["color"]) == 7
+            and isinstance(info.get("segments"), int)
+            and info["segments"] > 0
+            for role, info in legend.items()
+        )
+        and all(stage in sc_iso.get("reused", []) for stage in ("cut", "walls", "surfaces", "infill")),
+        sc_iso,
+    )
+
+    for view_name in ("layer", "top", "front", "side"):
+        res_v = s.tool_raw("render_preview", models=[model], view=view_name)
+        sc_v = res_v.get("structuredContent") if not res_v.get("isError") else None
+        v_png_ok, v_png_msg = (False, "missing image")
+        if not res_v.get("isError") and len(res_v.get("content", [])) == 2:
+            v_png_ok, v_png_msg = validate_png(base64.b64decode(res_v["content"][1]["data"], validate=True), exp_w=640, exp_h=480)
+        check(
+            f"render_preview view={view_name} renders valid PNG",
+            sc_v and sc_v.get("view") == view_name and sc_v.get("segments_drawn", 0) > 0 and v_png_ok,
+            v_png_msg if not v_png_ok else res_v,
+        )
+
+    r_cut, why_cut = s.tool("render_preview", models=[model], layer_from=0, layer_to=0)
+    check(
+        "render_preview layer_from/layer_to cutaway draws fewer segments than full isometric",
+        r_cut
+        and sc_iso
+        and r_cut["layer_from"] == 0
+        and r_cut["layer_to"] == 0
+        and 0 < r_cut["segments_drawn"] < sc_iso["segments_drawn"],
+        why_cut or (r_cut, sc_iso),
+    )
+
+    res_disk_png = s.tool_raw("render_preview", models=[model], output="out.png")
+    out_png_path = os.path.join(d, "out.png")
+    disk_png_ok, disk_png_msg = (False, "missing out.png")
+    if os.path.exists(out_png_path):
+        disk_png_ok, disk_png_msg = validate_png(pathlib.Path(out_png_path).read_bytes(), exp_w=640, exp_h=480)
+    check(
+        "render_preview output=out.png writes valid PNG and omits inline image by default",
+        not res_disk_png.get("isError")
+        and len(res_disk_png.get("content", [])) == 1
+        and res_disk_png["content"][0].get("type") == "text"
+        and os.path.samefile(res_disk_png["structuredContent"]["file"], out_png_path)
+        and disk_png_ok,
+        disk_png_msg if not disk_png_ok else res_disk_png,
+    )
+
+    res_disk_svg = s.tool_raw("render_preview", models=[model], output="out.svg")
+    out_svg_path = os.path.join(d, "out.svg")
+    svg_text = pathlib.Path(out_svg_path).read_text() if os.path.exists(out_svg_path) else ""
+    check(
+        "render_preview output=out.svg writes valid SVG",
+        not res_disk_svg.get("isError")
+        and len(res_disk_svg.get("content", [])) == 1
+        and "<svg" in svg_text
+        and "</svg>" in svg_text,
+        res_disk_svg,
+    )
+
+    _, why_pre_ow = s.tool("render_preview", models=[model], output="out.png")
+    check("render_preview refuses overwrite unless asked", "exists already" in why_pre_ow, why_pre_ow)
+    r_pre_ow, why_pre_ow2 = s.tool("render_preview", models=[model], output="out.png", overwrite=True)
+    check("render_preview allows overwrite=True", r_pre_ow and os.path.samefile(r_pre_ow["file"], out_png_path), why_pre_ow2 or r_pre_ow)
+
+    preview_bad = [
+        ("~/.zshrc", dict(models=[model], output="~/.zshrc", overwrite=True), "has to end in"),
+        ("width=1200 with return_image=True", dict(models=[model], width=1200, return_image=True), "1024"),
+        ("width=64", dict(models=[model], width=64), "128 to 1600"),
+        ("view=invalid", dict(models=[model], view="invalid"), "preview view"),
+        ("both layer_to and layer_max", dict(models=[model], layer_to=1, layer_max=1), "not both"),
+    ]
+    for what, args, part in preview_bad:
+        rp, why_p = s.tool("render_preview", **args)
+        check("render_preview refuses " + what, rp is None and part in why_p, rp or why_p)
+
+    # Milestone 2: CLI --json smoke tests for analyze, orient, preview.
+    p = cli("analyze", model, "--json")
+    ca_lines = p.stdout.strip().splitlines() if p.returncode == 0 else []
+    ca = json.loads(ca_lines[0]) if len(ca_lines) == 1 else None
+    check(
+        "cli analyze --json",
+        p.returncode == 0 and len(ca_lines) == 1 and ca and ca["fits_bed"] is True and ca["layers"] > 0 and isinstance(ca["recommendations"], list),
+        p.stderr or p.stdout,
+    )
+
+    p = cli("orient", model, "--no-slice", "--json")
+    co_lines = p.stdout.strip().splitlines() if p.returncode == 0 else []
+    co = json.loads(co_lines[0]) if len(co_lines) == 1 else None
+    check(
+        "cli orient --no-slice --json",
+        p.returncode == 0 and len(co_lines) == 1 and co and co["goal"] == "balanced" and len(co["orientations"]) > 0 and co["orientations"][0]["sliced"] is False,
+        p.stderr or p.stdout,
+    )
+
+    p = cli("preview", model, "-o", "cli_preview.png", "--view", "layer", "--json")
+    cp_lines = p.stdout.strip().splitlines() if p.returncode == 0 else []
+    cp = json.loads(cp_lines[0]) if len(cp_lines) == 1 else None
+    cli_png_path = os.path.join(d, "cli_preview.png")
+    cli_png_ok, cli_png_msg = (False, "missing cli_preview.png")
+    if os.path.exists(cli_png_path):
+        cli_png_ok, cli_png_msg = validate_png(pathlib.Path(cli_png_path).read_bytes(), exp_w=640, exp_h=480)
+    check(
+        "cli preview --view layer --json",
+        p.returncode == 0 and len(cp_lines) == 1 and cp and cp["view"] == "layer" and cp["segments_drawn"] > 0 and cli_png_ok,
+        cli_png_msg if not cli_png_ok else (p.stderr or p.stdout),
+    )
 
     s.p.stdin.close()
     check("it ends when the input closes, with nothing on stderr", s.p.wait(5) == 0 and s.p.stderr.read() == b"")
