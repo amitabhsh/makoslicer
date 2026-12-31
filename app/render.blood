@@ -1,0 +1,768 @@
+/// Pure-Blood headless preview renderer producing depth-buffered PNG and optional SVG images
+/// from sliced `path.Plan` toolpaths.
+namespace makoslicer
+
+/// Projection mode for headless preview rendering.
+@derive(Copy, std.Eq, std.Show)
+pub enum makoslicer.PreviewView { Isometric, Layer, Top, Front, Side }
+
+/// Parameters controlling how a sliced print is rendered to an image.
+pub struct makoslicer.RenderOpts {
+    pub view: makoslicer.PreviewView = .Isometric
+    pub width: u64 = 640
+    pub height: u64 = 480
+    pub layer: Option<u64> = .None
+    pub z_mm: Option<f64> = .None
+    pub layer_from: Option<u64> = .None
+    pub layer_to: Option<u64> = .None
+}
+
+/// One role that appeared in the rendered preview, with its hex color and segment count.
+pub struct makoslicer.LegendEntry {
+    pub role: str
+    pub color: str
+    pub segments: u64
+}
+
+/// Rendered preview bytes and structured metadata.
+pub struct makoslicer.Rendered {
+    pub png: Vec<u8>
+    pub svg: str
+    pub width: u64
+    pub height: u64
+    pub view: str
+    pub layer_from: u64
+    pub layer_to: u64
+    pub total_layers: u64
+    pub segments_drawn: u64
+    pub legend: Vec<makoslicer.LegendEntry>
+}
+
+/// One extracted 3D extrusion segment in millimetre world coordinates.
+priv struct RenderSeg {
+    x0: f64
+    y0: f64
+    z0: f64
+    x1: f64
+    y1: f64
+    z1: f64
+    w_mm: f64
+    role_idx: u8
+    idx: u64
+}
+
+/// One projected 2D segment for SVG sorting and emission.
+priv struct SvgSeg {
+    sx0: f64
+    sy0: f64
+    sx1: f64
+    sy1: f64
+    mid_depth: f64
+    mid_z: f64
+    stroke_w: f64
+    role_idx: u8
+    idx: u64
+}
+
+/// Camera framing parameters mapping projected `(u, v)` mm coordinates to pixel coordinates.
+priv struct Frame {
+    view: makoslicer.PreviewView
+    width: u64
+    height: u64
+    cx: f64
+    cy: f64
+    cz: f64
+    u_mid: f64
+    v_mid: f64
+    scale: f64
+    min_z: f64
+    max_z: f64
+}
+
+/// Background and plate chrome RGB palette.
+priv const BG_R: u8 = 20
+priv const BG_G: u8 = 24
+priv const BG_B: u8 = 32
+priv const BG_HEX: str = "#141820"
+
+priv const GRID_R: u8 = 37
+priv const GRID_G: u8 = 44
+priv const GRID_B: u8 = 58
+priv const GRID_HEX: str = "#252c3a"
+
+priv const BED_R: u8 = 90
+priv const BED_G: u8 = 104
+priv const BED_B: u8 = 124
+priv const BED_HEX: str = "#5a687c"
+
+priv const AXIS_X_R: u8 = 196
+priv const AXIS_X_G: u8 = 72
+priv const AXIS_X_B: u8 = 72
+priv const AXIS_X_HEX: str = "#c44848"
+
+priv const AXIS_Y_R: u8 = 72
+priv const AXIS_Y_G: u8 = 176
+priv const AXIS_Y_B: u8 = 104
+priv const AXIS_Y_HEX: str = "#48b068"
+
+/// Role RGB and hex colors ordered to match `makoslicer.ROLES`.
+priv const ROLE_PALETTE: [(u8, u8, u8, str); 17] = [
+    (240, 138, 36, "#f08a24"),
+    (232, 197, 71, "#e8c547"),
+    (63, 111, 224, "#3f6fe0"),
+    (217, 212, 197, "#d9d4c5"),
+    (181, 71, 58, "#b5473a"),
+    (154, 98, 199, "#9a62c7"),
+    (226, 82, 122, "#e2527a"),
+    (91, 140, 90, "#5b8c5a"),
+    (84, 180, 228, "#54b4e4"),
+    (143, 168, 201, "#8fa8c9"),
+    (247, 183, 163, "#f7b7a3"),
+    (76, 175, 106, "#4caf6a"),
+    (42, 125, 82, "#2a7d52"),
+    (30, 156, 156, "#1e9c9c"),
+    (53, 183, 165, "#35b7a5"),
+    (122, 139, 82, "#7a8b52"),
+    (176, 160, 138, "#b0a08a"),
+]
+
+/// Parses a view name (`isometric`, `layer`, `top`, `front`, `side`).
+pub fn makoslicer.preview_view(name: str) -> Option<makoslicer.PreviewView> {
+    let key = std.text.ascii_lower_str(name.trim())
+    match key {
+        "isometric" => .Some(.Isometric),
+        "layer" => .Some(.Layer),
+        "top" => .Some(.Top),
+        "front" => .Some(.Front),
+        "side" => .Some(.Side),
+        _ => .None,
+    }
+}
+
+/// Canonical lowercase name of a preview view.
+pub fn makoslicer.PreviewView.name(v: makoslicer.PreviewView) -> str {
+    match v {
+        .Isometric => "isometric",
+        .Layer => "layer",
+        .Top => "top",
+        .Front => "front",
+        .Side => "side",
+    }
+}
+
+/// Maps `path.Role` to its canonical index in `makoslicer.ROLES`.
+priv fn role_index(r: path.Role) -> u8 {
+    match r {
+        .OuterWall => 0,
+        .InnerWall => 1,
+        .OverhangWall => 2,
+        .GapFill => 3,
+        .SparseFill => 4,
+        .SolidFill => 5,
+        .TopSurface => 6,
+        .BottomSurface => 7,
+        .Bridge => 8,
+        .InternalBridge => 9,
+        .Ironing => 10,
+        .Support => 11,
+        .SupportInterface => 12,
+        .Skirt => 13,
+        .Brim => 14,
+        .Raft => 15,
+        .PrimeTower => 16,
+    }
+}
+
+/// Resolves the inclusive `[layer_from, layer_to]` range for the requested view and options.
+priv fn resolve_layer_range(plan: path.Plan, opts: makoslicer.RenderOpts) -> (u64, u64) {
+    let total = plan.layers.len()
+    if total == 0 { return (0, 0) }
+    if opts.view == .Layer {
+        let pick: u64 = if opts.layer is .Some(l) {
+            std.num.min(l, total - 1)
+        } else if opts.z_mm is .Some(z) {
+            if !z.is_finite() {
+                (total - 1) / 2
+            } else {
+                let best_i: u64 = 0
+                let best_d = (plan.layers[0].slab.top.to_f64() / 1000.0 - z).abs()
+                for i in 1..total {
+                    let d = (plan.layers[i].slab.top.to_f64() / 1000.0 - z).abs()
+                    if d < best_d {
+                        best_d = d
+                        best_i = i
+                    }
+                }
+                best_i
+            }
+        } else {
+            (total - 1) / 2
+        }
+        return (pick, pick)
+    }
+    let lo = std.num.min(opts.layer_from ?? 0, total - 1)
+    let hi = std.num.min(opts.layer_to ?? (total - 1), total - 1)
+    if lo > hi { (hi, hi) } else { (lo, hi) }
+}
+
+/// Projects a 3D world point `(x, y, z)` in mm to `(u, v, depth)`.
+priv fn project_point(view: makoslicer.PreviewView, x: f64, y: f64, z: f64, cx: f64, cy: f64, cz: f64) -> (f64, f64, f64) {
+    match view {
+        .Isometric => {
+            let (dx, dy, dz) = (x - cx, y - cy, z - cz)
+            let u = (dx - dy) * 0.70710678
+            let v = (dx + dy) * 0.35355339 + dz * 0.86602540
+            let depth = (-dx - dy) * 0.61237244 + dz * 0.5
+            (u, v, depth)
+        },
+        .Layer | .Top => (x, y, z),
+        .Front => (x, z, -y),
+        .Side => (y, z, x),
+    }
+}
+
+/// Maps projected `(u, v)` coordinates to screen pixel coordinates `(sx, sy)`.
+priv fn to_screen(f: Frame, u: f64, v: f64) -> (f64, f64) {
+    let sx = f.width.to_f64() * 0.5 + (u - f.u_mid) * f.scale
+    let sy = f.height.to_f64() * 0.5 - (v - f.v_mid) * f.scale
+    (sx, sy)
+}
+
+/// Clips a 2D line segment to `[x_min, x_max] x [y_min, y_max]` using Liang-Barsky.
+priv fn clip_2d(x0: f64, y0: f64, x1: f64, y1: f64, x_min: f64, y_min: f64, x_max: f64, y_max: f64) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let t0 = 0.0
+    let t1 = 1.0
+    let p_arr: [f64; 4] = [-dx, dx, -dy, dy]
+    let q_arr: [f64; 4] = [x0 - x_min, x_max - x0, y0 - y_min, y_max - y0]
+    for i in 0..4 {
+        let p = p_arr[i]
+        let q = q_arr[i]
+        if p == 0.0 {
+            if q < 0.0 { return .None }
+        } else {
+            let r = q / p
+            if p < 0.0 {
+                if r > t1 { return .None }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return .None }
+                if r < t1 { t1 = r }
+            }
+        }
+    }
+    .Some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy, t0, t1))
+}
+
+/// Modulates an RGB color by Z height in 3D views for visual depth cueing.
+priv fn shade_rgb(r: u8, g: u8, b: u8, z: f64, f: Frame) -> (u8, u8, u8) {
+    if f.view == .Layer || f.max_z <= f.min_z + 1.0e-6 { return (r, g, b) }
+    let t = std.f64.clamp((z - f.min_z) / (f.max_z - f.min_z), 0.0, 1.0)
+    let mul = 0.80 + 0.26 * t
+    let rr = std.f64.clamp((r.to_f64() * mul).round(), 0.0, 255.0).to_u8()
+    let gg = std.f64.clamp((g.to_f64() * mul).round(), 0.0, 255.0).to_u8()
+    let bb = std.f64.clamp((b.to_f64() * mul).round(), 0.0, 255.0).to_u8()
+    (rr, gg, bb)
+}
+
+/// Draws a thin 1-pixel line directly into `rgb` without modifying `zbuf`.
+priv fn draw_thin_rgb(mut rgb: Vec<u8>, w: u64, h: u64, x0: f64, y0: f64, x1: f64, y1: f64, r: u8, g: u8, b: u8) {
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let .Some((cx0, cy0, cx1, cy1, _, _)) = clip_2d(x0, y0, x1, y1, 0.0, 0.0, wf - 1.0, hf - 1.0) else { return }
+    let dx = cx1 - cx0
+    let dy = cy1 - cy0
+    let steps = std.num.max(1, std.f64.ceil(std.f64.max(dx.abs(), dy.abs())).to_i64())
+    let n = steps.to_f64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    for s in 0..=steps {
+        let t = s.to_f64() / n
+        let px = (cx0 + dx * t).round().to_i64()
+        let py = (cy0 + dy * t).round().to_i64()
+        if px >= 0 && px < wi && py >= 0 && py < hi {
+            let off = (py.to_u64() * w + px.to_u64()) * 3
+            rgb[off] = r
+            rgb[off + 1] = g
+            rgb[off + 2] = b
+        }
+    }
+}
+
+/// Computes the pixel radius for a toolpath of width `w_mm` in the given frame.
+priv fn toolpath_radius(w_mm: f64, f: Frame) -> f64 {
+    let raw = w_mm * f.scale * 0.45
+    match f.view {
+        .Layer => std.f64.clamp(raw, 0.75, 5.0),
+        .Top => std.f64.clamp(raw, 0.75, 3.5),
+        .Isometric | .Front | .Side => std.f64.clamp(raw, 0.85, 2.5),
+    }
+}
+
+/// Rasterizes a depth-buffered round-capped thick line segment into `rgb` and `zbuf`.
+priv fn draw_thick_seg(mut rgb: Vec<u8>, mut zbuf: Vec<f32>, f: Frame, seg: RenderSeg) {
+    let (u0, v0, d0) = project_point(f.view, seg.x0, seg.y0, seg.z0, f.cx, f.cy, f.cz)
+    let (u1, v1, d1) = project_point(f.view, seg.x1, seg.y1, seg.z1, f.cx, f.cy, f.cz)
+    let (sx0, sy0) = to_screen(f, u0, v0)
+    let (sx1, sy1) = to_screen(f, u1, v1)
+    let rad = toolpath_radius(seg.w_mm, f)
+    let wf = f.width.to_f64()
+    let hf = f.height.to_f64()
+    let pad = rad + 1.0
+    let .Some((cx0, cy0, cx1, cy1, t0, t1)) = clip_2d(sx0, sy0, sx1, sy1, -pad, -pad, wf + pad, hf + pad) else { return }
+    let cd0 = d0 + (d1 - d0) * t0
+    let cd1 = d0 + (d1 - d0) * t1
+    let cz0 = seg.z0 + (seg.z1 - seg.z0) * t0
+    let cz1 = seg.z0 + (seg.z1 - seg.z0) * t1
+    let dx = cx1 - cx0
+    let dy = cy1 - cy0
+    let len2 = dx * dx + dy * dy
+    let len = len2.sqrt()
+    let r2 = rad * rad
+    let wi = f.width.to_i64()
+    let hi = f.height.to_i64()
+    let py_min = std.num.max(0, std.f64.floor(std.f64.min(cy0, cy1) - rad).to_i64())
+    let py_max = std.num.min(hi - 1, std.f64.ceil(std.f64.max(cy0, cy1) + rad).to_i64())
+    let box_x_min = std.num.max(0, std.f64.floor(std.f64.min(cx0, cx1) - rad).to_i64())
+    let box_x_max = std.num.min(wi - 1, std.f64.ceil(std.f64.max(cx0, cx1) + rad).to_i64())
+    if py_min > py_max || box_x_min > box_x_max { return }
+    let entry = ROLE_PALETTE[seg.role_idx.to_u64()]
+    let (br, bg, bb) = (entry.0, entry.1, entry.2)
+    let use_strip = dy.abs() >= 0.5 && len > 0.0
+    let slope_x = if use_strip { dx / dy } else { 0.0 }
+    let half_x = if use_strip { rad * len / dy.abs() + 0.5 } else { 0.0 }
+    for py in py_min..=py_max {
+        let pyf = py.to_f64()
+        let row_x_min = if use_strip {
+            let xl = cx0 + (pyf - cy0) * slope_x
+            std.num.max(box_x_min, std.f64.floor(xl - half_x).to_i64())
+        } else {
+            box_x_min
+        }
+        let row_x_max = if use_strip {
+            let xl = cx0 + (pyf - cy0) * slope_x
+            std.num.min(box_x_max, std.f64.ceil(xl + half_x).to_i64())
+        } else {
+            box_x_max
+        }
+        if row_x_min > row_x_max { continue }
+        let row_off = py.to_u64() * f.width
+        for px in row_x_min..=row_x_max {
+            let pxf = px.to_f64()
+            let t = if len2 > 1.0e-9 {
+                std.f64.clamp(((pxf - cx0) * dx + (pyf - cy0) * dy) / len2, 0.0, 1.0)
+            } else {
+                0.0
+            }
+            let qx = pxf - (cx0 + dx * t)
+            let qy = pyf - (cy0 + dy * t)
+            if qx * qx + qy * qy <= r2 {
+                let d = (cd0 + (cd1 - cd0) * t).to_f32()
+                let idx = row_off + px.to_u64()
+                if d >= zbuf[idx] {
+                    zbuf[idx] = d
+                    let z = cz0 + (cz1 - cz0) * t
+                    let (sr, sg, sb) = shade_rgb(br, bg, bb, z, f)
+                    let off = idx * 3
+                    rgb[off] = sr
+                    rgb[off + 1] = sg
+                    rgb[off + 2] = sb
+                }
+            }
+        }
+    }
+}
+
+/// Computes the grid step and XY bounds for the plate grid around the model.
+priv fn grid_bounds(min_x: f64, max_x: f64, min_y: f64, max_y: f64, bed_x: f64, bed_y: f64) -> (f64, f64, f64, f64, f64) {
+    let span = std.f64.max(max_x - min_x, max_y - min_y)
+    let step = if span < 30.0 { 5.0 } else if span > 150.0 { 50.0 } else { 10.0 }
+    let gx0 = std.f64.floor((min_x - step) / step) * step
+    let gx1 = std.f64.ceil((max_x + step) / step) * step
+    let gy0 = std.f64.floor((min_y - step) / step) * step
+    let gy1 = std.f64.ceil((max_y + step) / step) * step
+    if min_x >= 0.0 && max_x <= bed_x {
+        gx0 = std.f64.max(0.0, gx0)
+        gx1 = std.f64.min(bed_x, gx1)
+    }
+    if min_y >= 0.0 && max_y <= bed_y {
+        gy0 = std.f64.max(0.0, gy0)
+        gy1 = std.f64.min(bed_y, gy1)
+    }
+    (step, gx0, gx1, gy0, gy1)
+}
+
+/// Draws a projected world line onto the raster RGB buffer.
+priv fn draw_world_thin(mut rgb: Vec<u8>, f: Frame, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64, r: u8, g: u8, b: u8) {
+    let (u0, v0, _) = project_point(f.view, x0, y0, z0, f.cx, f.cy, f.cz)
+    let (u1, v1, _) = project_point(f.view, x1, y1, z1, f.cx, f.cy, f.cz)
+    let (sx0, sy0) = to_screen(f, u0, v0)
+    let (sx1, sy1) = to_screen(f, u1, v1)
+    draw_thin_rgb(mut rgb, f.width, f.height, sx0, sy0, sx1, sy1, r, g, b)
+}
+
+/// Draws the plate grid, bed boundary (or ground line in side/front views), and axis ticks onto `rgb`.
+priv fn draw_grid_rgb(mut rgb: Vec<u8>, f: Frame, min_x: f64, max_x: f64, min_y: f64, max_y: f64, bed_x: f64, bed_y: f64) {
+    let (step, gx0, gx1, gy0, gy1) = grid_bounds(min_x, max_x, min_y, max_y, bed_x, bed_y)
+    if f.view == .Front {
+        draw_world_thin(mut rgb, f, gx0, 0.0, 0.0, gx1, 0.0, 0.0, BED_R, BED_G, BED_B)
+        draw_world_thin(mut rgb, f, gx0, 0.0, 0.0, gx0 + step, 0.0, 0.0, AXIS_X_R, AXIS_X_G, AXIS_X_B)
+        return
+    }
+    if f.view == .Side {
+        draw_world_thin(mut rgb, f, 0.0, gy0, 0.0, 0.0, gy1, 0.0, BED_R, BED_G, BED_B)
+        draw_world_thin(mut rgb, f, 0.0, gy0, 0.0, 0.0, gy0 + step, 0.0, AXIS_Y_R, AXIS_Y_G, AXIS_Y_B)
+        return
+    }
+    let nx = std.num.min(200, std.f64.round((gx1 - gx0) / step).to_i64())
+    for i in 0..=nx {
+        let x = gx0 + i.to_f64() * step
+        draw_world_thin(mut rgb, f, x, gy0, 0.0, x, gy1, 0.0, GRID_R, GRID_G, GRID_B)
+    }
+    let ny = std.num.min(200, std.f64.round((gy1 - gy0) / step).to_i64())
+    for i in 0..=ny {
+        let y = gy0 + i.to_f64() * step
+        draw_world_thin(mut rgb, f, gx0, y, 0.0, gx1, y, 0.0, GRID_R, GRID_G, GRID_B)
+    }
+    draw_world_thin(mut rgb, f, 0.0, 0.0, 0.0, bed_x, 0.0, 0.0, BED_R, BED_G, BED_B)
+    draw_world_thin(mut rgb, f, bed_x, 0.0, 0.0, bed_x, bed_y, 0.0, BED_R, BED_G, BED_B)
+    draw_world_thin(mut rgb, f, bed_x, bed_y, 0.0, 0.0, bed_y, 0.0, BED_R, BED_G, BED_B)
+    draw_world_thin(mut rgb, f, 0.0, bed_y, 0.0, 0.0, 0.0, 0.0, BED_R, BED_G, BED_B)
+    let tick = step * 1.2
+    draw_world_thin(mut rgb, f, gx0, gy0, 0.0, gx0 + tick, gy0, 0.0, AXIS_X_R, AXIS_X_G, AXIS_X_B)
+    draw_world_thin(mut rgb, f, gx0, gy0, 0.0, gx0, gy0 + tick, 0.0, AXIS_Y_R, AXIS_Y_G, AXIS_Y_B)
+}
+
+/// Appends `x` rounded to 1 decimal place into `out` without temporary string allocations.
+priv fn push_fixed1(mut out: std.bytes.Bytes, x: f64) {
+    let v = if x.is_finite() { std.f64.clamp(x, -1.0e9, 1.0e9) } else { 0.0 }
+    let scaled = (v * 10.0).round().to_i64()
+    if scaled < 0 {
+        out.push_byte('-')
+        scaled = -scaled
+    }
+    let whole = scaled / 10
+    let frac = scaled % 10
+    out.push_i64(whole)
+    if frac != 0 {
+        out.push_byte('.')
+        out.push_i64(frac)
+    }
+}
+
+/// Appends a single clipped SVG `<line>` element into `out`.
+priv fn push_svg_line(mut out: std.bytes.Bytes, x0: f64, y0: f64, x1: f64, y1: f64, w: f64, h: f64, color: str, stroke_w: f64) {
+    let .Some((cx0, cy0, cx1, cy1, _, _)) = clip_2d(x0, y0, x1, y1, -stroke_w, -stroke_w, w + stroke_w, h + stroke_w) else { return }
+    out.push_str("<line x1=\"")
+    push_fixed1(mut out, cx0)
+    out.push_str("\" y1=\"")
+    push_fixed1(mut out, cy0)
+    out.push_str("\" x2=\"")
+    push_fixed1(mut out, cx1)
+    out.push_str("\" y2=\"")
+    push_fixed1(mut out, cy1)
+    out.push_str("\" stroke=\"")
+    out.push_str(color)
+    out.push_str("\" stroke-width=\"")
+    push_fixed1(mut out, stroke_w)
+    out.push_str("\"/>\n")
+}
+
+/// Appends a projected world line as an SVG `<line>` element.
+priv fn push_world_svg(mut out: std.bytes.Bytes, f: Frame, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64, color: str, stroke_w: f64) {
+    let (u0, v0, _) = project_point(f.view, x0, y0, z0, f.cx, f.cy, f.cz)
+    let (u1, v1, _) = project_point(f.view, x1, y1, z1, f.cx, f.cy, f.cz)
+    let (sx0, sy0) = to_screen(f, u0, v0)
+    let (sx1, sy1) = to_screen(f, u1, v1)
+    push_svg_line(mut out, sx0, sy0, sx1, sy1, f.width.to_f64(), f.height.to_f64(), color, stroke_w)
+}
+
+/// Builds a complete SVG document for the rendered frame and segments.
+priv fn build_svg(f: Frame, segs: [RenderSeg], min_x: f64, max_x: f64, min_y: f64, max_y: f64, bed_x: f64, bed_y: f64) -> str {
+    let out = std.bytes.Bytes.with_capacity(512 + segs.len() * 80)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${f.width} ${f.height}\" width=\"${f.width}\" height=\"${f.height}\">\n")
+    out.push_str("<rect width=\"${f.width}\" height=\"${f.height}\" fill=\"$BG_HEX\"/>\n")
+    out.push_str("<g stroke-linecap=\"round\">\n")
+    let (step, gx0, gx1, gy0, gy1) = grid_bounds(min_x, max_x, min_y, max_y, bed_x, bed_y)
+    if f.view == .Front {
+        push_world_svg(mut out, f, gx0, 0.0, 0.0, gx1, 0.0, 0.0, BED_HEX, 1.0)
+        push_world_svg(mut out, f, gx0, 0.0, 0.0, gx0 + step, 0.0, 0.0, AXIS_X_HEX, 1.5)
+    } else if f.view == .Side {
+        push_world_svg(mut out, f, 0.0, gy0, 0.0, 0.0, gy1, 0.0, BED_HEX, 1.0)
+        push_world_svg(mut out, f, 0.0, gy0, 0.0, 0.0, gy0 + step, 0.0, AXIS_Y_HEX, 1.5)
+    } else {
+        let nx = std.num.min(200, std.f64.round((gx1 - gx0) / step).to_i64())
+        for i in 0..=nx {
+            let x = gx0 + i.to_f64() * step
+            push_world_svg(mut out, f, x, gy0, 0.0, x, gy1, 0.0, GRID_HEX, 1.0)
+        }
+        let ny = std.num.min(200, std.f64.round((gy1 - gy0) / step).to_i64())
+        for i in 0..=ny {
+            let y = gy0 + i.to_f64() * step
+            push_world_svg(mut out, f, gx0, y, 0.0, gx1, y, 0.0, GRID_HEX, 1.0)
+        }
+        push_world_svg(mut out, f, 0.0, 0.0, 0.0, bed_x, 0.0, 0.0, BED_HEX, 1.0)
+        push_world_svg(mut out, f, bed_x, 0.0, 0.0, bed_x, bed_y, 0.0, BED_HEX, 1.0)
+        push_world_svg(mut out, f, bed_x, bed_y, 0.0, 0.0, bed_y, 0.0, BED_HEX, 1.0)
+        push_world_svg(mut out, f, 0.0, bed_y, 0.0, 0.0, 0.0, 0.0, BED_HEX, 1.0)
+        let tick = step * 1.2
+        push_world_svg(mut out, f, gx0, gy0, 0.0, gx0 + tick, gy0, 0.0, AXIS_X_HEX, 1.5)
+        push_world_svg(mut out, f, gx0, gy0, 0.0, gx0, gy0 + tick, 0.0, AXIS_Y_HEX, 1.5)
+    }
+    let proj: Vec<SvgSeg> = Vec.with_capacity(segs.len())
+    for s in segs {
+        let (u0, v0, d0) = project_point(f.view, s.x0, s.y0, s.z0, f.cx, f.cy, f.cz)
+        let (u1, v1, d1) = project_point(f.view, s.x1, s.y1, s.z1, f.cx, f.cy, f.cz)
+        let (sx0, sy0) = to_screen(f, u0, v0)
+        let (sx1, sy1) = to_screen(f, u1, v1)
+        let stroke_w = toolpath_radius(s.w_mm, f) * 2.0
+        proj.push(SvgSeg {
+            sx0,
+            sy0,
+            sx1,
+            sy1,
+            mid_depth: 0.5 * (d0 + d1),
+            mid_z: 0.5 * (s.z0 + s.z1),
+            stroke_w,
+            role_idx: s.role_idx,
+            idx: s.idx,
+        })
+    }
+    if f.view != .Layer && proj.len() > 1 {
+        proj.sort_by { a, b =>
+            if a.mid_depth < b.mid_depth { .Less } else if a.mid_depth > b.mid_depth { .Greater } else { a.idx.cmp(b.idx) }
+        }
+    }
+    let wf = f.width.to_f64()
+    let hf = f.height.to_f64()
+    for p in proj {
+        let entry = ROLE_PALETTE[p.role_idx.to_u64()]
+        let (sr, sg, sb) = shade_rgb(entry.0, entry.1, entry.2, p.mid_z, f)
+        let hex = hex_rgb(sr, sg, sb)
+        push_svg_line(mut out, p.sx0, p.sy0, p.sx1, p.sy1, wf, hf, hex, p.stroke_w)
+    }
+    out.push_str("</g>\n</svg>\n")
+    out.to_str() ?? ""
+}
+
+/// Formats `(r, g, b)` as a lowercase `#rrggbb` hex color string.
+priv fn hex_rgb(r: u8, g: u8, b: u8) -> str {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let out = std.bytes.Bytes.with_capacity(7)
+    out.push_byte('#')
+    out.push_byte(hex[(r / 16).to_u64()])
+    out.push_byte(hex[(r % 16).to_u64()])
+    out.push_byte(hex[(g / 16).to_u64()])
+    out.push_byte(hex[(g % 16).to_u64()])
+    out.push_byte(hex[(b / 16).to_u64()])
+    out.push_byte(hex[(b % 16).to_u64()])
+    out.to_str() ?? "#000000"
+}
+
+/// Writes one PNG chunk (`len`, `tag`, `data`, `crc32`) into `out`.
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    let crc = std.hash.crc32_from(std.hash.crc32(tag), data)
+    out.push_u32_be(crc)
+}
+
+/// Encodes raw RGB pixels (`width * height * 3` bytes, row-major top-down) as a valid PNG.
+pub fn makoslicer.encode_png_rgb(width: u64, height: u64, rgb: [u8]) -> Vec<u8> {
+    if width == 0 || height == 0 || width > 65535 || height > 65535 { return [] }
+    let stride = width * 3
+    if rgb.len() < stride * height { return [] }
+    let raw = std.bytes.Bytes.with_capacity((stride + 1) * height)
+    for y in 0..height {
+        raw.push_byte(1)
+        let row_off = y * stride
+        for x in 0..stride {
+            let cur = rgb[row_off + x]
+            let val = if x < 3 {
+                cur
+            } else {
+                let prev = rgb[row_off + x - 3]
+                ((cur.to_u16() + 256 - prev.to_u16()) & 255).to_u8()
+            }
+            raw.push_byte(val)
+        }
+    }
+    let idat = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1)
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(width.to_u32())
+    ihdr.push_u32_be(height.to_u32())
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let out = std.bytes.Bytes.with_capacity(64 + idat.len())
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    out.push_bytes(sig)
+    push_png_chunk(mut out, std.bytes.of_str("IHDR").view_of(), ihdr.view_of())
+    push_png_chunk(mut out, std.bytes.of_str("IDAT").view_of(), idat.view_of())
+    let empty: [u8; 0] = []
+    push_png_chunk(mut out, std.bytes.of_str("IEND").view_of(), empty)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Renders `plan` into a PNG image (and SVG string when `want_svg` is true).
+pub fn makoslicer.render_plan(plan: path.Plan, s: conf.Settings, opts: makoslicer.RenderOpts, want_svg: bool) -> makoslicer.Rendered {
+    let w = if opts.width == 0 { 128 } else { std.num.clamp(opts.width, 1, 4096) }
+    let h = if opts.height == 0 { 128 } else { std.num.clamp(opts.height, 1, 4096) }
+    let total = plan.layers.len()
+    let (layer_from, layer_to) = resolve_layer_range(plan, opts)
+    let bed_x = if s.bed_size_x.is_finite() && s.bed_size_x > 1.0 { s.bed_size_x } else { 250.0 }
+    let bed_y = if s.bed_size_y.is_finite() && s.bed_size_y > 1.0 { s.bed_size_y } else { 250.0 }
+
+    let segs: Vec<RenderSeg> = []
+    let role_counts: [u64; 17] = [0; 17]
+    let min_x = 1.0e30
+    let max_x = -1.0e30
+    let min_y = 1.0e30
+    let max_y = -1.0e30
+    let min_z = 1.0e30
+    let max_z = -1.0e30
+
+    if total > 0 {
+        let next_idx: u64 = 0
+        for li in layer_from..=layer_to {
+            let layer = plan.layers[li]
+            let z = layer.slab.top.to_f64() / 1000.0
+            for p in layer.paths {
+                let n = p.pts.len()
+                if n < 2 { continue }
+                let ri = role_index(p.role)
+                let ends = if p.closed { n } else { n - 1 }
+                let has_widths = p.widths.len() == n
+                for i in 0..ends {
+                    let j = if i + 1 == n { 0 } else { i + 1 }
+                    let width_um = if has_widths { (p.widths[i] + p.widths[j]) / 2 } else { p.width }
+                    let w_mm = (if width_um > 0 { width_um } else { 400 }).to_f64() / 1000.0
+                    let x0 = p.pts[i].x.to_f64() / 1000.0
+                    let y0 = p.pts[i].y.to_f64() / 1000.0
+                    let x1 = p.pts[j].x.to_f64() / 1000.0
+                    let y1 = p.pts[j].y.to_f64() / 1000.0
+                    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() || !z.is_finite() { continue }
+                    min_x = std.f64.min(min_x, std.f64.min(x0, x1))
+                    max_x = std.f64.max(max_x, std.f64.max(x0, x1))
+                    min_y = std.f64.min(min_y, std.f64.min(y0, y1))
+                    max_y = std.f64.max(max_y, std.f64.max(y0, y1))
+                    min_z = std.f64.min(min_z, z)
+                    max_z = std.f64.max(max_z, z)
+                    role_counts[ri.to_u64()] += 1
+                    segs.push(RenderSeg { x0, y0, z0: z, x1, y1, z1: z, w_mm, role_idx: ri, idx: next_idx })
+                    next_idx += 1
+                }
+            }
+        }
+    }
+
+    if segs.is_empty() {
+        min_x = 0.0
+        max_x = bed_x
+        min_y = 0.0
+        max_y = bed_y
+        min_z = 0.0
+        max_z = 10.0
+    }
+
+    let cx = 0.5 * (min_x + max_x)
+    let cy = 0.5 * (min_y + max_y)
+    let cz = 0.5 * (min_z + max_z)
+
+    let u_min = 1.0e30
+    let u_max = -1.0e30
+    let v_min = 1.0e30
+    let v_max = -1.0e30
+    if segs.is_empty() {
+        let corners_x: [f64; 2] = [0.0, bed_x]
+        let corners_y: [f64; 2] = [0.0, bed_y]
+        let corners_z: [f64; 2] = [0.0, 10.0]
+        for ix in 0..2 {
+            for iy in 0..2 {
+                for iz in 0..2 {
+                    let (u, v, _) = project_point(opts.view, corners_x[ix], corners_y[iy], corners_z[iz], cx, cy, cz)
+                    u_min = std.f64.min(u_min, u)
+                    u_max = std.f64.max(u_max, u)
+                    v_min = std.f64.min(v_min, v)
+                    v_max = std.f64.max(v_max, v)
+                }
+            }
+        }
+    } else {
+        for seg in segs {
+            let (u0, v0, _) = project_point(opts.view, seg.x0, seg.y0, seg.z0, cx, cy, cz)
+            let (u1, v1, _) = project_point(opts.view, seg.x1, seg.y1, seg.z1, cx, cy, cz)
+            u_min = std.f64.min(u_min, std.f64.min(u0, u1))
+            u_max = std.f64.max(u_max, std.f64.max(u0, u1))
+            v_min = std.f64.min(v_min, std.f64.min(v0, v1))
+            v_max = std.f64.max(v_max, std.f64.max(v0, v1))
+        }
+    }
+
+    let span_u = std.f64.max(u_max - u_min, 1.0)
+    let span_v = std.f64.max(v_max - v_min, 1.0)
+    let eff_u = span_u * 1.20
+    let eff_v = span_v * 1.20
+    let avail_w = if w > 2 { (w - 2).to_f64() } else { w.to_f64() }
+    let avail_h = if h > 2 { (h - 2).to_f64() } else { h.to_f64() }
+    let scale = std.f64.min(avail_w / eff_u, avail_h / eff_v)
+    let frame = Frame {
+        view: opts.view,
+        width: w,
+        height: h,
+        cx,
+        cy,
+        cz,
+        u_mid: 0.5 * (u_min + u_max),
+        v_mid: 0.5 * (v_min + v_max),
+        scale,
+        min_z,
+        max_z,
+    }
+
+    let px_count = w * h
+    let rgb = Vec.with_capacity(px_count * 3)
+    for _ in 0..px_count {
+        rgb.push(BG_R)
+        rgb.push(BG_G)
+        rgb.push(BG_B)
+    }
+    let z_init: f32 = -1.0e30
+    let zbuf = Vec.filled(px_count, z_init)
+    draw_grid_rgb(mut rgb, frame, min_x, max_x, min_y, max_y, bed_x, bed_y)
+    for seg in segs {
+        draw_thick_seg(mut rgb, mut zbuf, frame, seg)
+    }
+    let png = makoslicer.encode_png_rgb(w, h, rgb.view_of())
+    let svg = if want_svg {
+        build_svg(frame, segs.view_of(), min_x, max_x, min_y, max_y, bed_x, bed_y)
+    } else {
+        ""
+    }
+    let legend: Vec<makoslicer.LegendEntry> = []
+    for i in 0..17 {
+        if role_counts[i] > 0 {
+            legend.push(makoslicer.LegendEntry {
+                role: makoslicer.ROLES[i].1.clone(),
+                color: ROLE_PALETTE[i].3.clone(),
+                segments: role_counts[i],
+            })
+        }
+    }
+    makoslicer.Rendered {
+        png,
+        svg,
+        width: w,
+        height: h,
+        view: makoslicer.PreviewView.name(opts.view),
+        layer_from,
+        layer_to,
+        total_layers: total,
+        segments_drawn: segs.len(),
+        legend,
+    }
+}
