@@ -261,3 +261,45 @@ test "find_orientation combines contact area across multiple objects" {
         assert std.f64.abs(res[0].bed_contact_area_mm2 - 241.08) < 1.0
     }
 }
+
+test "find_orientation keeps scores monotonically non-increasing for top_n > 4" {
+    provide { std.tasks.PoolTasks } {
+        let s = orient_settings()
+        let tee = orient_tee_scene()
+
+        let min_sup = engine.find_orientation(tee, s, .MinSupports, 6, [], true)
+        assert min_sup.len() == 6
+        let saw_sliced_ms = false
+        let saw_unsliced_ms = false
+        for i in 0..min_sup.len() {
+            if min_sup[i].sliced { saw_sliced_ms = true } else if min_sup[i].fits_bed { saw_unsliced_ms = true }
+            if i > 0 { assert min_sup[i - 1].score >= min_sup[i].score }
+        }
+        assert saw_sliced_ms && saw_unsliced_ms
+
+        let prism = orient_tilted_prism_scene()
+        let fast = engine.find_orientation(prism, s, .Fastest, 10, [], true)
+        assert fast.len() > 6
+        let saw_sliced_f = false
+        let saw_unsliced_f = false
+        for i in 0..fast.len() {
+            if fast[i].sliced { saw_sliced_f = true } else if fast[i].fits_bed { saw_unsliced_f = true }
+            if i > 0 { assert fast[i - 1].score >= fast[i].score }
+        }
+        assert saw_sliced_f && saw_unsliced_f
+
+        // Failed-slice fitting candidate demotes below succeeded-slice and above unsliced fitting.
+        let evals: Vec<OrientEval> = [
+            OrientEval { idx: 0, rotate: [0.0, 0.0, 0.0], label: "unsliced", fits_bed: true, bed_contact_area_mm2: 0.0, overhang_area_mm2: 0.0, height_mm: 10.0, stability_ratio: 1.0, score: 90.0, sliced: false, slice_failed: false, print_seconds: 0.0, filament_g: 0.0, support_g: 0.0, layers: 0, warnings: [] },
+            OrientEval { idx: 1, rotate: [0.0, 0.0, 0.0], label: "failed", fits_bed: true, bed_contact_area_mm2: 0.0, overhang_area_mm2: 0.0, height_mm: 10.0, stability_ratio: 1.0, score: 95.0, sliced: false, slice_failed: true, print_seconds: 0.0, filament_g: 0.0, support_g: 0.0, layers: 0, warnings: [] },
+            OrientEval { idx: 2, rotate: [0.0, 0.0, 0.0], label: "sliced", fits_bed: true, bed_contact_area_mm2: 0.0, overhang_area_mm2: 0.0, height_mm: 10.0, stability_ratio: 1.0, score: 50.0, sliced: true, slice_failed: false, print_seconds: 100.0, filament_g: 1.0, support_g: 0.0, layers: 10, warnings: [] },
+            OrientEval { idx: 3, rotate: [0.0, 0.0, 0.0], label: "nofit", fits_bed: false, bed_contact_area_mm2: 0.0, overhang_area_mm2: 0.0, height_mm: 300.0, stability_ratio: 30.0, score: -999.0, sliced: false, slice_failed: false, print_seconds: 0.0, filament_g: 0.0, support_g: 0.0, layers: 0, warnings: [] },
+        ]
+        orient_rerank_sliced(mut evals, .Balanced)
+        assert evals[0].label == "sliced"
+        assert evals[1].label == "failed"
+        assert evals[2].label == "unsliced"
+        assert evals[3].label == "nofit"
+        for i in 1..evals.len() { assert evals[i - 1].score >= evals[i].score }
+    }
+}

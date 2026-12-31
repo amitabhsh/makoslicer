@@ -581,3 +581,44 @@ test "mcp render_preview returns inline PNG image block, writes PNG/SVG and enfo
         }
     }
 }
+
+test "mcp output_in refuses live and dangling symlinks even with overwrite" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_mcp_sym")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            let target = dir.join("target.txt")?
+            let live_link = dir.join("preview.png")?
+            let dead_link = dir.join("dangling.png")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+            std.sys.Fs.write(target, std.bytes.of_str("do-not-touch"))?
+            std.sys.Fs.symlink(target, live_link)?
+            std.sys.Fs.symlink(dir.join("missing.png")?, dead_link)?
+
+            let (e_live, t_live, _) = rpc_call_tool(60, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(live_link)},\"overwrite\":true}")?
+            assert e_live && t_live.contains("not an ordinary file")
+            assert std.sys.Fs.read_text(target)? == "do-not-touch"
+
+            let (e_dead1, t_dead1, _) = rpc_call_tool(61, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(dead_link)},\"overwrite\":false}")?
+            assert e_dead1 && t_dead1.contains("exists already")
+
+            let (e_dead2, t_dead2, _) = rpc_call_tool(62, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(dead_link)},\"overwrite\":true}")?
+            assert e_dead2 && t_dead2.contains("not an ordinary file")
+        }
+    }
+}
+
+test "mcp find_orientation fails cleanly on invalid settings" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_mcp_orbad")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+
+            let (is_err, text, _) = rpc_call_tool(70, "find_orientation", "{\"models\":[${std.json.encode(cube)}],\"settings\":{\"layer_height\":0.0}}")?
+            assert is_err && !text.is_empty()
+        }
+    }
+}

@@ -423,6 +423,8 @@ priv fn orient_command(move a: OrientArgs) needs { std.sys.Fs, std.sys.Stdio, st
     let notes: Vec<str> = []
     let ignored: Vec<str> = []
     let s = settings_from(slice_a, mut notes, mut ignored)?
+    let wrong = s.problems()
+    if !wrong.is_empty() { fail makoslicer.Stop { why: wrong[0].clone() } }
     let scene = objects_from(slice_a)?
     say(notes)
     let results = engine.find_orientation(scene, s, goal, top_n, [], !a.no_slice)

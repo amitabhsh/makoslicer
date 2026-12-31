@@ -21,13 +21,13 @@ priv fn contact_areas(outlines: [geom.Polys], slabs: [path.Slab], s: conf.Settin
     out
 }
 
-/// The part of `here` that is too flat to print on `below`.
-pub fn support.overhang_area(here: geom.Polys, below: geom.Polys, height: i64, s: conf.Settings) -> geom.Polys {
-    overhang(here, below, height, s)
+/// The part of `here` that is too flat to print on `below`, before bridge filtering or expansion.
+pub fn support.raw_overhang_area(here: geom.Polys, below: geom.Polys, height: i64, s: conf.Settings) -> geom.Polys {
+    raw_overhang(here, below, height, s)
 }
 
-/// The part of `here` that is too flat to print on `below`.
-priv fn overhang(here: geom.Polys, below: geom.Polys, height: i64, s: conf.Settings) -> geom.Polys {
+/// The part of `here` that is too flat to print on `below`, before bridge filtering or expansion.
+priv fn raw_overhang(here: geom.Polys, below: geom.Polys, height: i64, s: conf.Settings) -> geom.Polys {
     if here.is_empty() || here == below { return geom.Polys.none() }
     let angle = std.num.clamp(s.support_threshold_angle, 1.0, 90.0) * 0.017453292519943295
     let reach = (height.to_f64() * std.f64.cos(angle) / std.f64.sin(angle)).round().to_i64()
@@ -35,7 +35,13 @@ priv fn overhang(here: geom.Polys, below: geom.Polys, height: i64, s: conf.Setti
     if past.is_empty() { return past }
     // Take back the strip next to the layer below, which hangs as well.
     let free = geom.diff(here, below)
-    let whole = geom.intersect(geom.offset(past, reach + 5, geom.MITER), free).without_small(0.05)
+    geom.intersect(geom.offset(past, reach + 5, geom.MITER), free).without_small(0.05)
+}
+
+/// The part of `here` that is too flat to print on `below`.
+priv fn overhang(here: geom.Polys, below: geom.Polys, height: i64, s: conf.Settings) -> geom.Polys {
+    let whole = raw_overhang(here, below, height, s)
+    if whole.is_empty() { return whole }
     let grown = if s.bridge_no_support { without_bridges(whole, below) } else { whole }
     geom.offset(grown, std.num.max(conf.um(s.support_expansion), 0), geom.MITER)
 }

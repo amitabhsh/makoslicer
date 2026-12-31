@@ -354,3 +354,107 @@ test "analyze then slice with changed infill or support matches fresh slice" {
         assert got3.out.text == want3.out.text
     }
 }
+
+test "analyze caps layer slicing above MAX_ANALYZE_LAYERS" {
+    provide { std.tasks.PoolTasks } {
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 110.0, 110.0, 200.0)
+        let s = conf.Settings.default()
+        s.layer_height = 0.01
+        let e = engine.Session.new(one_scene("very_tall", c))
+        let a = e.analyze(s, true) catch { engine.Refused { .. } => assert false }
+        assert a.fits_bed
+        assert a.layers > MAX_ANALYZE_LAYERS
+        assert (a.height_mm - 200.0).abs() < 0.05
+        assert a.bed_contact_area_mm2 == 0.0
+        assert a.overhang_area_mm2 == 0.0
+        assert a.bridge_area_mm2 == 0.0
+        assert a.floating_island_count == 0
+        assert a.reused.is_empty()
+        let .Some(rec) = find_rec(a, "too_many_layers") else { assert false }
+        assert rec.severity == "warning"
+        assert rec.message.contains("10000") || rec.message.contains("10_000") || rec.message.contains("layer")
+    }
+}
+
+test "analyze handles NaN coordinates and fmt1 edge cases safely" {
+    provide { std.tasks.PoolTasks } {
+        assert fmt1(-0.04) == "0.0"
+        assert fmt1(0.0 / 0.0) == "0.0"
+        assert fmt1(1.0 / 0.0) == "0.0"
+        assert fmt1(-1.0 / 0.0) == "0.0"
+        assert fmt1(-1.26) == "-1.3"
+        assert fmt1(1.0e30) == "90000000000000000.0"
+
+        let c: Vec<model.V3> = []
+        add_box(mut c, 100.0, 100.0, 0.0, 110.0, 110.0, 10.0)
+        let mesh = model.weld(c)
+        mesh.verts[0] = model.v3(0.0 / 0.0, 100.0, 0.0)
+        let e = engine.Session.new(model.Scene { objects: [model.Object { name: "nan_box", mesh: move mesh }] })
+        let a = e.analyze(conf.Settings.default(), false) catch { engine.Refused { .. } => assert false }
+        assert !a.fits_bed
+        assert !a.objects[0].fits_bed
+        assert a.objects[0].fit_reason == "mesh has non-finite coordinates"
+        assert a.objects[0].size_mm[0] == 0.0
+        assert a.objects[0].size_mm[1] == 0.0
+        assert a.objects[0].size_mm[2] == 0.0
+    }
+}
+
+test "analyze overhang area ignores support_expansion and bridge_no_support" {
+    provide { std.tasks.PoolTasks } {
+        let c: Vec<model.V3> = []
+        add_box(mut c, 90.0, 100.0, 0.0, 96.0, 110.0, 5.0)
+        add_box(mut c, 116.0, 100.0, 0.0, 122.0, 110.0, 5.0)
+        add_box(mut c, 90.0, 100.0, 5.0, 122.0, 110.0, 7.0)
+        let base_s = conf.Settings.default()
+        base_s.support_expansion = 0.0
+        base_s.bridge_no_support = false
+        let e1 = engine.Session.new(one_scene("bridge_raw", c))
+        let a1 = e1.analyze(base_s, false) catch { engine.Refused { .. } => assert false }
+        assert a1.overhang_area_mm2 > 2.0
+
+        let mod_s = base_s.clone()
+        mod_s.support_expansion = 5.0
+        mod_s.bridge_no_support = true
+        let e2 = engine.Session.new(one_scene("bridge_raw", c))
+        let a2 = e2.analyze(mod_s, false) catch { engine.Refused { .. } => assert false }
+        assert (a1.overhang_area_mm2 - a2.overhang_area_mm2).abs() < 1.0e-6
+    }
+}
+
+test "analyze tracks repair per object index and handles inverted winding and bad indices" {
+    provide { std.tasks.PoolTasks } {
+        let good_c: Vec<model.V3> = []
+        add_box(mut good_c, 50.0, 50.0, 0.0, 60.0, 60.0, 10.0)
+        let inv_c: Vec<model.V3> = []
+        add_box(mut inv_c, 80.0, 50.0, 0.0, 90.0, 60.0, 10.0)
+        let inv_mesh = model.weld(inv_c)
+        for t in mut inv_mesh.tris {
+            let tmp = t.b
+            t.b = t.c
+            t.c = tmp
+        }
+        assert inv_mesh.open_edges() == 0
+        assert !inv_mesh.is_sound()
+
+        let scene = model.Scene { objects: [
+            model.Object { name: "part", mesh: model.weld(good_c) },
+            model.Object { name: "part", mesh: move inv_mesh },
+        ] }
+        let e = engine.Session.new(move scene)
+        let a = e.analyze(conf.Settings.default(), false) catch { engine.Refused { .. } => assert false }
+        assert a.objects.len() == 2
+        assert !a.objects[0].repaired
+        assert a.objects[1].repaired
+        assert a.objects[1].open_edges == 0
+        let .Some(rec) = find_rec(a, "mesh_open_edges") else { assert false }
+        assert rec.message.contains("inverted winding")
+
+        // Out-of-bounds triangle index must be skipped safely without trapping.
+        let bad_verts: Vec<model.V3> = [model.v3(0.0, 0.0, 0.0), model.v3(1.0, 0.0, 0.0), model.v3(0.0, 1.0, 0.0)]
+        let bad_tris: Vec<model.Tri> = [model.Tri { a: 0, b: 1, c: 99 }]
+        let bad_scene = model.Scene { objects: [model.Object { name: "bad_idx", mesh: model.Mesh { verts: bad_verts, tris: bad_tris } }] }
+        assert mesh_steepest_overhang_deg(bad_scene) == 0.0
+    }
+}

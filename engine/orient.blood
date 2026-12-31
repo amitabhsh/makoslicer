@@ -53,6 +53,7 @@ priv struct OrientEval {
     stability_ratio: f64
     score: f64
     sliced: bool
+    slice_failed: bool = false
     print_seconds: f64
     filament_g: f64
     support_g: f64
@@ -378,6 +379,7 @@ priv fn orient_eval_geom(scene: model.Scene, job: OrientJob, s: conf.Settings, f
         stability_ratio: 0.0,
         score: 0.0,
         sliced: false,
+        slice_failed: false,
         print_seconds: 0.0,
         filament_g: 0.0,
         support_g: 0.0,
@@ -472,10 +474,11 @@ priv fn orient_clean_rot(r: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// Returns the sort tier for post-slice ordering (0: sliced fit, 1: unsliced fit, 2: non-fit).
+/// Returns the sort tier for post-slice ordering:
+/// 0: sliced fit, 1: failed-slice fit, 2: unsliced fit, 3: non-fit.
 priv fn orient_tier(e: OrientEval) -> u64 {
-    if !e.fits_bed { return 2 }
-    if e.sliced { 0 } else { 1 }
+    if !e.fits_bed { return 3 }
+    if e.sliced { 0 } else if e.slice_failed { 1 } else { 2 }
 }
 
 /// Slices a candidate orientation and records print time, filament, support mass, and warnings.
@@ -487,6 +490,7 @@ priv fn orient_slice_one(scene: model.Scene, mut e: OrientEval, s: conf.Settings
     let session = engine.Session.new(move rotated)
     let made = session.slice(slice_s, false) catch {
         engine.Refused { why } => {
+            e.slice_failed = true
             e.warnings.push(why)
             return
         }
@@ -501,8 +505,10 @@ priv fn orient_slice_one(scene: model.Scene, mut e: OrientEval, s: conf.Settings
     e.warnings = move made.warnings
 }
 
-/// Re-ranks candidates using measured slice results for `Fastest` and `MinSupports`.
+/// Re-ranks candidates using measured slice results and enforces tier ordering and monotonic scores.
 priv fn orient_rerank_sliced(mut evals: Vec<OrientEval>, goal: engine.OrientGoal) {
+    let by_fastest = false
+    let by_min_sup = false
     if goal is .Fastest {
         let min_t = 0.0
         let max_t = 0.0
@@ -519,21 +525,11 @@ priv fn orient_rerank_sliced(mut evals: Vec<OrientEval>, goal: engine.OrientGoal
             }
         }
         if found {
+            by_fastest = true
             for e in mut evals {
                 if e.fits_bed && e.sliced {
                     e.score = 100.0 * orient_norm_low(e.print_seconds, min_t, max_t)
                 }
-            }
-            evals.sort_by { a, b =>
-                let ta = orient_tier(a)
-                let tb = orient_tier(b)
-                if ta != tb { return ta.cmp(tb) }
-                if ta == 0 {
-                    let by_t = orient_cmp_asc(a.print_seconds, b.print_seconds)
-                    if !(by_t is .Equal) { return by_t }
-                }
-                let by_s = orient_cmp_desc(a.score, b.score)
-                if by_s is .Equal { a.idx.cmp(b.idx) } else { by_s }
             }
         }
     } else if goal is .MinSupports {
@@ -552,25 +548,45 @@ priv fn orient_rerank_sliced(mut evals: Vec<OrientEval>, goal: engine.OrientGoal
             }
         }
         if found && max_g - min_g > 1.0e-6 {
+            by_min_sup = true
             for e in mut evals {
                 if e.fits_bed && e.sliced {
                     let low_sg = orient_norm_low(e.support_g, min_g, max_g)
                     e.score = 100.0 * (0.70 * low_sg + 0.30 * (e.score / 100.0))
                 }
             }
-            evals.sort_by { a, b =>
-                let ta = orient_tier(a)
-                let tb = orient_tier(b)
-                if ta != tb { return ta.cmp(tb) }
-                let by_s = orient_cmp_desc(a.score, b.score)
-                if !(by_s is .Equal) { return by_s }
-                if ta == 0 {
-                    let by_g = orient_cmp_asc(a.support_g, b.support_g)
-                    if !(by_g is .Equal) { return by_g }
-                }
-                a.idx.cmp(b.idx)
-            }
         }
+    }
+    evals.sort_by { a, b =>
+        let ta = orient_tier(a)
+        let tb = orient_tier(b)
+        if ta != tb { return ta.cmp(tb) }
+        if ta == 0 && by_fastest {
+            let by_t = orient_cmp_asc(a.print_seconds, b.print_seconds)
+            if !(by_t is .Equal) { return by_t }
+        }
+        let by_s = orient_cmp_desc(a.score, b.score)
+        if !(by_s is .Equal) { return by_s }
+        if ta == 0 && by_min_sup {
+            let by_g = orient_cmp_asc(a.support_g, b.support_g)
+            if !(by_g is .Equal) { return by_g }
+        }
+        a.idx.cmp(b.idx)
+    }
+    let has_prev = false
+    let prev_tier: u64 = 0
+    let prev_score = 0.0
+    let cap = std.f64.INFINITY
+    for e in mut evals {
+        let t = orient_tier(e)
+        if t >= 3 { break }
+        if has_prev && t > prev_tier {
+            cap = std.f64.min(cap, std.f64.max(prev_score - 0.01, 0.0))
+        }
+        if e.score > cap { e.score = cap }
+        has_prev = true
+        prev_tier = t
+        prev_score = e.score
     }
 }
 

@@ -249,8 +249,11 @@ priv fn output_in(args: std.json.Value, ends: [str], what: str) -> str needs { s
     named([raw.clone()], ends, what)?
     let file = expand_home(raw)?
     let replace = flag(args, "overwrite", false)?
-    let there = try { let _ = std.sys.Fs.stat(file)?; true } catch { std.sys.IoError { .. } => false }
-    if there && !replace { fail makoslicer.Stop { why: "$file exists already. Choose another name, or set overwrite to true if the user wants it replaced." } }
+    let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(file)?) } catch { std.sys.IoError { .. } => .None }
+    if existing is .Some(st) {
+        if !replace { fail makoslicer.Stop { why: "$file exists already. Choose another name, or set overwrite to true if the user wants it replaced." } }
+        if st.kind != .File { fail makoslicer.Stop { why: "$file is not an ordinary file and cannot be overwritten." } }
+    }
     file
 }
 
@@ -545,6 +548,8 @@ priv fn orient_tool(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs
     let notes: Vec<str> = []
     let ignored: Vec<str> = []
     let s = settings_from(a, mut notes, mut ignored)?
+    let wrong = s.problems()
+    if !wrong.is_empty() { fail makoslicer.Stop { why: wrong[0].clone() } }
     let scene = objects_from(a)?
     let results = engine.find_orientation(scene, s, goal, top_n, custom.view_of(), evaluate_slice)
     orient_json(goal, results, notes, ignored, ms_since(begin))

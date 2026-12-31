@@ -45,6 +45,8 @@ pub struct engine.Session {
     pub steps: Vec<calib.Step>
     /// Objects whose mesh had to be repaired.
     priv repaired: Vec<str>
+    /// Whether each object in `scene.objects` order had to be repaired.
+    priv repaired_flags: Vec<bool>
     /// Open edge count per object before repair, in `scene.objects` order.
     priv orig_open_edges: Vec<u64>
     /// Cached stage readiness: 0 = none, 3 = cut+walls+surfaces from analyze, 4 = full slice.
@@ -61,15 +63,21 @@ pub struct engine.Session {
 
 pub fn engine.Session.new(move scene: model.Scene) -> engine.Session {
     let repaired: Vec<str> = []
+    let repaired_flags: Vec<bool> = []
     let orig_open_edges: Vec<u64> = []
     for o in mut scene.objects {
-        orig_open_edges.push(if o.mesh.is_sound() { 0 } else { o.mesh.open_edges() })
-        if o.mesh.is_sound() { continue }
+        if o.mesh.is_sound() {
+            orig_open_edges.push(0)
+            repaired_flags.push(false)
+            continue
+        }
+        orig_open_edges.push(o.mesh.open_edges())
         let fixed = o.mesh.repaired()
         o.mesh = move fixed
         repaired.push(o.name.clone())
+        repaired_flags.push(true)
     }
-    engine.Session { scene, steps: [], repaired, orig_open_edges, ready: 0, last: [], slabs: [], bodies: [], plate: [], supports: [], no_skirt: false }
+    engine.Session { scene, steps: [], repaired, repaired_flags, orig_open_edges, ready: 0, last: [], slabs: [], bodies: [], plate: [], supports: [], no_skirt: false }
 }
 
 /// Every setting as key and value, for finding what changed.
