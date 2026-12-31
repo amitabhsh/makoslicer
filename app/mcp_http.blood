@@ -1,0 +1,577 @@
+/// Streamable HTTP transport for the MakoSlicer MCP server. Uses a non-blocking `Poll` event loop
+/// modeled on `app/server.blood`, with DNS-rebinding and Origin checks, optional Bearer token auth,
+/// and strict request limits.
+namespace makoslicer
+
+priv const MCP_HTTP_MAX_HEAD: u64 = 65_536
+priv const MCP_HTTP_MAX_BODY: u64 = MAX_LINE
+priv const MCP_HTTP_MAX_HELD: u64 = 64_000_000
+priv const MCP_HTTP_MAX_CALLS: u64 = 64
+priv const MCP_HTTP_IDLE_NS: u64 = 30_000_000_000
+priv const MCP_HTTP_LISTENER: u64 = 0xffff_ffff
+priv const MCP_HTTP_VERSION: str = "0.1.0"
+
+/// Parsed bind target for the MCP HTTP listener.
+priv struct McpBind {
+    addr: std.sys.SocketAddr
+    is_loopback: bool
+    host_display: str
+}
+
+/// Parsed HTTP/1.1 request passed to the MCP HTTP dispatcher.
+priv struct McpHttpRequest {
+    method: str
+    target: str
+    host: str
+    origin: str
+    content_type: str
+    authorization: str
+    body: std.bytes.Bytes
+}
+
+/// HTTP-level error returned before or during request dispatch.
+priv struct McpHttpErr {
+    code: u64
+    why: str
+    allow: str
+}
+
+/// One open client socket with buffered request and response bytes.
+priv struct McpHttpCall {
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    open: bool = true
+    since: u64
+}
+
+/// Returns true if every byte of `s` is an ASCII decimal digit and `s` is non-empty.
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Parses a strict non-negative decimal `u16` port string.
+priv fn parse_mcp_port(raw: str, port_str: str) -> u16 fails { makoslicer.Stop } {
+    if !is_ascii_digits(port_str) {
+        fail makoslicer.Stop { why: "Invalid port in MCP HTTP address $raw." }
+    }
+    std.num.parse_u16(port_str) catch {
+        _ => fail makoslicer.Stop { why: "Invalid port in MCP HTTP address $raw." },
+    }
+}
+
+/// Splits a trimmed `HOST:PORT` string into `(host, port_str)`.
+priv fn split_host_port(raw: str, trimmed: str) -> (str, str) fails { makoslicer.Stop } {
+    if trimmed.starts_with(":") {
+        return ("", "${trimmed[1..trimmed.len()]}")
+    }
+    if trimmed.starts_with("[") {
+        let close = trimmed.find("]") catch {
+            std.NotFound { .. } => fail makoslicer.Stop { why: "Invalid MCP HTTP address $raw: missing closing ']'." },
+        }
+        if close + 1 >= trimmed.len() || trimmed.byte(close + 1) != ':' {
+            fail makoslicer.Stop { why: "Invalid MCP HTTP address $raw: expected ':PORT' after ']'." }
+        }
+        return ("${trimmed[0..close + 1]}", "${trimmed[close + 2..trimmed.len()]}")
+    }
+    let colon = trimmed.find(":") catch {
+        std.NotFound { .. } => fail makoslicer.Stop { why: "Invalid MCP HTTP address $raw: expected HOST:PORT." },
+    }
+    let rest: str = "${trimmed[colon + 1..trimmed.len()]}"
+    if rest.contains(":") {
+        fail makoslicer.Stop { why: "Invalid MCP HTTP address $raw: wrap IPv6 addresses in brackets, such as [::1]:7374." }
+    }
+    ("${trimmed[0..colon]}", rest)
+}
+
+/// Parses a bind address for `makoslicer mcp --http HOST:PORT` and classifies loopback targets.
+priv fn parse_mcp_bind(raw: str) -> McpBind fails { makoslicer.Stop } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail makoslicer.Stop { why: "MCP HTTP bind address cannot be empty." }
+    }
+    let (host, port_str) = split_host_port(raw, trimmed)?
+    let port = parse_mcp_port(raw, port_str)?
+    let low = std.text.ascii_lower_str(host)
+    if low.is_empty() || low == "localhost" || low == "127.0.0.1" {
+        return McpBind { addr: std.sys.SocketAddr.localhost(port), is_loopback: true, host_display: "127.0.0.1" }
+    }
+    if low == "[::1]" {
+        return McpBind { addr: std.sys.SocketAddr.localhost_v6(port), is_loopback: true, host_display: "[::1]" }
+    }
+    if low == "0.0.0.0" {
+        return McpBind { addr: std.sys.SocketAddr.unspecified(port), is_loopback: false, host_display: "0.0.0.0" }
+    }
+    if low == "[::]" {
+        return McpBind { addr: std.sys.SocketAddr.unspecified_v6(port), is_loopback: false, host_display: "[::]" }
+    }
+    let parsed = std.sys.SocketAddr.parse(trimmed) catch {
+        std.Malformed { .. } => fail makoslicer.Stop { why: "Invalid MCP HTTP address $raw; use HOST:PORT such as 127.0.0.1:7374, localhost:7374, :7374, [::1]:7374, or 0.0.0.0:7374." },
+    }
+    match parsed {
+        .V4 { ip, .. } => {
+            let oct = ip.octets()
+            let loopback = oct[0] == 127 && oct[1] == 0 && oct[2] == 0 && oct[3] == 1
+            McpBind { addr: parsed, is_loopback: loopback, host_display: ip.text() }
+        },
+        .V6 { ip, .. } => {
+            let loopback = ip.hi == 0 && ip.lo == 1
+            McpBind { addr: parsed, is_loopback: loopback, host_display: "[${ip.text()}]" }
+        },
+    }
+}
+
+/// Refuses malformed tokens and non-loopback HTTP binds without a Bearer token.
+priv fn validate_mcp_bind_auth(bind: McpBind, raw: str, token: str) fails { makoslicer.Stop } {
+    if !token.is_empty() && (token.trim().is_empty() || token.trim() != token) {
+        fail makoslicer.Stop { why: "MCP HTTP Bearer token cannot be empty or have leading/trailing whitespace." }
+    }
+    if !bind.is_loopback && token.trim().is_empty() {
+        fail makoslicer.Stop { why: "Refusing to bind MCP HTTP server to non-loopback address $raw without authentication. Pass --token SECRET or set MAKOSLICER_MCP_TOKEN." }
+    }
+}
+
+/// Compares two byte slices in constant time without short-circuiting on the first mismatch.
+priv fn const_time_eq(a: [u8], b: [u8]) -> bool {
+    let diff: u8 = if a.len() == b.len() { 0 } else { 1 }
+    let max_len = std.num.max(a.len(), b.len())
+    for i in 0..max_len {
+        let ab: u8 = if i < a.len() { a[i] } else { 0 }
+        let bb: u8 = if i < b.len() { b[i] } else { 0 }
+        diff = diff | (ab ^ bb)
+    }
+    diff == 0
+}
+
+/// Checks an `Authorization` header against `expected_token` using constant-time comparison.
+priv fn bearer_authorized(auth_header: str, expected_token: str) -> bool {
+    if expected_token.is_empty() { return true }
+    let raw = std.bytes.trim_ascii(std.bytes.of_str(auth_header).view_of())
+    if raw.len() < 7 { return false }
+    let prefix: [u8; 7] = ['b', 'e', 'a', 'r', 'e', 'r', ' ']
+    for i in 0..7 {
+        if std.text.ascii_lower(raw[i]) != prefix[i] { return false }
+    }
+    let presented = std.bytes.trim_ascii(raw[7..raw.len()])
+    const_time_eq(presented, std.bytes.of_str(expected_token).view_of())
+}
+
+/// Returns true when `raw` Content-Type has media type `application/json` (ignoring parameters).
+priv fn is_json_content_type(raw: str) -> bool {
+    let semi = raw.find(";") catch { std.NotFound { .. } => raw.len() }
+    let media = std.text.ascii_lower_str(raw[0..semi].trim())
+    media == "application/json"
+}
+
+/// Returns true when `host` matches an exact loopback host on `port`.
+priv fn is_loopback_host(host: str, port: u16) -> bool {
+    let low = std.text.ascii_lower_str(host)
+    if low == "127.0.0.1:$port" || low == "localhost:$port" || low == "[::1]:$port" { return true }
+    port == 80 && (low == "127.0.0.1" || low == "localhost" || low == "[::1]")
+}
+
+/// Returns true when `origin` is empty or matches an exact HTTP loopback origin on `port`.
+priv fn is_loopback_origin(origin: str, port: u16) -> bool {
+    if origin.is_empty() { return true }
+    let low = std.text.ascii_lower_str(origin)
+    if low == "http://127.0.0.1:$port" || low == "http://localhost:$port" || low == "http://[::1]:$port" { return true }
+    port == 80 && (low == "http://127.0.0.1" || low == "http://localhost" || low == "http://[::1]")
+}
+
+/// Returns true when `head` contains a bare `\r` or bare `\n` outside a `\r\n` pair.
+priv fn has_bare_crlf(head: [u8]) -> bool {
+    for i in 0..head.len() {
+        let b = head[i]
+        if b == '\r' && (i + 1 >= head.len() || head[i + 1] != '\n') { return true }
+        if b == '\n' && (i == 0 || head[i - 1] != '\r') { return true }
+    }
+    false
+}
+
+/// Returns true when `bytes` is empty or contains only ASCII whitespace.
+priv fn is_blank_ascii(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return false }
+    }
+    true
+}
+
+/// Strips an optional `?query` suffix from a request target.
+priv fn mcp_http_route(target: str) -> str {
+    let query = target.find("?") catch { std.NotFound { .. } => target.len() }
+    "${target[0..query]}"
+}
+
+/// Parses an HTTP/1.1 request in `rx`, or returns `.None` while more bytes are still arriving.
+/// Enforces strict CRLF framing, header/request-line syntax, duplicate headers, Origin, Host,
+/// body size, route, method, Bearer auth, and Content-Type before waiting for body bytes.
+priv fn mcp_http_request_in(rx: [u8], port: u16, is_loopback: bool, token: str) -> Option<McpHttpRequest> fails { McpHttpErr } {
+    let at = std.bytes.find(rx, 0, std.num.min(rx.len(), MCP_HTTP_MAX_HEAD), b"\r\n\r\n")
+    if at + 4 > rx.len() || at >= MCP_HTTP_MAX_HEAD {
+        if rx.len() >= MCP_HTTP_MAX_HEAD {
+            fail McpHttpErr { code: 431, why: "The request's head is too long.", allow: "" }
+        }
+        return .None
+    }
+    if has_bare_crlf(rx[0..at]) {
+        fail McpHttpErr { code: 400, why: "Header lines must end with CRLF.", allow: "" }
+    }
+    let head = std.text.from_utf8_slice(rx[0..at]) catch {
+        std.Malformed { .. } => fail McpHttpErr { code: 400, why: "The request is not valid UTF-8.", allow: "" },
+    }
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[0].is_empty() || words[1].is_empty() || (words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0") {
+        fail McpHttpErr { code: 400, why: "The request line is malformed.", allow: "" }
+    }
+    let r = McpHttpRequest {
+        method: words[0].clone(),
+        target: words[1].clone(),
+        host: "",
+        origin: "",
+        content_type: "",
+        authorization: "",
+        body: std.bytes.Bytes.new(),
+    }
+    let size: u64 = 0
+    let saw_content_length = false
+    let saw_host = false
+    let saw_origin = false
+    let saw_auth = false
+    let saw_ct = false
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") catch {
+            std.NotFound { .. } => fail McpHttpErr { code: 400, why: "Malformed header line.", allow: "" },
+        }
+        let raw_name: str = "${lines[i][0..colon]}"
+        if raw_name.is_empty() || raw_name.contains(" ") || raw_name.contains("\t") {
+            fail McpHttpErr { code: 400, why: "Malformed header name.", allow: "" }
+        }
+        let name = std.text.ascii_lower_str(raw_name)
+        let value = lines[i][colon + 1..lines[i].len()].trim()
+        match name {
+            "host" => {
+                if saw_host { fail McpHttpErr { code: 400, why: "Duplicate Host header.", allow: "" } }
+                saw_host = true
+                r.host = value
+            },
+            "origin" => {
+                if saw_origin { fail McpHttpErr { code: 400, why: "Duplicate Origin header.", allow: "" } }
+                saw_origin = true
+                r.origin = value
+            },
+            "content-type" => {
+                if saw_ct { fail McpHttpErr { code: 400, why: "Duplicate Content-Type header.", allow: "" } }
+                saw_ct = true
+                r.content_type = value
+            },
+            "authorization" => {
+                if saw_auth { fail McpHttpErr { code: 400, why: "Duplicate Authorization header.", allow: "" } }
+                saw_auth = true
+                r.authorization = value
+            },
+            "transfer-encoding" => {
+                fail McpHttpErr { code: 400, why: "Transfer-Encoding is not supported; send Content-Length.", allow: "" }
+            },
+            "content-length" => {
+                if saw_content_length {
+                    fail McpHttpErr { code: 400, why: "Duplicate Content-Length header.", allow: "" }
+                }
+                saw_content_length = true
+                if !is_ascii_digits(value) {
+                    fail McpHttpErr { code: 400, why: "Content-Length is not a valid non-negative integer.", allow: "" }
+                }
+                size = std.num.parse_u64(value) catch {
+                    _ => fail McpHttpErr { code: 400, why: "Content-Length is not a valid non-negative integer.", allow: "" },
+                }
+            },
+            _ => {},
+        }
+    }
+    if !is_loopback_origin(r.origin, port) {
+        fail McpHttpErr { code: 403, why: "Origin is not allowed.", allow: "" }
+    }
+    if is_loopback {
+        if !is_loopback_host(r.host, port) {
+            fail McpHttpErr { code: 403, why: "Host header must match loopback address on port $port.", allow: "" }
+        }
+    } else if r.host.is_empty() {
+        fail McpHttpErr { code: 400, why: "Missing Host header.", allow: "" }
+    }
+    if size > MCP_HTTP_MAX_BODY {
+        fail McpHttpErr { code: 413, why: "The request body is too large.", allow: "" }
+    }
+    let route = mcp_http_route(r.target)
+    if route == "/health" {
+        if r.method != "GET" {
+            fail McpHttpErr { code: 405, why: "Method not allowed on /health; use GET.", allow: "GET" }
+        }
+    } else if route == "/mcp" {
+        if r.method != "POST" {
+            fail McpHttpErr { code: 405, why: "Method not allowed on /mcp; use POST.", allow: "POST" }
+        }
+        if !bearer_authorized(r.authorization, token) {
+            fail McpHttpErr { code: 401, why: "Unauthorized: valid Bearer token required.", allow: "" }
+        }
+        if !is_json_content_type(r.content_type) {
+            fail McpHttpErr { code: 415, why: "Content-Type must be application/json.", allow: "" }
+        }
+    } else {
+        fail McpHttpErr { code: 404, why: "There is nothing at $route.", allow: "" }
+    }
+    if rx.len() - at - 4 < size { return .None }
+    r.body = std.bytes.Bytes.with_capacity(size)
+    r.body.push_bytes(rx[at + 4..at + 4 + size])
+    .Some(r)
+}
+
+/// Reason phrase for HTTP status codes emitted by the MCP HTTP server.
+priv fn mcp_http_reason(code: u64) -> str {
+    match code {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        _ => "Error",
+    }
+}
+
+/// Appends one complete HTTP/1.1 response to `out`.
+priv fn mcp_http_send(mut out: std.bytes.Bytes, code: u64, body: [u8], allow: str) {
+    let reason = mcp_http_reason(code)
+    out.push_str("HTTP/1.1 $code $reason\r\n")
+    if !body.is_empty() {
+        out.push_str("Content-Type: application/json\r\n")
+    }
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    if code == 401 {
+        out.push_str("WWW-Authenticate: Bearer\r\n")
+    }
+    if code == 405 && !allow.is_empty() {
+        out.push_str("Allow: $allow\r\n")
+    }
+    out.push_str("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+}
+
+/// Appends a JSON error response for `err` to `out`.
+priv fn mcp_http_send_err(mut out: std.bytes.Bytes, err: McpHttpErr) {
+    let body = "{\"error\":${std.json.encode(err.why)}}"
+    mcp_http_send(mut out, err.code, std.bytes.of_str(body).view_of(), err.allow)
+}
+
+/// Builds the JSON status payload returned by `GET /health`.
+priv fn mcp_http_health_json(policy: McpPolicy) -> str {
+    let sandboxed = !policy.allow_dirs.is_empty()
+    let tools = tool_count_for(policy.read_only)
+    "{\"ok\":true,\"server\":\"makoslicer\",\"version\":\"$MCP_HTTP_VERSION\",\"read_only\":${policy.read_only},\"sandboxed\":$sandboxed,\"tools\":$tools}"
+}
+
+/// Dispatches one parsed HTTP request to `/health` or `/mcp`.
+priv fn mcp_http_dispatch(r: McpHttpRequest, mut cache: SessionCache, policy: McpPolicy, token: str, mut out: std.bytes.Bytes) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let route = mcp_http_route(r.target)
+    if route == "/health" {
+        if r.method != "GET" {
+            mcp_http_send_err(mut out, McpHttpErr { code: 405, why: "Method not allowed on /health; use GET.", allow: "GET" })
+            return
+        }
+        let body = mcp_http_health_json(policy)
+        mcp_http_send(mut out, 200, std.bytes.of_str(body).view_of(), "")
+        return
+    }
+    if route == "/mcp" {
+        if r.method != "POST" {
+            mcp_http_send_err(mut out, McpHttpErr { code: 405, why: "Method not allowed on /mcp; use POST.", allow: "POST" })
+            return
+        }
+        if !bearer_authorized(r.authorization, token) {
+            mcp_http_send_err(mut out, McpHttpErr { code: 401, why: "Unauthorized: valid Bearer token required.", allow: "" })
+            return
+        }
+        if !is_json_content_type(r.content_type) {
+            mcp_http_send_err(mut out, McpHttpErr { code: 415, why: "Content-Type must be application/json.", allow: "" })
+            return
+        }
+        if is_blank_ascii(r.body.view_of()) {
+            mcp_http_send_err(mut out, McpHttpErr { code: 400, why: "Request body must be a JSON-RPC message.", allow: "" })
+            return
+        }
+        match answer_line_http(r.body.view_of(), mut cache, policy) {
+            .Some(reply) => mcp_http_send(mut out, 200, std.bytes.of_str(reply).view_of(), ""),
+            .None => mcp_http_send(mut out, 202, [], ""),
+        }
+        return
+    }
+    mcp_http_send_err(mut out, McpHttpErr { code: 404, why: "There is nothing at $route.", allow: "" })
+}
+
+/// Serves the MCP server over Streamable HTTP until stopped.
+priv fn mcp_serve_http(raw_addr: str, token: str, policy: McpPolicy) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    let bind = parse_mcp_bind(raw_addr)?
+    validate_mcp_bind_auth(bind, raw_addr, token)?
+    let listener = std.sys.Net.listen(bind.addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => fail makoslicer.Stop { why: "could not listen on $raw_addr" },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("MakoSlicer MCP HTTP is at http://${bind.host_display}:$actual_port/mcp  (Ctrl+C stops it)\n")?
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer {
+        let closed = try std.sys.Poll.close(mut poller)
+        if closed.is_err() { std.sys.Stdio.eprintln("makoslicer: warning: failed to close poller") }
+    }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: MCP_HTTP_LISTENER }, std.sys.Interest.of(.Readable))?
+    let cache = session_cache_new()
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    defer mcp_close_all(move fds)
+    let calls: Vec<McpHttpCall> = []
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))?
+        for i in 0..events.len() {
+            let slot = events[i].token.raw
+            if slot == MCP_HTTP_LISTENER {
+                mcp_accept_all(listener, mut fds, mut calls, mut poller)
+            } else {
+                mcp_turn(slot, mut cache, policy, token, mut fds, mut calls, mut poller, actual_port, bind.is_loopback)
+            }
+        }
+        let now = std.sys.Clock.now()
+        for slot in 0..calls.len() {
+            if calls[slot].open && now > calls[slot].since && now - calls[slot].since > MCP_HTTP_IDLE_NS {
+                mcp_drop_fd(slot, mut fds, mut calls, mut poller)
+            }
+        }
+    }
+}
+
+priv fn mcp_accept_all(listener: std.os.Fd, mut fds: Vec<Option<std.os.Fd>>, mut calls: Vec<McpHttpCall>, mut poller: std.sys.Poller) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    while true {
+        let fd: std.os.Fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(peer) => move peer,
+            .Err(_) => return,
+        }
+        let call = McpHttpCall { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), since: std.sys.Clock.now() }
+        let slot = calls.len()
+        for k in 0..calls.len() {
+            if !calls[k].open {
+                slot = k
+                break
+            }
+        }
+        if slot >= MCP_HTTP_MAX_CALLS {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        if slot == calls.len() {
+            calls.push(move call)
+            fds.push_linear(.Some(move fd))
+        } else {
+            calls[slot] = move call
+            let old = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .Some(move fd))
+            if move old is .Some(gone) { std.sys.Net.close_quiet(move gone) }
+        }
+        let watched = if fds[slot] is .Some(held) {
+            (try std.sys.Poll.register_fd(mut poller, held.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))).is_ok()
+        } else {
+            false
+        }
+        if !watched { mcp_drop_fd(slot, mut fds, mut calls, mut poller) }
+    }
+}
+
+priv fn mcp_drop_fd(slot: u64, mut fds: Vec<Option<std.os.Fd>>, mut calls: Vec<McpHttpCall>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let held = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move held is .Some(fd) {
+        let _ = (try std.sys.Poll.deregister_fd(mut poller, fd.borrow())).is_ok()
+        std.sys.Net.close_quiet(move fd)
+    }
+    calls[slot].open = false
+    calls[slot].rx = std.bytes.Bytes.new()
+    calls[slot].tx = std.bytes.Bytes.new()
+}
+
+priv fn mcp_close_all(move fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move held =>
+        if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+priv fn mcp_turn(slot: u64, mut cache: SessionCache, policy: McpPolicy, token: str, mut fds: Vec<Option<std.os.Fd>>, mut calls: Vec<McpHttpCall>, mut poller: std.sys.Poller, port: u16, is_loopback: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    if !calls[slot].open { return }
+    calls[slot].since = std.sys.Clock.now()
+    if calls[slot].tx.is_empty() {
+        let got = if fds[slot] is .Some(fd) {
+            try std.sys.Net.recv_upto(fd, mut calls[slot].rx, 1_048_576)
+        } else {
+            return
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0 {
+                    mcp_drop_fd(slot, mut fds, mut calls, mut poller)
+                    return
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                    mcp_drop_fd(slot, mut fds, mut calls, mut poller)
+                }
+                return
+            },
+        }
+        let held: u64 = 0
+        for c in calls { held += c.rx.len() }
+        try {
+            if held > MCP_HTTP_MAX_HELD && calls[slot].rx.len() > MCP_HTTP_MAX_HEAD {
+                fail McpHttpErr { code: 413, why: "Too much is being sent at once.", allow: "" }
+            }
+            if mcp_http_request_in(calls[slot].rx.view_of(), port, is_loopback, token)? is .Some(r) {
+                mcp_http_dispatch(r, mut cache, policy, token, mut calls[slot].tx)
+            }
+        } catch {
+            McpHttpErr { code, why, allow } => mcp_http_send_err(mut calls[slot].tx, McpHttpErr { code, why, allow }),
+        }
+        if calls[slot].tx.is_empty() { return }
+        calls[slot].rx = std.bytes.Bytes.new()
+    }
+    let blocked = false
+    while calls[slot].sent < calls[slot].tx.len() && !blocked {
+        let went = if fds[slot] is .Some(fd) {
+            try std.sys.Net.send_from(fd, calls[slot].tx, calls[slot].sent)
+        } else {
+            return
+        }
+        match went {
+            .Ok(n) => calls[slot].sent += n,
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                    mcp_drop_fd(slot, mut fds, mut calls, mut poller)
+                    return
+                }
+                blocked = true
+            },
+        }
+    }
+    if !blocked {
+        mcp_drop_fd(slot, mut fds, mut calls, mut poller)
+        return
+    }
+    let modified = if fds[slot] is .Some(fd) {
+        (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Writable))).is_ok()
+    } else {
+        false
+    }
+    if !modified { mcp_drop_fd(slot, mut fds, mut calls, mut poller) }
+}

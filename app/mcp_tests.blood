@@ -622,3 +622,461 @@ test "mcp find_orientation fails cleanly on invalid settings" {
         }
     }
 }
+
+/// Sends one JSON-RPC request under `policy`, capturing recorded progress notifications.
+priv fn rpc_reply_policy(req: str, policy: McpPolicy) -> (std.json.Value, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
+    provide { std.sys.Stdio.Null } {
+        let cache = session_cache_new()
+        let recorded: Vec<str> = []
+        let reply = answer_line_policy(std.bytes.of_str(req).view_of(), mut cache, policy, false, mut recorded) ?? ""
+        (parse_json(reply)?, recorded)
+    }
+}
+
+/// Calls an MCP tool under `policy` and returns `(is_error, text_payload, structured, progress_lines)`.
+priv fn rpc_call_tool_policy(id: u64, name: str, args_json: str, policy: McpPolicy, meta_json: str) -> (bool, str, Option<std.json.Value>, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
+    let meta_part = if meta_json.is_empty() { "" } else { ",\"_meta\":$meta_json" }
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":$args_json$meta_part}}"
+    let (root, recorded) = rpc_reply_policy(req, policy)?
+    let res = member(root, "result") ?? std.json.Value.Null
+    let is_err = match member(res, "isError") { .Some(.Bool { value }) => value, _ => true }
+    let text = ""
+    if member(res, "content") is .Some(.List { items }) && items.len() > 0 {
+        text = text_member(items[0], "text") ?? ""
+    }
+    (is_err, text, member(res, "structuredContent"), recorded)
+}
+
+test "mcp_policy_from validates directories and canonicalizes paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mako_pol")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sub = dir.join("sub")?
+        let missing = dir.join("missing")?
+        let file = dir.join("plain.txt")?
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.write(file, std.bytes.of_str("hello"))?
+
+        let r_empty = try mcp_policy_from([""], false)
+        assert r_empty.is_err()
+
+        let r_missing = try mcp_policy_from([missing], false)
+        assert r_missing.is_err()
+
+        let r_file = try mcp_policy_from([file], false)
+        assert r_file.is_err()
+
+        let canon = std.sys.Fs.resolve(sub)?
+        let p = mcp_policy_from(["$sub/", canon.clone()], true)?
+        assert p.read_only
+        assert p.allow_dirs.len() == 1
+        assert p.allow_dirs[0] == strip_trailing_slash(canon)
+    }
+}
+
+test "is_within_dir enforces strict path boundaries" {
+    assert is_within_dir("/tmp/allow", "/tmp/allow")
+    assert is_within_dir("/tmp/allow/foo.stl", "/tmp/allow")
+    assert is_within_dir("/tmp/allow/nested/bar.stl", "/tmp/allow")
+    assert !is_within_dir("/tmp/allow2/foo.stl", "/tmp/allow")
+    assert !is_within_dir("/tmp/allow2", "/tmp/allow")
+    assert !is_within_dir("/tmp/allo", "/tmp/allow")
+    assert is_within_dir("/tmp/anything", "/")
+    assert !is_within_dir("rel/path", "/")
+}
+
+test "mcp sandbox enforces allow-dirs across reads, writes, traversal and symlinks" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let root = std.r#test.TempDir.with_prefix("mako_sbx")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let allow1 = root.join("allow")?
+            let allow1_sibling = root.join("allow2")?
+            let allow2 = root.join("extra")?
+            let nested = std.path.join(allow1, "sub")
+            std.sys.Fs.make_dir_all(nested)?
+            std.sys.Fs.make_dir_all(allow1_sibling)?
+            std.sys.Fs.make_dir_all(allow2)?
+
+            let ok_cube = std.path.join(nested, "cube.stl")
+            let ok_prof = std.path.join(allow2, "prof.json")
+            let ok_gc = std.path.join(allow1, "ok.gcode")
+            let sibling_cube = std.path.join(allow1_sibling, "secret.stl")
+            let outside_prof = std.path.join(allow1_sibling, "secret.json")
+            let outside_gc = std.path.join(allow1_sibling, "outside.gcode")
+            let outside_target = std.path.join(allow1_sibling, "target.gcode")
+
+            let cube_bytes = model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0))
+            std.sys.Fs.write(ok_cube, cube_bytes)?
+            std.sys.Fs.write(sibling_cube, cube_bytes)?
+            std.sys.Fs.write(ok_prof, std.bytes.of_str("{}"))?
+            std.sys.Fs.write(outside_prof, std.bytes.of_str("{}"))?
+            std.sys.Fs.write(outside_gc, std.bytes.of_str("M109 S200\nG1 X10 Y10 Z0.2 E1 F1200\n"))?
+            std.sys.Fs.write(outside_target, std.bytes.of_str("keep"))?
+
+            // Symlinks inside allow1 pointing outside allow dirs.
+            let link_model = std.path.join(allow1, "escape.stl")
+            let link_prof = std.path.join(allow1, "escape.json")
+            let link_gc = std.path.join(allow1, "escape.gcode")
+            let link_dir = std.path.join(allow1, "dir_escape")
+            let link_live_out = std.path.join(allow1, "live_out.gcode")
+            let link_dead_out = std.path.join(allow1, "dead_out.gcode")
+            std.sys.Fs.symlink(sibling_cube, link_model)?
+            std.sys.Fs.symlink(outside_prof, link_prof)?
+            std.sys.Fs.symlink(outside_gc, link_gc)?
+            std.sys.Fs.symlink(allow1_sibling, link_dir)?
+            std.sys.Fs.symlink(outside_target, link_live_out)?
+            std.sys.Fs.symlink(std.path.join(allow1_sibling, "new_dead.gcode"), link_dead_out)?
+
+            let policy = mcp_policy_from([allow1.clone(), allow2.clone()], false)?
+
+            // Allowed nested model + second allow-dir profile + output inside allow1.
+            let (e_ok, _, _, _) = rpc_call_tool_policy(1, "slice", "{\"models\":[${std.json.encode(ok_cube)}],\"profiles\":[${std.json.encode(ok_prof)}],\"output\":${std.json.encode(ok_gc)}}", policy, "")?
+            assert !e_ok && std.sys.Fs.exists(ok_gc)?
+            let (e_chk_ok, _, _, _) = rpc_call_tool_policy(2, "check_gcode", "{\"file\":${std.json.encode(ok_gc)}}", policy, "")?
+            assert !e_chk_ok
+
+            // Prefix-boundary trap: /.../allow must NOT permit /.../allow2/secret.stl.
+            let (e_pref, t_pref, _, _) = rpc_call_tool_policy(3, "model_info", "{\"models\":[${std.json.encode(sibling_cube)}]}", policy, "")?
+            assert e_pref && t_pref.contains("outside the allowed directories")
+
+            // .. traversal outside allowed dir.
+            let trav = "$allow1/../allow2/secret.stl"
+            let (e_trav, t_trav, _, _) = rpc_call_tool_policy(4, "model_info", "{\"models\":[${std.json.encode(trav)}]}", policy, "")?
+            assert e_trav && t_trav.contains("outside the allowed directories")
+
+            // Symlink read escapes for model, profile, and gcode.
+            let (e_lm, t_lm, _, _) = rpc_call_tool_policy(5, "model_info", "{\"models\":[${std.json.encode(link_model)}]}", policy, "")?
+            assert e_lm && t_lm.contains("outside the allowed directories")
+            let (e_lp, t_lp, _, _) = rpc_call_tool_policy(6, "slice", "{\"models\":[${std.json.encode(ok_cube)}],\"profiles\":[${std.json.encode(link_prof)}],\"output\":${std.json.encode(std.path.join(allow1, "p.gcode"))}}", policy, "")?
+            assert e_lp && t_lp.contains("outside the allowed directories")
+            let (e_lg, t_lg, _, _) = rpc_call_tool_policy(7, "check_gcode", "{\"file\":${std.json.encode(link_gc)}}", policy, "")?
+            assert e_lg && t_lg.contains("outside the allowed directories")
+
+            // Write through symlinked subdir pointing outside allowed dirs.
+            let via_dir = std.path.join(link_dir, "escaped.gcode")
+            let (e_wd, t_wd, _, _) = rpc_call_tool_policy(8, "slice", "{\"models\":[${std.json.encode(ok_cube)}],\"output\":${std.json.encode(via_dir)}}", policy, "")?
+            assert e_wd && t_wd.contains("outside the allowed directories")
+            assert !std.sys.Fs.exists(std.path.join(allow1_sibling, "escaped.gcode"))?
+
+            // Write to live and dangling symlink inside allowed dir refused with overwrite false and true.
+            for ow in ["false", "true"] {
+                let (e_lo, t_lo, _, _) = rpc_call_tool_policy(9, "slice", "{\"models\":[${std.json.encode(ok_cube)}],\"output\":${std.json.encode(link_live_out)},\"overwrite\":$ow}", policy, "")?
+                assert e_lo && t_lo.contains("symlink")
+                assert std.sys.Fs.read_text(outside_target)? == "keep"
+
+                let (e_do, t_do, _, _) = rpc_call_tool_policy(10, "slice", "{\"models\":[${std.json.encode(ok_cube)}],\"output\":${std.json.encode(link_dead_out)},\"overwrite\":$ow}", policy, "")?
+                assert e_do && t_do.contains("symlink")
+            }
+
+            // Extension check runs before path/allow-dir checks.
+            let (e_ext1, t_ext1, _, _) = rpc_call_tool_policy(11, "model_info", "{\"models\":[\"~/.zshrc\"]}", policy, "")?
+            assert e_ext1 && t_ext1.contains("has to end in")
+            let (e_ext2, t_ext2, _, _) = rpc_call_tool_policy(12, "model_info", "{\"models\":[\"/etc/passwd\"]}", policy, "")?
+            assert e_ext2 && t_ext2.contains("has to end in")
+        }
+    }
+}
+
+test "mcp read-only mode exposes 7 tools and blocks file writes while allowing inline preview" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_ro")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            let out_gc = dir.join("out.gcode")?
+            let out_stl = dir.join("out.stl")?
+            let out_png = dir.join("out.png")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
+
+            let policy = mcp_policy_from([dir.path().clone()], true)?
+            assert tool_count_for(true) == 7 && tool_count_for(false) == 10
+
+            let (list_root, _) = rpc_reply_policy("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", policy)?
+            let list_res = member(list_root, "result") ?? std.json.Value.Null
+            let .Some(.List { items }) = member(list_res, "tools") else { assert false; return }
+            assert items.len() == 7
+            let names: Vec<str> = []
+            for i in 0..items.len() { names.push(text_member(items[i], "name") ?? "") }
+            assert !names.contains("slice")
+            assert !names.contains("calibrate")
+            assert !names.contains("convert_model")
+            assert names.contains("render_preview") && names.contains("compare_settings") && names.contains("find_orientation")
+
+            // Write-only tools refused with isError: true.
+            let (e_sl, t_sl, _, _) = rpc_call_tool_policy(2, "slice", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_gc)}}", policy, "")?
+            assert e_sl && t_sl.contains("read-only")
+            let (e_ca, t_ca, _, _) = rpc_call_tool_policy(3, "calibrate", "{\"kind\":\"temperature\",\"output\":${std.json.encode(out_gc)}}", policy, "")?
+            assert e_ca && t_ca.contains("read-only")
+            let (e_cv, t_cv, _, _) = rpc_call_tool_policy(4, "convert_model", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_stl)}}", policy, "")?
+            assert e_cv && t_cv.contains("read-only")
+
+            // render_preview with output is refused, inline preview succeeds.
+            let (e_po, t_po, _, _) = rpc_call_tool_policy(5, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_png)}}", policy, "")?
+            assert e_po && t_po.contains("read-only")
+            assert !std.sys.Fs.exists(out_png)?
+            let (e_pi, _, sc_pi, _) = rpc_call_tool_policy(6, "render_preview", "{\"models\":[${std.json.encode(cube)}],\"width\":160,\"height\":128,\"return_image\":true}", policy, "")?
+            assert !e_pi && sc_pi is .Some(_)
+        }
+    }
+}
+
+test "mcp prompts list, get, capabilities and validation across modern and older envelopes" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let want_names: [str; 5] = [
+                "prepare-for-print",
+                "fix-printability",
+                "optimize-for-speed",
+                "optimize-for-strength",
+                "calibrate-filament",
+            ]
+
+            // Capabilities advertised in both server/discover and initialize.
+            let disc = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}")?
+            let d_caps = member(member(disc, "result") ?? std.json.Value.Null, "capabilities") ?? std.json.Value.Null
+            assert member(d_caps, "tools") is .Some(_)
+            assert member(d_caps, "prompts") is .Some(_)
+            assert member(d_caps, "resources") is .Some(_)
+
+            let init = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}")?
+            let i_caps = member(member(init, "result") ?? std.json.Value.Null, "capabilities") ?? std.json.Value.Null
+            assert member(i_caps, "tools") is .Some(_)
+            assert member(i_caps, "prompts") is .Some(_)
+            assert member(i_caps, "resources") is .Some(_)
+
+            // prompts/list in modern (2026-07-28) and older (2025-11-25) envelopes.
+            let mod_list = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}")?
+            let mod_res = member(mod_list, "result") ?? std.json.Value.Null
+            assert text_member(mod_res, "resultType") == .Some("complete")
+            assert member(mod_res, "ttlMs") is .Some(_)
+            assert text_member(mod_res, "cacheScope") == .Some("public")
+            let .Some(.List { items: mp }) = member(mod_res, "prompts") else { assert false; return }
+            assert mp.len() == 5
+            for i in 0..5 { assert text_member(mp[i], "name") == .Some(want_names[i].clone()) }
+
+            let old_list = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/list\"}")?
+            let old_res = member(old_list, "result") ?? std.json.Value.Null
+            assert member(old_res, "resultType") is .None
+            let .Some(.List { items: op }) = member(old_res, "prompts") else { assert false; return }
+            assert op.len() == 5
+
+            // prompts/get succeeds for all 5 prompts with required + optional args.
+            let req_cases: [str; 5] = [
+                "{\"name\":\"prepare-for-print\",\"arguments\":{\"model\":\"part.stl\",\"printer\":\"Generic Klipper 250\",\"material\":\"PLA\"}}",
+                "{\"name\":\"fix-printability\",\"arguments\":{\"model\":\"part.stl\",\"printer\":\"Generic Marlin 220\"}}",
+                "{\"name\":\"optimize-for-speed\",\"arguments\":{\"model\":\"part.stl\",\"max_minutes\":\"45\",\"printer\":\"Generic Klipper 350\",\"material\":\"PETG\"}}",
+                "{\"name\":\"optimize-for-strength\",\"arguments\":{\"model\":\"part.stl\",\"printer\":\"Generic Klipper 250\",\"material\":\"ABS\"}}",
+                "{\"name\":\"calibrate-filament\",\"arguments\":{\"material\":\"PETG\",\"printer\":\"Generic Klipper 250\"}}",
+            ]
+            for i in 0..5 {
+                let g = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":${10 + i},\"method\":\"prompts/get\",\"params\":${req_cases[i]}}")?
+                let g_res = member(g, "result") ?? std.json.Value.Null
+                let .Some(.List { items: msgs }) = member(g_res, "messages") else { assert false; return }
+                assert msgs.len() == 1
+                assert text_member(msgs[0], "role") == .Some("user")
+                let content = member(msgs[0], "content") ?? std.json.Value.Null
+                let txt = text_member(content, "text") ?? ""
+                assert txt.len() > 40
+            }
+
+            // Unknown prompt name and missing required arg return -32602.
+            let bad_name = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"prompts/get\",\"params\":{\"name\":\"does-not-exist\"}}")?
+            assert json_num(member(bad_name, "error") ?? std.json.Value.Null, "code") == .Some(-32602.0)
+
+            let bad_arg = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"prompts/get\",\"params\":{\"name\":\"prepare-for-print\",\"arguments\":{}}}")?
+            assert json_num(member(bad_arg, "error") ?? std.json.Value.Null, "code") == .Some(-32602.0)
+
+            let bad_cal = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"prompts/get\",\"params\":{\"name\":\"calibrate-filament\",\"arguments\":{\"material\":\"  \"}}}")?
+            assert json_num(member(bad_cal, "error") ?? std.json.Value.Null, "code") == .Some(-32602.0)
+        }
+    }
+}
+
+test "mcp resources list, read all 4 uris and return -32002 on unknown uri" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let want_uris: [str; 4] = [
+                "makoslicer://presets",
+                "makoslicer://variants",
+                "makoslicer://materials",
+                "makoslicer://settings",
+            ]
+            let r_list = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}")?
+            let l_res = member(r_list, "result") ?? std.json.Value.Null
+            assert text_member(l_res, "resultType") == .Some("complete")
+            let .Some(.List { items }) = member(l_res, "resources") else { assert false; return }
+            assert items.len() == 4
+            for i in 0..4 {
+                assert text_member(items[i], "uri") == .Some(want_uris[i].clone())
+                assert text_member(items[i], "mimeType") == .Some("application/json")
+            }
+
+            // Read presets
+            let rp = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"makoslicer://presets\"}}")?
+            let .Some(.List { items: pc }) = member(member(rp, "result") ?? std.json.Value.Null, "contents") else { assert false; return }
+            let presets_obj = parse_json(text_member(pc[0], "text") ?? "")?
+            let .Some(.List { items: presets }) = member(presets_obj, "presets") else { assert false; return }
+            assert presets.len() == 3
+            assert text_member(presets[0], "gcode_flavor") == .Some("marlin")
+            assert member(presets[0], "bed_size_mm") is .Some(.List { .. })
+
+            // Read variants
+            let rv = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"makoslicer://variants\"}}")?
+            let .Some(.List { items: vc }) = member(member(rv, "result") ?? std.json.Value.Null, "contents") else { assert false; return }
+            let variants_obj = parse_json(text_member(vc[0], "text") ?? "")?
+            let .Some(.List { items: variants }) = member(variants_obj, "variants") else { assert false; return }
+            assert variants.len() == 3
+            assert text_member(variants[0], "name") == .Some("0.12 Fine")
+            assert member(variants[0], "overrides") is .Some(.Object { .. })
+
+            // Read materials
+            let rm = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"makoslicer://materials\"}}")?
+            let .Some(.List { items: mc }) = member(member(rm, "result") ?? std.json.Value.Null, "contents") else { assert false; return }
+            let materials_obj = parse_json(text_member(mc[0], "text") ?? "")?
+            let .Some(.List { items: materials }) = member(materials_obj, "materials") else { assert false; return }
+            assert materials.len() == 5
+            assert text_member(materials[0], "name") == .Some("PLA")
+            assert member(materials[0], "overrides") is .Some(.Object { .. })
+
+            // Read settings (177 total)
+            let rs = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"makoslicer://settings\"}}")?
+            let .Some(.List { items: sc }) = member(member(rs, "result") ?? std.json.Value.Null, "contents") else { assert false; return }
+            let settings_obj = parse_json(text_member(sc[0], "text") ?? "")?
+            assert json_num(settings_obj, "total") == .Some(177.0)
+            let .Some(.List { items: settings }) = member(settings_obj, "settings") else { assert false; return }
+            assert settings.len() == 177
+            assert member(settings_obj, "categories") is .Some(.List { .. })
+
+            // Unknown URI returns -32002 with data.uri.
+            let ru = rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"makoslicer://missing\"}}")?
+            let err = member(ru, "error") ?? std.json.Value.Null
+            assert json_num(err, "code") == .Some(-32002.0)
+            assert text_member(member(err, "data") ?? std.json.Value.Null, "uri") == .Some("makoslicer://missing")
+        }
+    }
+}
+
+test "mcp notifications/progress emits monotonic updates only when progressToken is present" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_prog")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(10.0, 10.0, 20.0)))?
+            let policy = mcp_policy_open()
+
+            let cmp_args = "{\"models\":[${std.json.encode(cube)}],\"variants\":[{\"name\":\"a\",\"settings\":{\"layer_height\":0.2}},{\"name\":\"b\",\"settings\":{\"layer_height\":0.28}},{\"name\":\"c\",\"settings\":{\"wall_loops\":3}}]}"
+
+            // Without progressToken: 0 notifications.
+            let (e0, _, _, p0) = rpc_call_tool_policy(1, "compare_settings", cmp_args, policy, "")?
+            assert !e0 && p0.is_empty()
+
+            // String progressToken: 3 monotonic notifications (1..=3).
+            let (e1, _, _, p1) = rpc_call_tool_policy(2, "compare_settings", cmp_args, policy, "{\"progressToken\":\"cmp-tok\"}")?
+            assert !e1 && p1.len() == 3
+            for i in 0..3 {
+                let n = parse_json(p1[i])?
+                assert text_member(n, "method") == .Some("notifications/progress")
+                let params = member(n, "params") ?? std.json.Value.Null
+                assert text_member(params, "progressToken") == .Some("cmp-tok")
+                assert json_num(params, "progress") == .Some((i + 1).to_f64())
+                assert json_num(params, "total") == .Some(3.0)
+                assert text_member(params, "message") is .Some(_)
+            }
+
+            // Numeric progressToken: 3 monotonic notifications.
+            let (e2, _, _, p2) = rpc_call_tool_policy(3, "compare_settings", cmp_args, policy, "{\"progressToken\":42}")?
+            assert !e2 && p2.len() == 3
+            let n0 = parse_json(p2[0])?
+            assert json_num(member(n0, "params") ?? std.json.Value.Null, "progressToken") == .Some(42.0)
+
+            // find_orientation with evaluate_slice: true and 2 custom candidates -> 1 geom + 2 slices = 3.
+            let ori_args = "{\"models\":[${std.json.encode(cube)}],\"goal\":\"fastest\",\"top_n\":2,\"candidates\":[[0,0,0],[90,0,0]],\"evaluate_slice\":true}"
+            let (e3, _, _, p3) = rpc_call_tool_policy(4, "find_orientation", ori_args, policy, "{\"progressToken\":\"ori-1\"}")?
+            assert !e3 && p3.len() == 3
+            for i in 0..3 {
+                let n = parse_json(p3[i])?
+                let params = member(n, "params") ?? std.json.Value.Null
+                assert text_member(params, "progressToken") == .Some("ori-1")
+                assert json_num(params, "progress") == .Some((i + 1).to_f64())
+                assert json_num(params, "total") == .Some(3.0)
+            }
+
+            // find_orientation without progressToken -> 0 notifications.
+            let (e4, _, _, p4) = rpc_call_tool_policy(5, "find_orientation", ori_args, policy, "")?
+            assert !e4 && p4.is_empty()
+        }
+    }
+}
+
+test "sandbox rejects unresolved parent-traversal segments for reads and writes" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_m2")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let allow = root.join("allow")?
+        std.sys.Fs.make_dir_all(allow)?
+        let policy = mcp_policy_from([allow.clone()], false)?
+
+        let read_trav = "$allow/missing/../../outside/x.stl"
+        let r_read = try check_read_path(policy, read_trav)
+        assert r_read.is_err()
+        if r_read is .Err(Stop { why }) { assert why.contains("outside the allowed directories") }
+
+        let write_trav = "$allow/missing/../../outside/x.gcode"
+        let r_write = try check_write_path(policy, write_trav)
+        assert r_write.is_err()
+        if r_write is .Err(Stop { why }) { assert why.contains("outside the allowed directories") }
+    }
+}
+
+test "save_mcp enforces replace, refuses symlinks, and replaces atomically without mutating hardlink targets" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_save")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let target = root.join("out.gcode")?
+        let sym = root.join("sym.gcode")?
+        let real = root.join("real.gcode")?
+        std.sys.Fs.write(real, std.bytes.of_str("original"))?
+        std.sys.Fs.symlink(real, sym)?
+
+        let open_pol = mcp_policy_open()
+        let saved = save_mcp(open_pol, target, false, b"first")?
+        assert std.sys.Fs.read_text(saved)? == "first"
+
+        let r_exists = try save_mcp(open_pol, target, false, b"second")
+        assert r_exists.is_err()
+        if r_exists is .Err(Stop { why }) { assert why.contains("exists already") }
+        assert std.sys.Fs.read_text(target)? == "first"
+
+        let r_sym_ow = try save_mcp(open_pol, sym, true, b"clobber")
+        assert r_sym_ow.is_err()
+        if r_sym_ow is .Err(Stop { why }) { assert why.contains("not an ordinary file") }
+        assert std.sys.Fs.read_text(real)? == "original"
+
+        let r_sym_no = try save_mcp(open_pol, sym, false, b"clobber")
+        assert r_sym_no.is_err()
+        if r_sym_no is .Err(Stop { why }) { assert why.contains("exists already") }
+        assert std.sys.Fs.read_text(real)? == "original"
+
+        let _ = save_mcp(open_pol, target, true, b"second")?
+        assert std.sys.Fs.read_text(target)? == "second"
+
+        let hard = root.join("hard.gcode")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(hard))?
+        let _ = save_mcp(open_pol, target, true, b"replaced")?
+        assert std.sys.Fs.read_text(target)? == "replaced"
+        assert std.sys.Fs.read_text(hard)? == "second"
+
+        let sbx_pol = mcp_policy_from([root.path().clone()], false)?
+        let r_sbx_sym = try save_mcp(sbx_pol, sym, true, b"clobber")
+        assert r_sbx_sym.is_err()
+        if r_sbx_sym is .Err(Stop { why }) { assert why.contains("symlink") }
+        assert std.sys.Fs.read_text(real)? == "original"
+
+        assert std.text.from_utf8(read_file(target)?)? == "replaced"
+        let r_dir = try read_file(root.path().clone())
+        assert r_dir.is_err()
+        if r_dir is .Err(Stop { why }) { assert why.contains("not a file") }
+    }
+}

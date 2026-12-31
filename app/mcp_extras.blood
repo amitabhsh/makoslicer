@@ -1,0 +1,383 @@
+/// MCP security policy (directory sandboxing and read-only mode), progress notifications,
+/// prompts (`prompts/list`, `prompts/get`), and resources (`resources/list`, `resources/read`).
+namespace makoslicer
+
+/// Access control policy enforced across MCP tool calls.
+priv struct McpPolicy {
+    allow_dirs: Vec<str>
+    read_only: bool
+}
+
+/// JSON-RPC error payload with optional structured `data` JSON.
+priv struct RpcErr {
+    code: i64
+    message: str
+    data: Option<str>
+}
+
+/// Tracks optional MCP progress notifications for one request.
+priv struct Progress {
+    token: Option<str>
+    emit_stdio: bool
+    record: bool
+    sent: Vec<str>
+}
+
+/// Default unrestricted read-write MCP policy.
+priv fn mcp_policy_open() -> McpPolicy {
+    McpPolicy { allow_dirs: [], read_only: false }
+}
+
+/// Builds a validated MCP policy from raw allowed directory paths and a read-only flag.
+priv fn mcp_policy_from(raw_dirs: [str], read_only: bool) -> McpPolicy needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+    let dirs: Vec<str> = []
+    for raw in raw_dirs {
+        if raw.is_empty() {
+            fail makoslicer.Stop { why: "Allowed directory path cannot be empty." }
+        }
+        let expanded = if raw == "~" {
+            if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+                home
+            } else {
+                fail makoslicer.Stop { why: "HOME is not set, so ~ can't be expanded." }
+            }
+        } else {
+            expand_home(raw)?
+        }
+        let resolved = std.sys.Fs.resolve(expanded) catch {
+            std.sys.IoError { .. } => fail makoslicer.Stop { why: "Allowed directory $raw does not exist or cannot be resolved." },
+        }
+        let st = std.sys.Fs.stat(resolved) catch {
+            std.sys.IoError { .. } => fail makoslicer.Stop { why: "Allowed directory $raw cannot be inspected." },
+        }
+        if st.kind != .Dir {
+            fail makoslicer.Stop { why: "Allowed directory $raw is not a directory." }
+        }
+        let clean = strip_trailing_slash(resolved)
+        if !dirs.contains(clean) { dirs.push(clean) }
+    }
+    McpPolicy { allow_dirs: move dirs, read_only }
+}
+
+/// Returns true for MCP tools that always write files to disk.
+priv fn is_write_only_tool(name: str) -> bool {
+    name == "slice" || name == "calibrate" || name == "convert_model"
+}
+
+/// Number of tools exposed by `tools/list` under the given read-only setting.
+priv fn tool_count_for(read_only: bool) -> u64 {
+    if read_only { 7 } else { 10 }
+}
+
+/// Removes trailing `/` characters unless the path is root `"/"`.
+priv fn strip_trailing_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' { end -= 1 }
+    if end == p.len() { p.clone() } else { "${p[0..end]}" }
+}
+
+/// Returns true when `path` equals `dir` or lies strictly underneath `dir` on a `/` boundary.
+priv fn is_within_dir(path: str, dir: str) -> bool {
+    if dir == "/" { return path.starts_with("/") }
+    path == dir || (path.len() > dir.len() && path.starts_with(dir) && path.byte(dir.len()) == '/')
+}
+
+/// Returns true when `path` lies within any allowed root in `dirs`.
+priv fn any_within_dir(path: str, dirs: [str]) -> bool {
+    for d in dirs {
+        if is_within_dir(path, d) { return true }
+    }
+    false
+}
+
+/// Returns true when any `/`-separated segment of `path` is `".."`.
+priv fn has_parent_segment(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+/// Resolves the nearest existing ancestor directory of `path`.
+priv fn resolve_existing_ancestor(path: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = path.clone()
+    for _ in 0..256 {
+        let parent = std.path.parent(cur) catch { NotFound { .. } => "." }
+        let next = if parent.is_empty() { "." } else { parent }
+        if (try std.sys.Fs.resolve(next)) is .Ok(resolved) {
+            return .Some(strip_trailing_slash(resolved))
+        }
+        if next == cur || next == "." || next == "/" { return .None }
+        cur = next
+    }
+    .None
+}
+
+/// Verifies that a read path lies within `policy.allow_dirs` when sandboxing is enabled.
+priv fn check_read_path(policy: McpPolicy, path: str) -> str needs { std.sys.Fs } fails { makoslicer.Stop } {
+    if policy.allow_dirs.is_empty() { return path.clone() }
+    if (try std.sys.Fs.resolve(path)) is .Ok(resolved) {
+        if any_within_dir(strip_trailing_slash(resolved), policy.allow_dirs) {
+            return resolved
+        }
+        fail makoslicer.Stop { why: "$path is outside the allowed directories." }
+    }
+    if has_parent_segment(path) {
+        fail makoslicer.Stop { why: "$path is outside the allowed directories." }
+    }
+    if resolve_existing_ancestor(path) is .Some(ancestor) {
+        if any_within_dir(ancestor, policy.allow_dirs) {
+            return path.clone()
+        }
+    }
+    fail makoslicer.Stop { why: "$path is outside the allowed directories." }
+}
+
+/// Verifies that a write path lies within `policy.allow_dirs` and does not target a symlink.
+priv fn check_write_path(policy: McpPolicy, path: str) -> str needs { std.sys.Fs } fails { makoslicer.Stop } {
+    if policy.allow_dirs.is_empty() { return path.clone() }
+    let file_name = std.path.file_name(path) catch {
+        NotFound { .. } => fail makoslicer.Stop { why: "$path is not a valid output file path." },
+    }
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        fail makoslicer.Stop { why: "$path is not a valid output file path." }
+    }
+    let parent_raw = std.path.parent(path) catch { NotFound { .. } => "." }
+    let parent = if parent_raw.is_empty() { "." } else { parent_raw }
+    if (try std.sys.Fs.resolve(parent)) is .Ok(resolved_parent) {
+        if !any_within_dir(strip_trailing_slash(resolved_parent), policy.allow_dirs) {
+            fail makoslicer.Stop { why: "$path is outside the allowed directories." }
+        }
+        let canonical_target = std.path.join(resolved_parent, file_name)
+        let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(canonical_target)?) } catch { std.sys.IoError { .. } => .None }
+        if existing is .Some(st) && st.kind == .Symlink {
+            fail makoslicer.Stop { why: "$path is a symlink and cannot be written inside allowed directories (not an ordinary file)." }
+        }
+        return canonical_target
+    }
+    if has_parent_segment(path) {
+        fail makoslicer.Stop { why: "$path is outside the allowed directories." }
+    }
+    if resolve_existing_ancestor(parent) is .Some(ancestor) {
+        if !any_within_dir(ancestor, policy.allow_dirs) {
+            fail makoslicer.Stop { why: "$path is outside the allowed directories." }
+        }
+        fail makoslicer.Stop { why: "$path cannot be written; its folder does not exist." }
+    }
+    fail makoslicer.Stop { why: "$path is outside the allowed directories." }
+}
+
+/// Progress sink that emits nothing.
+priv fn progress_none() -> Progress {
+    Progress { token: .None, emit_stdio: false, record: false, sent: [] }
+}
+
+/// Progress sink that writes JSON-RPC notifications directly to stdout.
+priv fn progress_stdio(token: Option<str>) -> Progress {
+    Progress { token: token.clone(), emit_stdio: true, record: false, sent: [] }
+}
+
+/// Progress sink that records JSON-RPC notification lines in memory for tests.
+priv fn progress_record(token: Option<str>) -> Progress {
+    Progress { token: token.clone(), emit_stdio: false, record: true, sent: [] }
+}
+
+/// Extracts a JSON-encoded string or raw numeric `progressToken` from request `_meta`.
+priv fn progress_token_in(meta: std.json.Value) -> Option<str> {
+    let .Some(tok) = member(meta, "progressToken") else { return .None }
+    match tok {
+        .Str { value } => .Some(std.json.encode(value.clone())),
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+/// Emits one `notifications/progress` message when the request supplied a `progressToken`.
+priv fn progress_emit(mut p: Progress, done: u64, total: u64, message: str) needs { std.sys.Stdio } {
+    let .Some(tok) = p.token.clone() else { return }
+    let line = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":$tok,\"progress\":$done,\"total\":$total,\"message\":${std.json.encode(message)}}}"
+    if p.emit_stdio {
+        std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => { p.emit_stdio = false } }
+    }
+    if p.record {
+        p.sent.push(move line)
+    }
+}
+
+/// Deterministic JSON array returned by `prompts/list`.
+priv fn prompts_list_json() -> str {
+    let prompts: Vec<str> = [
+        "{\"name\":\"prepare-for-print\",\"title\":\"Prepare model for print\",\"description\":\"End-to-end pre-flight workflow from inspecting geometry to slicing and reviewing the G-code.\",\"arguments\":[{\"name\":\"model\",\"description\":\"Path to an STL, 3MF or OBJ model file.\",\"required\":true},{\"name\":\"printer\",\"description\":\"Optional printer preset name from makoslicer://presets.\",\"required\":false},{\"name\":\"material\",\"description\":\"Optional material preset name from makoslicer://materials.\",\"required\":false}]}",
+        "{\"name\":\"fix-printability\",\"title\":\"Diagnose and fix printability\",\"description\":\"Runs DFM printability checks, explores better orientations, and confirms the result visually.\",\"arguments\":[{\"name\":\"model\",\"description\":\"Path to an STL, 3MF or OBJ model file.\",\"required\":true},{\"name\":\"printer\",\"description\":\"Optional printer preset name from makoslicer://presets.\",\"required\":false}]}",
+        "{\"name\":\"optimize-for-speed\",\"title\":\"Optimize for print speed\",\"description\":\"Compares layer height, infill and speed settings against a target print time without writing G-code.\",\"arguments\":[{\"name\":\"model\",\"description\":\"Path to an STL, 3MF or OBJ model file.\",\"required\":true},{\"name\":\"max_minutes\",\"description\":\"Optional target maximum print time in minutes.\",\"required\":false},{\"name\":\"printer\",\"description\":\"Optional printer preset name from makoslicer://presets.\",\"required\":false},{\"name\":\"material\",\"description\":\"Optional material preset name from makoslicer://materials.\",\"required\":false}]}",
+        "{\"name\":\"optimize-for-strength\",\"title\":\"Optimize for mechanical strength\",\"description\":\"Balances wall loops, infill density/pattern, and print orientation for stronger parts.\",\"arguments\":[{\"name\":\"model\",\"description\":\"Path to an STL, 3MF or OBJ model file.\",\"required\":true},{\"name\":\"printer\",\"description\":\"Optional printer preset name from makoslicer://presets.\",\"required\":false},{\"name\":\"material\",\"description\":\"Optional material preset name from makoslicer://materials.\",\"required\":false}]}",
+        "{\"name\":\"calibrate-filament\",\"title\":\"Calibrate a filament\",\"description\":\"Generates a structured suite of calibration prints for dialing in a filament on a printer.\",\"arguments\":[{\"name\":\"material\",\"description\":\"Material preset or filament name (for example PLA, PETG, ABS, ASA, TPU).\",\"required\":true},{\"name\":\"printer\",\"description\":\"Optional printer preset name from makoslicer://presets.\",\"required\":false}]}",
+    ]
+    "[${std.text.join(prompts, ",")}]"
+}
+
+/// Validates string-valued prompt `arguments` from a `prompts/get` request.
+priv fn prompt_args_map(params: std.json.Value) -> Result<Map<str, str>, RpcErr> {
+    let out: Map<str, str> = Map.new()
+    let .Some(raw) = member(params, "arguments") else { return .Ok(out) }
+    if raw is .Null { return .Ok(out) }
+    let .Object { keys, values } = raw else {
+        return .Err(RpcErr { code: -32602, message: "arguments has to be a JSON object of string values.", data: .None })
+    }
+    for i in 0..keys.len() {
+        let .Str { value } = values[i] else {
+            return .Err(RpcErr { code: -32602, message: "Prompt argument ${keys[i]} has to be a string.", data: .None })
+        }
+        out.insert(keys[i].clone(), value.clone())
+    }
+    .Ok(out)
+}
+
+/// Fetches a required non-empty prompt argument.
+priv fn require_prompt_arg(args: Map<str, str>, key: str) -> Result<str, RpcErr> {
+    if args.get_view(key) is .Some(v) && !v.trim().is_empty() {
+        return .Ok(v.to_owned())
+    }
+    .Err(RpcErr { code: -32602, message: "Missing required prompt argument: $key.", data: .None })
+}
+
+/// Formats an optional `printer` / `material` hint suffix for prompt instructions.
+priv fn prompt_setup_note(args: Map<str, str>) -> str {
+    let parts: Vec<str> = []
+    if args.get_view("printer") is .Some(p) && !p.trim().is_empty() { parts.push("preset=\"$p\"") }
+    if args.get_view("material") is .Some(m) && !m.trim().is_empty() { parts.push("material=\"$m\"") }
+    if parts.is_empty() { "" } else { " Use ${std.text.join(parts, ", ")}." }
+}
+
+/// Builds the JSON result body for `prompts/get`, returning `-32602` on invalid parameters.
+priv fn prompt_get_body(params: std.json.Value) -> Result<str, RpcErr> {
+    let .Some(name) = text_member(params, "name") else {
+        return .Err(RpcErr { code: -32602, message: "Missing required parameter: name.", data: .None })
+    }
+    let args = match prompt_args_map(params) { .Ok(m) => m, .Err(e) => return .Err(e) }
+    let setup = prompt_setup_note(args)
+    let (desc, text) = match name {
+        "prepare-for-print" => {
+            let model = match require_prompt_arg(args, "model") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            (
+                "End-to-end pre-flight workflow from inspecting geometry to slicing and reviewing the G-code.",
+                "Prepare the 3D model $model for printing using MakoSlicer.$setup Follow this workflow step by step:\n1. Call model_info on $model to check dimensions, volume, triangle count, and whether the mesh is closed.\n2. Call analyze_printability to detect overhangs, floating islands, bridges, bed adhesion risks, and thin walls.\n3. Call find_orientation (goal \"balanced\") to check whether rotating the model improves printability or print time.\n4. Call compare_settings to compare at least two practical options (such as quality vs speed, or with/without supports).\n5. Call render_preview on the chosen orientation and settings to visually inspect the toolpaths.\n6. Ask the user to confirm the printer, material, and output path, then call slice to write the G-code.\n7. Call check_gcode on the output file and report every warning, ignored setting, print time, and filament estimate.",
+            )
+        }
+        "fix-printability" => {
+            let model = match require_prompt_arg(args, "model") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            (
+                "Runs DFM printability checks, explores better orientations, and confirms the result visually.",
+                "Diagnose and fix printability issues for $model using MakoSlicer.$setup Follow this workflow:\n1. Call analyze_printability on $model and summarize every issue (bed fit, floating islands, overhangs, bridges, adhesion, thin walls) and recommended setting.\n2. Call find_orientation with goal \"min_supports\" and again with \"max_adhesion\" if bed contact is low.\n3. Re-run analyze_printability with the top candidate orientation and any needed support/brim settings.\n4. Call render_preview to confirm visually that problematic regions are supported or eliminated.\n5. Summarize the concrete changes (rotate, settings, warnings) and ask before slicing to disk.",
+            )
+        }
+        "optimize-for-speed" => {
+            let model = match require_prompt_arg(args, "model") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let target = if args.get_view("max_minutes") is .Some(mm) && !mm.trim().is_empty() {
+                " Aim for at most $mm minutes."
+            } else {
+                ""
+            }
+            (
+                "Compares layer height, infill and speed settings against a target print time without writing G-code.",
+                "Optimize print speed for $model using MakoSlicer.$setup$target Follow this workflow:\n1. Call model_info and find_orientation (goal \"fastest\") to see whether a flatter orientation cuts print time.\n2. Call compare_settings with a sweep of variants changing layer_height, sparse_infill_density, wall_loops, and speeds (use list_settings if you need exact keys).\n3. Present a concise comparison table of print_time, filament_g, layers, and warnings for each variant.\n4. Call render_preview on the fastest acceptable option to verify toolpaths look clean before offering to call slice.",
+            )
+        }
+        "optimize-for-strength" => {
+            let model = match require_prompt_arg(args, "model") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            (
+                "Balances wall loops, infill density/pattern, and print orientation for stronger parts.",
+                "Optimize mechanical strength for $model using MakoSlicer.$setup Follow this workflow:\n1. Call model_info and analyze_printability on $model.\n2. Call find_orientation (evaluate_slice true) to check orientation options that maximize bed contact and avoid weak layer seams along expected loads.\n3. Call compare_settings across variants varying wall_loops, top_shell_layers, bottom_shell_layers, sparse_infill_density, and sparse_infill_pattern.\n4. Weigh strength tradeoffs against print_time and filament_g, and render_preview the recommended configuration before asking to slice.",
+            )
+        }
+        "calibrate-filament" => {
+            let material = match require_prompt_arg(args, "material") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            (
+                "Generates a structured suite of calibration prints for dialing in a filament on a printer.",
+                "Plan a filament calibration suite for $material using MakoSlicer.$setup Follow this workflow:\n1. Read makoslicer://materials (or call list_settings) to confirm baseline temperatures, flow ratio, and volumetric speed limits.\n2. Propose an ordered calibration sequence using calibrate (for example temperature, flow, pressure-advance, retraction, max-flow).\n3. Ask the user for their printer preset and output directory before calling calibrate to write each .gcode file.\n4. After writing each file, call check_gcode and summarize the tested range (from, to, step), print time, filament usage, and what to inspect on the print.",
+            )
+        }
+        _ => return .Err(RpcErr { code: -32602, message: "There is no prompt called $name.", data: .None }),
+    }
+    .Ok("\"description\":${std.json.encode(desc)},\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}]")
+}
+
+/// Deterministic JSON array returned by `resources/list`.
+priv fn resources_list_json() -> str {
+    let resources: Vec<str> = [
+        "{\"uri\":\"makoslicer://presets\",\"name\":\"presets\",\"title\":\"Printer presets\",\"description\":\"Built-in generic printer presets with bed size, G-code flavor, nozzle diameter, and motion limits.\",\"mimeType\":\"application/json\"}",
+        "{\"uri\":\"makoslicer://variants\",\"name\":\"variants\",\"title\":\"Process variants\",\"description\":\"Built-in process quality/speed variants and their setting overrides.\",\"mimeType\":\"application/json\"}",
+        "{\"uri\":\"makoslicer://materials\",\"name\":\"materials\",\"title\":\"Material presets\",\"description\":\"Built-in filament material presets and their setting overrides.\",\"mimeType\":\"application/json\"}",
+        "{\"uri\":\"makoslicer://settings\",\"name\":\"settings\",\"title\":\"All slicer settings\",\"description\":\"Complete catalog of MakoSlicer settings with types, units, ranges, defaults, choices, and help text.\",\"mimeType\":\"application/json\"}",
+    ]
+    "[${std.text.join(resources, ",")}]"
+}
+
+/// Serializes `Vec<(str, str)>` override pairs as a JSON object.
+priv fn overrides_json(pairs: [(str, str)]) -> str {
+    let rows: Vec<str> = [
+        "${std.json.encode(kv.0.clone())}:${std.json.encode(kv.1.clone())}"
+        for kv in pairs
+    ]
+    "{${std.text.join(rows, ",")}}"
+}
+
+/// Builds the JSON payload for `makoslicer://presets`.
+priv fn presets_resource_json() -> str {
+    let rows: Vec<str> = []
+    for p in conf.presets() {
+        let s = p.1
+        let bed = "[${plain(s.bed_size_x)},${plain(s.bed_size_y)},${plain(s.printable_height)}]"
+        let speeds = "{\"x\":${plain(s.machine_max_speed_x)},\"y\":${plain(s.machine_max_speed_y)},\"z\":${plain(s.machine_max_speed_z)},\"e\":${plain(s.machine_max_speed_e)}}"
+        let accels = "{\"x\":${plain(s.machine_max_acceleration_x)},\"y\":${plain(s.machine_max_acceleration_y)},\"z\":${plain(s.machine_max_acceleration_z)},\"e\":${plain(s.machine_max_acceleration_e)}}"
+        let jerks = "{\"x\":${plain(s.machine_max_jerk_x)},\"y\":${plain(s.machine_max_jerk_y)}}"
+        rows.push("{\"name\":${std.json.encode(p.0.clone())},\"bed_size_mm\":$bed,\"gcode_flavor\":${std.json.encode(conf.Flavor.name(s.gcode_flavor))},\"nozzle_diameter_mm\":${plain(s.nozzle_diameter)},\"max_speed_mm_s\":$speeds,\"max_accel_mm_s2\":$accels,\"max_jerk_mm_s\":$jerks}")
+    }
+    "{\"presets\":[${std.text.join(rows, ",")}]}"
+}
+
+/// Builds the JSON payload for `makoslicer://variants`.
+priv fn variants_resource_json() -> str {
+    let rows: Vec<str> = []
+    for name in conf.variants() {
+        let ov = conf.variant_overrides(name) ?? []
+        rows.push("{\"name\":${std.json.encode(name.clone())},\"overrides\":${overrides_json(ov)}}")
+    }
+    "{\"variants\":[${std.text.join(rows, ",")}]}"
+}
+
+/// Builds the JSON payload for `makoslicer://materials`.
+priv fn materials_resource_json() -> str {
+    let rows: Vec<str> = []
+    for name in conf.materials() {
+        let ov = conf.material_overrides(name) ?? []
+        rows.push("{\"name\":${std.json.encode(name.clone())},\"overrides\":${overrides_json(ov)}}")
+    }
+    "{\"materials\":[${std.text.join(rows, ",")}]}"
+}
+
+/// Builds the JSON payload for `makoslicer://settings`.
+priv fn settings_resource_json() -> str {
+    let groups: Vec<str> = []
+    let items: Vec<str> = []
+    for k in conf.keys() {
+        if !groups.contains(k.category) { groups.push(k.category.clone()) }
+        items.push(key_json(k))
+    }
+    "{\"categories\":${list_of(groups)},\"total\":${items.len()},\"settings\":[${std.text.join(items, ",")}]}"
+}
+
+/// Builds the JSON result body for `resources/read`.
+priv fn resource_read_body(params: std.json.Value) -> Result<str, RpcErr> {
+    let .Some(uri) = text_member(params, "uri") else {
+        return .Err(RpcErr { code: -32602, message: "Missing required parameter: uri.", data: .None })
+    }
+    let payload = match uri {
+        "makoslicer://presets" => presets_resource_json(),
+        "makoslicer://variants" => variants_resource_json(),
+        "makoslicer://materials" => materials_resource_json(),
+        "makoslicer://settings" => settings_resource_json(),
+        _ => return .Err(RpcErr { code: -32002, message: "Resource not found", data: .Some("{\"uri\":${std.json.encode(uri)}}") }),
+    }
+    .Ok("\"contents\":[{\"uri\":${std.json.encode(uri)},\"mimeType\":\"application/json\",\"text\":${std.json.encode(payload)}}]")
+}

@@ -94,6 +94,16 @@ pub fn conf.materials() -> Vec<str> {
     ["PLA", "PETG", "ABS", "ASA", "TPU"]
 }
 
+/// The key and value overrides for a built-in process variant, or none if unknown.
+pub fn conf.variant_overrides(name: str) -> Option<Vec<(str, str)>> {
+    conf.process_values(name)
+}
+
+/// The key and value overrides for a built-in material preset, or none if unknown.
+pub fn conf.material_overrides(name: str) -> Option<Vec<(str, str)>> {
+    conf.material_values(name)
+}
+
 /// Applies a process variant to a printer's settings: "0.12 Fine", "0.20 Standard" or "0.28 Draft".
 /// Any other name fails with Unknown.
 pub fn conf.variant(mut s: conf.Settings, name: str) fails { conf.Unknown, conf.BadValue } {
