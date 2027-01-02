@@ -263,3 +263,219 @@ test "exact 16-hop inheritance chain succeeds at MAX_INHERIT_DEPTH boundary" {
         assert out.missing.is_empty()
     }
 }
+
+test "discover_profiles scans recursively up to depth 4 and skips depth 5" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_disc_depth")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let d0 = root.path()
+        let d1 = std.path.join(d0, "d1")
+        let d2 = std.path.join(d1, "d2")
+        let d3 = std.path.join(d2, "d3")
+        let d4 = std.path.join(d3, "d4")
+        let d5 = std.path.join(d4, "d5")
+        std.sys.Fs.make_dir_all(d5)?
+
+        let _ = write_profile_file(d0, "p0.json", "{\"name\":\"Depth0\",\"type\":\"machine\"}")?
+        let _ = write_profile_file(d1, "p1.json", "{\"name\":\"Depth1\",\"type\":\"process\"}")?
+        let _ = write_profile_file(d2, "p2.json", "{\"name\":\"Depth2\",\"type\":\"filament\"}")?
+        let _ = write_profile_file(d3, "p3.json", "{\"name\":\"Depth3\",\"type\":\"print\"}")?
+        let _ = write_profile_file(d4, "p4.json", "{\"name\":\"Depth4\",\"type\":\"printer\"}")?
+        let _ = write_profile_file(d5, "p5.json", "{\"name\":\"Depth5\",\"type\":\"machine\"}")?
+
+        let res = discover_profiles([d0.clone()], "", "", 40, mcp_policy_open(), false)?
+        assert res.total == 5
+        assert res.profiles.len() == 5
+        assert !res.truncated
+        assert res.searched_dirs.len() == 1
+        let names = [p.name.clone() for p in res.profiles]
+        assert names.contains("Depth0")
+        assert names.contains("Depth1")
+        assert names.contains("Depth2")
+        assert names.contains("Depth3")
+        assert names.contains("Depth4")
+        assert !names.contains("Depth5")
+    }
+}
+
+test "discover_profiles normalizes kinds, filters by kind, and validates arguments" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_disc_kind")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.path()
+
+        let _ = write_profile_file(dir, "k1.json", "{\"name\":\"M1\",\"type\":\"machine\"}")?
+        let _ = write_profile_file(dir, "k2.json", "{\"name\":\"M2\",\"type\":\"machine_model\"}")?
+        let _ = write_profile_file(dir, "k3.json", "{\"name\":\"M3\",\"type\":[\"printer\"]}")?
+        let _ = write_profile_file(dir, "k4.json", "{\"name\":\"P1\",\"type\":\"process\"}")?
+        let _ = write_profile_file(dir, "k5.json", "{\"name\":\"P2\",\"type\":\"PRINT\"}")?
+        let _ = write_profile_file(dir, "k6.json", "{\"name\":\"F1\",\"type\":\"filament\"}")?
+        let _ = write_profile_file(dir, "k7.json", "{\"name\":\"O1\"}")?
+        let _ = write_profile_file(dir, "k8.json", "{\"name\":\"O2\",\"type\":\"custom\"}")?
+
+        let policy = mcp_policy_open()
+        let all = discover_profiles([dir.clone()], "", "", 40, policy, false)?
+        assert all.total == 8
+        let kind_of: Map<str, str> = Map.new()
+        for p in all.profiles { kind_of.insert(p.name.clone(), p.kind.clone()) }
+        assert (kind_of.get_view("M1") ?? "") == "machine"
+        assert (kind_of.get_view("M2") ?? "") == "machine"
+        assert (kind_of.get_view("M3") ?? "") == "machine"
+        assert (kind_of.get_view("P1") ?? "") == "process"
+        assert (kind_of.get_view("P2") ?? "") == "process"
+        assert (kind_of.get_view("F1") ?? "") == "filament"
+        assert (kind_of.get_view("O1") ?? "") == "other"
+        assert (kind_of.get_view("O2") ?? "") == "other"
+
+        let machines = discover_profiles([dir.clone()], "", "machine", 40, policy, false)?
+        assert machines.total == 3 && machines.profiles.len() == 3
+        let procs = discover_profiles([dir.clone()], "", "process", 40, policy, false)?
+        assert procs.total == 2 && procs.profiles.len() == 2
+        let fils = discover_profiles([dir.clone()], "", "filament", 40, policy, false)?
+        assert fils.total == 1 && fils.profiles[0].name == "F1"
+
+        let bad_kind = try discover_profiles([dir.clone()], "", "other", 40, policy, false)
+        assert bad_kind is .Err(Stop { why }) && why == "kind must be one of machine, process, filament."
+        let bad_lim_low = try discover_profiles([dir.clone()], "", "", 0, policy, false)
+        assert bad_lim_low is .Err(Stop { why }) && why == "limit takes a whole number from 1 to 200."
+        let bad_lim_high = try discover_profiles([dir], "", "", 201, policy, false)
+        assert bad_lim_high is .Err(Stop { why }) && why == "limit takes a whole number from 1 to 200."
+    }
+}
+
+test "discover_profiles matches multi-word case-insensitive search and enforces limit" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_disc_search")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.path()
+        let sub = std.path.join(dir, "VoronPack")
+        std.sys.Fs.make_dir_all(sub)?
+
+        let _ = write_profile_file(sub, "a.json", "{\"name\":\"0.20mm Fine\",\"type\":\"machine_model\",\"inherits\":\"CoreXY Base\"}")?
+        let _ = write_profile_file(sub, "b.json", "{\"name\":\"0.16mm Draft\",\"type\":\"process\",\"inherits\":\"CoreXY Base\"}")?
+        let _ = write_profile_file(sub, "c.json", "{\"name\":\"0.20mm Standard\",\"type\":\"process\",\"inherits\":\"BedSlinger\"}")?
+        let _ = write_profile_file(dir, "d.json", "{\"name\":\"PLA Basic\",\"type\":\"filament\",\"inherits\":\"Generic PLA\"}")?
+
+        let policy = mcp_policy_open()
+        // Matches across name ("fine"), inherits ("corexy"), raw type ("machine_model"), and path ("voronpack").
+        let hit = discover_profiles([dir.clone()], "  FINE\tcorexy\nMACHINE_MODEL voronpack ", "", 40, policy, false)?
+        assert hit.total == 1
+        assert hit.profiles.len() == 1
+        assert hit.profiles[0].name == "0.20mm Fine"
+        assert hit.profiles[0].kind == "machine"
+        assert hit.profiles[0].inherits == "CoreXY Base"
+
+        // Limit caps returned profiles while preserving total and setting truncated = true.
+        let limited = discover_profiles([dir], "", "", 2, policy, false)?
+        assert limited.total == 4
+        assert limited.profiles.len() == 2
+        assert limited.truncated
+    }
+}
+
+test "discover_profiles skips non-profile and oversized files while accepting nameless slicer configs" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_disc_skip")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.path()
+
+        std.sys.Fs.write(std.path.join(dir, "notes.txt"), std.bytes.of_str("{\"name\":\"NotJson\"}"))?
+        let _ = write_profile_file(dir, "bad.json", "{not valid json")?
+        let _ = write_profile_file(dir, "arr.json", "[1,2,3]")?
+        let _ = write_profile_file(dir, "empty.json", "{}")?
+        let _ = write_profile_file(dir, "unrec.json", "{\"foo\":\"bar\",\"type\":\"unknown\"}")?
+        let _ = write_profile_file(dir, "blank_meta.json", "{\"name\":\"   \",\"inherits\":\"  \"}")?
+        let nameless = write_profile_file(dir, "nameless.json", "{\"layer_height\":\"0.16\"}")?
+
+        // Create an oversized (> 256 KB) valid JSON profile; must be skipped silently.
+        let pad = std.bytes.Bytes.with_capacity(MAX_DISCOVER_FILE_BYTES + 64)
+        pad.push_str("{\"name\":\"Huge\",\"type\":\"process\",\"pad\":\"")
+        for _ in 0..(MAX_DISCOVER_FILE_BYTES + 16) { pad.push_byte('a') }
+        pad.push_str("\"}")
+        std.sys.Fs.write(std.path.join(dir, "huge.json"), std.bytes.Bytes.into_vec(move pad))?
+
+        let res = discover_profiles([dir], "", "", 40, mcp_policy_open(), false)?
+        assert res.total == 1
+        assert res.profiles.len() == 1
+        assert res.profiles[0].name == ""
+        assert res.profiles[0].kind == "other"
+        assert res.profiles[0].path == nameless
+        assert !res.truncated
+    }
+}
+
+test "discover_profiles enforces allow_dir sandbox, blocks escaping symlinks, and terminates on dir cycles" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_disc_sbx")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let allow_dir = root.join("allow")?
+        let outside_dir = root.join("outside")?
+        let sub_dir = std.path.join(allow_dir, "sub")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        let allowed_prof = write_profile_file(allow_dir, "ok.json", "{\"name\":\"Allowed\",\"type\":\"process\"}")?
+        let nested_prof = write_profile_file(sub_dir, "nested.json", "{\"name\":\"Nested\",\"type\":\"filament\"}")?
+        let secret_file = write_profile_file(outside_dir, "secret.json", "{\"name\":\"Secret\",\"type\":\"machine\"}")?
+        let _ = write_profile_file(outside_dir, "dir_secret.json", "{\"name\":\"DirSecret\",\"type\":\"machine\"}")?
+
+        // Symlinked file escaping allow_dir, symlinked dir escaping allow_dir, and a dir cycle back to allow_dir.
+        std.sys.Fs.symlink(secret_file, std.path.join(allow_dir, "escape_file.json"))?
+        std.sys.Fs.symlink(outside_dir, std.path.join(allow_dir, "escape_dir"))?
+        std.sys.Fs.symlink(allow_dir, std.path.join(sub_dir, "loop_back"))?
+
+        let policy = mcp_policy_from([allow_dir.clone()], false)?
+
+        // Omitting dirs under sandbox scans ONLY policy.allow_dirs.
+        let sbx_res = discover_profiles([], "", "", 40, policy, false)?
+        assert sbx_res.searched_dirs.len() == 1
+        assert sbx_res.searched_dirs[0] == policy.allow_dirs[0]
+        assert sbx_res.total == 2
+        assert sbx_res.profiles.len() == 2
+        assert sbx_res.profiles[0].path == allowed_prof
+        assert sbx_res.profiles[1].path == nested_prof
+        assert !sbx_res.truncated
+
+        // Passing an outside dir explicitly fails.
+        let bad = try discover_profiles([outside_dir], "", "", 40, policy, false)
+        assert bad is .Err(Stop { why }) && why.contains("outside the allowed")
+    }
+}
+
+test "discover_profiles_json emits valid JSON with expected fields" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mako_disc_json")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.path()
+        let p_path = write_profile_file(dir, "one.json", "{\"name\":\"My Printer\",\"type\":\"printer\",\"inherits\":\"Base Printer\"}")?
+        let canon_dir = strip_trailing_slash(std.sys.Fs.resolve(dir)?)
+
+        let res = discover_profiles([canon_dir.clone()], "", "", 40, mcp_policy_open(), false)?
+        let text = discover_profiles_json(res)
+        let parsed = std.json.Value.parse_bytes(std.bytes.of_str(text))?
+        let .Object { keys: top_keys, .. } = parsed else {
+            assert false
+            return
+        }
+        assert top_keys.len() == 4
+        assert parsed.get_view("total") is .Some(.Number { value }) && value.text == "1"
+        assert parsed.get_view("truncated") is .Some(.Bool { value }) && !value
+        assert parsed.get_view("searched_dirs") is .Some(.List { items: dir_items }) && dir_items.len() == 1
+
+        let .Some(profs_val) = parsed.get_view("profiles") else {
+            assert false
+            return
+        }
+        let .List { items } = profs_val else {
+            assert false
+            return
+        }
+        assert items.len() == 1
+        let item = items[0]
+        assert item.get_view("name") is .Some(.Str { value }) && value == "My Printer"
+        assert item.get_view("kind") is .Some(.Str { value }) && value == "machine"
+        assert item.get_view("inherits") is .Some(.Str { value }) && value == "Base Printer"
+        assert item.get_view("path") is .Some(.Str { value }) && value == p_path
+        assert item.get_view("dir") is .Some(.Str { value }) && value == canon_dir
+    }
+}

@@ -255,3 +255,24 @@ test "extreme flow and non-finite coordinates format cleanly in review_json" {
     let text = "{${review_json(r, false)}}"
     assert text.contains("\"ok\":false") && !text.contains("NaN") && !text.contains("inf")
 }
+
+test "Klipper PRINT_START G-code passes review with macro heating note and no prepended heaters" {
+    let s = conf.Settings.default()
+    s.gcode_flavor = .Klipper
+    s.machine_start_gcode = "PRINT_START BED={bed_temperature_initial_layer_single} EXTRUDER={nozzle_temperature_initial_layer[0]}\n"
+    s.machine_end_gcode = ""
+    let loop_pts: Vec<geom.Pt> = [geom.pt(10000, 10000), geom.pt(20000, 10000), geom.pt(20000, 20000), geom.pt(10000, 20000)]
+    let p = path.Path { pts: loop_pts, role: .OuterWall, width: 420, closed: true }
+    let l = path.Layer { slab: path.Slab { bottom: 0, top: 200 }, paths: [p], outline: geom.Polys.none() }
+    let plan = path.Plan { layers: [l], objects: [] }
+    let raw: Vec<u8> = []
+    provide { std.tasks.Tasks.Deterministic } { raw = gcode.write(plan, s).text }
+    let text = std.text.from_utf8_slice(raw) ?? ""
+    assert text.contains("PRINT_START BED=55 EXTRUDER=220\n")
+    assert !text.contains("M104") && !text.contains("M109") && !text.contains("M140") && !text.contains("M190")
+    let r = makoslicer.review(raw.view_of(), (100.0, 100.0, 50.0))
+    assert r.problems.is_empty()
+    assert "{${review_json(r, false)}}".contains("\"ok\":true")
+    assert !r.notes.is_empty()
+    assert notes_with(r, "A macro in the start G-code has to do it.") == 1
+}

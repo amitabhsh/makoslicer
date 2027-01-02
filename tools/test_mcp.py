@@ -305,7 +305,7 @@ def run_tests(d, s):
     check("a version it can't serve is refused", e["code"] == -32022 and e["data"] == {"supported": ["2026-07-28"], "requested": "1900-01-01"}, e)
     old, new = s.ask("tools/list")["result"], s.ask("tools/list", meta=META)["result"]
     check(
-        "twelve tools in order",
+        "fourteen tools in order",
         [t["name"] for t in old["tools"]] == [
             "slice",
             "compare_settings",
@@ -319,6 +319,8 @@ def run_tests(d, s):
             "render_preview",
             "inspect_profile",
             "save_profile",
+            "discover_profiles",
+            "prepare_print",
         ],
     )
     check("new results say that they are complete", new["resultType"] == "complete" and "resultType" not in old and new["tools"] == old["tools"])
@@ -1167,7 +1169,7 @@ endsolid invtet
         try:
             ro_tools = [t["name"] for t in ro.ask("tools/list")["result"]["tools"]]
             check(
-                "read-only tools/list returns 8 tools omitting slice, calibrate, convert_model, save_profile",
+                "read-only tools/list returns 10 tools omitting slice, calibrate, convert_model, save_profile",
                 ro_tools == [
                     "compare_settings",
                     "list_settings",
@@ -1177,6 +1179,8 @@ endsolid invtet
                     "find_orientation",
                     "render_preview",
                     "inspect_profile",
+                    "discover_profiles",
+                    "prepare_print",
                 ],
                 ro_tools,
             )
@@ -1185,12 +1189,14 @@ endsolid invtet
             ro_cv_out = os.path.join(allow_dir, "ro_conv.3mf")
             ro_pre_out = os.path.join(allow_dir, "ro_prev.png")
             ro_prof_out = os.path.join(allow_dir, "ro_prof.json")
+            ro_prep_out = os.path.join(allow_dir, "ro_prep.gcode")
             for tname, targs, out_file in (
                 ("slice", dict(models=[allow_stl], output=ro_sl_out), ro_sl_out),
                 ("calibrate", dict(kind="flow", output=ro_cal_out), ro_cal_out),
                 ("convert_model", dict(models=[allow_stl], output=ro_cv_out), ro_cv_out),
                 ("render_preview", dict(models=[allow_stl], output=ro_pre_out), ro_pre_out),
                 ("save_profile", dict(output=ro_prof_out, name="blocked"), ro_prof_out),
+                ("prepare_print", dict(models=[allow_stl], output=ro_prep_out), ro_prep_out),
             ):
                 r_ro, why_ro = ro.tool(tname, **targs)
                 check(
@@ -1204,6 +1210,27 @@ endsolid invtet
             if not res_ro_pre.get("isError") and len(res_ro_pre.get("content", [])) == 2:
                 ro_png_ok, ro_png_msg = validate_png(base64.b64decode(res_ro_pre["content"][1]["data"], validate=True), exp_w=640, exp_h=480)
             check("read-only render_preview without output succeeds and returns inline PNG", ro_png_ok, ro_png_msg)
+
+            r_ro_prep_dry, why_ro_prep_dry = ro.tool("prepare_print", models=[allow_stl])
+            check(
+                "read-only prepare_print dry-run without output succeeds and writes nothing",
+                r_ro_prep_dry
+                and r_ro_prep_dry.get("dry_run") is True
+                and r_ro_prep_dry.get("file") is None
+                and r_ro_prep_dry.get("gcode_check", {}).get("ok") is True
+                and not os.path.exists(ro_prep_out),
+                why_ro_prep_dry or r_ro_prep_dry,
+            )
+
+            r_ro_disc, why_ro_disc = ro.tool("discover_profiles")
+            check(
+                "read-only discover_profiles succeeds under --allow-dir",
+                r_ro_disc
+                and isinstance(r_ro_disc.get("profiles"), list)
+                and isinstance(r_ro_disc.get("total"), int)
+                and isinstance(r_ro_disc.get("truncated"), bool),
+                why_ro_disc or r_ro_disc,
+            )
 
             r_ro_info, _ = ro.tool("model_info", models=[allow_stl])
             r_ro_an, _ = ro.tool("analyze_printability", models=[allow_stl])
@@ -1243,7 +1270,7 @@ endsolid invtet
             health1 = json.loads(body) if st == 200 else None
             check(
                 "HTTP GET /health returns expected JSON",
-                st == 200 and health1 == {"ok": True, "server": "makoslicer", "version": "0.2.0", "read_only": False, "sandboxed": True, "tools": 12},
+                st == 200 and health1 == {"ok": True, "server": "makoslicer", "version": "0.2.0", "read_only": False, "sandboxed": True, "tools": 14},
                 (st, body),
             )
 
@@ -1274,7 +1301,7 @@ endsolid invtet
             list_payload = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             st_tl, _, b_tl = hs1.req("POST", "/mcp", body=list_payload, headers=auth_hdrs)
             j_tl = json.loads(b_tl)["result"] if st_tl == 200 else {}
-            check("HTTP tools/list returns 200 with 12 tools", st_tl == 200 and len(j_tl.get("tools", [])) == 12, (st_tl, b_tl))
+            check("HTTP tools/list returns 200 with 14 tools", st_tl == 200 and len(j_tl.get("tools", [])) == 14, (st_tl, b_tl))
 
             mi_in_payload = json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "model_info", "arguments": {"models": [allow_stl]}}})
             st_mi1, _, b_mi1 = hs1.req("POST", "/mcp", body=mi_in_payload, headers=auth_hdrs)
@@ -1308,8 +1335,8 @@ endsolid invtet
             st2, _, b2 = hs2.req("GET", "/health")
             h2 = json.loads(b2) if st2 == 200 else None
             check(
-                "HTTP read-only + env token GET /health reports read_only=true, sandboxed=false, tools=8",
-                st2 == 200 and h2 == {"ok": True, "server": "makoslicer", "version": "0.2.0", "read_only": True, "sandboxed": False, "tools": 8},
+                "HTTP read-only + env token GET /health reports read_only=true, sandboxed=false, tools=10",
+                st2 == 200 and h2 == {"ok": True, "server": "makoslicer", "version": "0.2.0", "read_only": True, "sandboxed": False, "tools": 10},
                 (st2, b2),
             )
             list_payload = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
@@ -1320,8 +1347,8 @@ endsolid invtet
             st_sl, _, b_sl = hs2.req("POST", "/mcp", body=sl_payload, headers={"Content-Type": "application/json", "Authorization": "Bearer env-tok-99"})
             j_sl = json.loads(b_sl)["result"] if st_sl == 200 else {}
             check(
-                "HTTP env token auth, 8 tools, and read-only slice refusal",
-                st_wrong == 401 and st_ok == 200 and len(j_ok.get("tools", [])) == 8 and st_sl == 200 and j_sl.get("isError") is True,
+                "HTTP env token auth, 10 tools, and read-only slice refusal",
+                st_wrong == 401 and st_ok == 200 and len(j_ok.get("tools", [])) == 10 and st_sl == 200 and j_sl.get("isError") is True,
                 (st_wrong, st_ok, b_ok, st_sl, b_sl),
             )
         finally:
@@ -1813,6 +1840,344 @@ endsolid invtet
         and p_ctc_chk
         and p_ctc_chk.returncode == 0,
         ctc_png_msg if not ctc_png_ok else (p_ctc.stderr or (p_ctc_chk and p_ctc_chk.stderr) or p_ctc.stdout),
+    )
+
+    # Milestone 4: Smart Klipper PRINT_START / START_PRINT handling.
+    def has_heater_before(text, marker):
+        idx = text.find(marker)
+        prefix = text[:idx] if idx >= 0 else text
+        return any(re.search(rf"^{cmd}\b", prefix, re.M) for cmd in ("M104", "M109", "M140", "M190"))
+
+    def has_all_heaters_before(text, marker):
+        idx = text.find(marker)
+        prefix = text[:idx] if idx >= 0 else text
+        return all(re.search(rf"^{cmd}\b", prefix, re.M) for cmd in ("M140", "M104", "M190", "M109"))
+
+    ps_out = os.path.join(d, "klipper_print_start.gcode")
+    r_ps, why_ps = s.tool(
+        "slice",
+        models=[model],
+        preset="Generic Klipper 250",
+        settings={"machine_start_gcode": "PRINT_START BED={bed_temperature_initial_layer_single} EXTRUDER={nozzle_temperature_initial_layer[0]}\n"},
+        output=ps_out,
+    )
+    ps_text = pathlib.Path(ps_out).read_text() if r_ps and os.path.exists(ps_out) else ""
+    ps_chk, why_ps_chk = s.tool("check_gcode", file=ps_out) if r_ps else (None, "slice failed")
+    check(
+        "klipper PRINT_START fills temps without prepending M104/M109/M140/M190",
+        r_ps
+        and "PRINT_START BED=55 EXTRUDER=220" in ps_text
+        and not has_heater_before(ps_text, "PRINT_START BED=55 EXTRUDER=220"),
+        why_ps or ps_text[:600],
+    )
+    check(
+        "klipper PRINT_START passes check_gcode with start macro note",
+        ps_chk
+        and ps_chk["ok"] is True
+        and bool(ps_chk.get("notes"))
+        and any("macro" in n.lower() or "print_start" in n.lower() for n in ps_chk["notes"]),
+        why_ps_chk or ps_chk,
+    )
+
+    sp_low_out = os.path.join(d, "klipper_start_print_lower.gcode")
+    r_sp_low, why_sp_low = s.tool(
+        "slice",
+        models=[model],
+        preset="Generic Klipper 250",
+        settings={"machine_start_gcode": "  start_print\n"},
+        output=sp_low_out,
+    )
+    sp_low_text = pathlib.Path(sp_low_out).read_text() if r_sp_low and os.path.exists(sp_low_out) else ""
+    check(
+        "klipper lowercase indented start_print omits prepended M104/M109/M140/M190",
+        r_sp_low and "start_print" in sp_low_text and not has_heater_before(sp_low_text, "start_print"),
+        why_sp_low or sp_low_text[:600],
+    )
+
+    sp_cmt_out = os.path.join(d, "klipper_commented_print_start.gcode")
+    r_sp_cmt, why_sp_cmt = s.tool(
+        "slice",
+        models=[model],
+        preset="Generic Klipper 250",
+        settings={"machine_start_gcode": "; PRINT_START\nG28\n"},
+        output=sp_cmt_out,
+    )
+    sp_cmt_text = pathlib.Path(sp_cmt_out).read_text() if r_sp_cmt and os.path.exists(sp_cmt_out) else ""
+    check(
+        "klipper commented '; PRINT_START' still prepends M140/M104/M190/M109",
+        r_sp_cmt and has_all_heaters_before(sp_cmt_text, "; PRINT_START"),
+        why_sp_cmt or sp_cmt_text[:600],
+    )
+
+    marlin_ps_out = os.path.join(d, "marlin_print_start.gcode")
+    r_mps, why_mps = s.tool(
+        "slice",
+        models=[model],
+        preset="Generic Marlin 220",
+        settings={"machine_start_gcode": "PRINT_START\n"},
+        output=marlin_ps_out,
+    )
+    mps_text = pathlib.Path(marlin_ps_out).read_text() if r_mps and os.path.exists(marlin_ps_out) else ""
+    check(
+        "marlin PRINT_START still prepends M140/M104/M190/M109",
+        r_mps and has_all_heaters_before(mps_text, "PRINT_START"),
+        why_mps or mps_text[:600],
+    )
+
+    # Milestone 4: discover_profiles (MCP + sandbox + CLI).
+    disc_root = tempfile.mkdtemp()
+    try:
+        disc_allow = os.path.join(disc_root, "allow")
+        disc_nested = os.path.join(disc_allow, "nested", "filaments")
+        disc_outside = os.path.join(disc_root, "outside")
+        os.makedirs(disc_nested)
+        os.makedirs(disc_outside)
+
+        pathlib.Path(disc_allow, "voron.json").write_text(json.dumps({
+            "name": "Voron Trident 300",
+            "type": "machine",
+            "inherits": "generic_klipper",
+        }))
+        pathlib.Path(disc_allow, "draft_028.json").write_text(json.dumps({
+            "name": "0.28mm Draft Speed",
+            "type": "process",
+            "inherits": "0.20mm Standard",
+        }))
+        pathlib.Path(disc_nested, "esun_pla.json").write_text(json.dumps({
+            "name": "eSUN PLA+ Fast",
+            "type": "filament",
+            "inherits": "Generic PLA",
+        }))
+        pathlib.Path(disc_nested, "polymaker_petg.json").write_text(json.dumps({
+            "name": "Polymaker PETG Matte",
+            "type": "filament",
+            "inherits": "Generic PETG",
+        }))
+        pathlib.Path(disc_allow, "invalid.json").write_text("{not valid json")
+        outside_prof_json = os.path.join(disc_outside, "secret.json")
+        pathlib.Path(outside_prof_json).write_text(json.dumps({
+            "name": "Secret Outside Printer",
+            "type": "machine",
+        }))
+        os.symlink(outside_prof_json, os.path.join(disc_allow, "escape_prof.json"))
+
+        r_disc_all, why_disc_all = s.tool("discover_profiles", dirs=[disc_allow])
+        disc_items = r_disc_all.get("profiles", []) if r_disc_all else []
+        check(
+            "discover_profiles finds nested valid profiles with required fields and ignores invalid JSON",
+            r_disc_all
+            and r_disc_all.get("total") == 5
+            and r_disc_all.get("truncated") is False
+            and len(disc_items) == 5
+            and all(all(k in item for k in ("name", "kind", "inherits", "path", "dir")) for item in disc_items)
+            and any(item["name"] == "Secret Outside Printer" for item in disc_items),
+            why_disc_all or r_disc_all,
+        )
+
+        r_disc_q, why_disc_q = s.tool("discover_profiles", dirs=[disc_allow], kind="filament", search="FAST pla")
+        q_items = r_disc_q.get("profiles", []) if r_disc_q else []
+        check(
+            "discover_profiles filters by kind and multi-word case-insensitive search",
+            r_disc_q
+            and r_disc_q.get("total") == 1
+            and r_disc_q.get("truncated") is False
+            and len(q_items) == 1
+            and q_items[0]["name"] == "eSUN PLA+ Fast"
+            and q_items[0]["kind"] == "filament"
+            and q_items[0]["inherits"] == "Generic PLA",
+            why_disc_q or r_disc_q,
+        )
+
+        r_disc_lim, why_disc_lim = s.tool("discover_profiles", dirs=[disc_allow], limit=2)
+        check(
+            "discover_profiles honors limit, sets truncated=True, and preserves total",
+            r_disc_lim
+            and r_disc_lim.get("total") == 5
+            and r_disc_lim.get("truncated") is True
+            and len(r_disc_lim.get("profiles", [])) == 2,
+            why_disc_lim or r_disc_lim,
+        )
+
+        sb_disc = Server(disc_allow, args=["--allow-dir", disc_allow])
+        try:
+            r_sbd, why_sbd = sb_disc.tool("discover_profiles")
+            sbd_names = [item["name"] for item in (r_sbd.get("profiles", []) if r_sbd else [])]
+            check(
+                "sandboxed discover_profiles omits dirs to scan only allow_dir and skips escaping symlink",
+                r_sbd
+                and r_sbd.get("total") == 4
+                and "Secret Outside Printer" not in sbd_names,
+                why_sbd or r_sbd,
+            )
+            r_sbd_out, why_sbd_out = sb_disc.tool("discover_profiles", dirs=[disc_outside])
+            check(
+                "sandboxed discover_profiles refuses explicit outside dirs",
+                r_sbd_out is None and "outside the allowed" in why_sbd_out,
+                r_sbd_out or why_sbd_out,
+            )
+            rc_sbd, err_sbd = sb_disc.close()
+            check("discover_profiles sandbox server exits cleanly", rc_sbd == 0 and err_sbd == b"", (rc_sbd, err_sbd))
+        finally:
+            sb_disc.close()
+
+        p_prof_fil = cli("profiles", "--dir", disc_allow, "--kind", "filament", "--json")
+        j_prof_fil = json.loads(p_prof_fil.stdout) if p_prof_fil.returncode == 0 else None
+        check(
+            "cli profiles --dir --kind filament --json",
+            p_prof_fil.returncode == 0
+            and j_prof_fil
+            and j_prof_fil.get("total") == 2
+            and j_prof_fil.get("truncated") is False
+            and all(item["kind"] == "filament" for item in j_prof_fil.get("profiles", [])),
+            p_prof_fil.stderr or p_prof_fil.stdout,
+        )
+
+        p_prof_lim = cli("profiles", "esun", "pla", "--dir", disc_allow, "--limit", "1", "--json")
+        j_prof_lim = json.loads(p_prof_lim.stdout) if p_prof_lim.returncode == 0 else None
+        check(
+            "cli profiles search --dir --limit 1 --json",
+            p_prof_lim.returncode == 0
+            and j_prof_lim
+            and j_prof_lim.get("total") == 1
+            and len(j_prof_lim.get("profiles", [])) == 1
+            and j_prof_lim["profiles"][0]["name"] == "eSUN PLA+ Fast",
+            p_prof_lim.stderr or p_prof_lim.stdout,
+        )
+    finally:
+        shutil.rmtree(disc_root, ignore_errors=True)
+
+    # Milestone 4: prepare_print (MCP + CLI).
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    tee_stl = os.path.join(repo_root, "models", "tee.stl")
+    tee_or_model = tee_stl if os.path.exists(tee_stl) else model
+
+    if os.path.exists(tee_stl):
+        tee_out = os.path.join(d, "prep_tee.gcode")
+        r_tee, why_tee = s.tool("prepare_print", models=[tee_stl], output=tee_out)
+        tee_text = pathlib.Path(tee_out).read_text() if r_tee and os.path.exists(tee_out) else ""
+        tee_ext, tee_ext_msg = extract_gcode_thumbnail(tee_text) if r_tee else (None, why_tee)
+        tee_png_ok, tee_png_msg = validate_png(tee_ext[2], exp_w=300, exp_h=300) if tee_ext else (False, tee_ext_msg)
+        tee_chk, why_tee_chk = s.tool("check_gcode", file=tee_out) if r_tee else (None, "prepare_print failed")
+        check(
+            "prepare_print on models/tee.stl auto-orients to [90,0,0], avoids supports/brim, embeds valid thumbnail, and verifies G-code",
+            r_tee
+            and r_tee.get("dry_run") is False
+            and os.path.samefile(r_tee["file"], tee_out)
+            and r_tee["applied_overrides"]["rotate"] == [90, 0, 0]
+            and r_tee["before"]["supports_recommended"] is True
+            and r_tee["after"]["supports_recommended"] is False
+            and r_tee["applied_overrides"]["settings"] == {}
+            and r_tee["thumbnail_bytes"] > 0
+            and tee_ext is not None
+            and len(tee_ext[2]) == r_tee["thumbnail_bytes"]
+            and tee_png_ok
+            and r_tee["gcode_check"]["ok"] is True
+            and tee_chk
+            and tee_chk["ok"] is True,
+            tee_png_msg if not tee_png_ok else (why_tee or why_tee_chk or r_tee),
+        )
+
+    prep_oh_out = os.path.join(d, "prep_overhang.gcode")
+    r_poh, why_poh = s.tool("prepare_print", models=[floating_stl], auto_orient=False, output=prep_oh_out)
+    check(
+        "prepare_print floating_stl with auto_orient=False enables supports and records decision",
+        r_poh
+        and r_poh.get("dry_run") is False
+        and r_poh["applied_overrides"]["settings"].get("enable_support") is True
+        and any(dec.get("step") == "supports" and dec.get("action") == "enabled" for dec in r_poh.get("decisions", []))
+        and r_poh["gcode_check"]["ok"] is True
+        and os.path.exists(prep_oh_out),
+        why_poh or r_poh,
+    )
+
+    prep_tall_stl = os.path.join(d, "prep_tall.stl")
+    write_boxes_stl(prep_tall_stl, [(0, 0, 0, 6, 6, 30)])
+    r_ptall, why_ptall = s.tool("prepare_print", models=[prep_tall_stl], auto_orient=False)
+    check(
+        "prepare_print tall skinny STL with auto_orient=False enables outer_only brim",
+        r_ptall
+        and r_ptall.get("dry_run") is True
+        and r_ptall.get("file") is None
+        and r_ptall["applied_overrides"]["settings"].get("brim_type") == "outer_only"
+        and any(dec.get("step") == "brim" and dec.get("action") == "enabled" for dec in r_ptall.get("decisions", []))
+        and r_ptall["gcode_check"]["ok"] is True,
+        why_ptall or r_ptall,
+    )
+
+    dry_before = set(os.listdir(d))
+    res_prep_prev = s.tool_raw("prepare_print", models=[model], return_preview=True)
+    sc_prep_prev = res_prep_prev.get("structuredContent") if not res_prep_prev.get("isError") else None
+    prep_prev_content = res_prep_prev.get("content", [])
+    pp_png_ok, pp_png_msg = (False, "missing image block")
+    if len(prep_prev_content) == 2 and prep_prev_content[1].get("type") == "image":
+        pp_png_ok, pp_png_msg = validate_png(base64.b64decode(prep_prev_content[1]["data"], validate=True), exp_w=640, exp_h=480)
+    check(
+        "prepare_print dry-run with return_preview=True returns text + valid 640x480 PNG and writes nothing",
+        not res_prep_prev.get("isError")
+        and sc_prep_prev
+        and sc_prep_prev.get("dry_run") is True
+        and sc_prep_prev.get("file") is None
+        and sc_prep_prev.get("gcode_check", {}).get("ok") is True
+        and len(prep_prev_content) == 2
+        and prep_prev_content[0].get("type") == "text"
+        and json.loads(prep_prev_content[0]["text"]) == sc_prep_prev
+        and prep_prev_content[1].get("type") == "image"
+        and prep_prev_content[1].get("mimeType") == "image/png"
+        and pp_png_ok
+        and set(os.listdir(d)) == dry_before,
+        pp_png_msg if not pp_png_ok else res_prep_prev,
+    )
+
+    fit_cube_stl = os.path.join(d, "fit_cube20.stl")
+    write_boxes_stl(fit_cube_stl, [(0, 0, 0, 20, 20, 20)])
+    fit_out = os.path.join(d, "prep_fit.gcode")
+    r_fit, why_fit = s.tool("prepare_print", models=[fit_cube_stl], scale=15, fit_bed=True, auto_orient=False, output=fit_out, thumbnail=False)
+    check(
+        "prepare_print fit_bed=True scales oversized model to fit bed and verifies G-code",
+        r_fit
+        and r_fit["before"]["fits_bed"] is False
+        and r_fit["after"]["fits_bed"] is True
+        and r_fit["applied_overrides"]["scale"] < 15
+        and any(dec.get("step") == "fit_bed" and dec.get("action") == "scaled" for dec in r_fit.get("decisions", []))
+        and r_fit["gcode_check"]["ok"] is True
+        and "thumbnail_bytes" not in r_fit,
+        why_fit or r_fit,
+    )
+
+    r_p_obj_fit, why_p_obj_fit = s.tool("prepare_print", objects=[{"path": model}], fit_bed=True)
+    check("prepare_print refuses objects + fit_bed=True", r_p_obj_fit is None and "fit_bed" in why_p_obj_fit, r_p_obj_fit or why_p_obj_fit)
+    r_p_ow, why_p_ow = s.tool("prepare_print", models=[floating_stl], auto_orient=False, output=prep_oh_out)
+    check("prepare_print refuses overwrite without overwrite=True", r_p_ow is None and "exists already" in why_p_ow, r_p_ow or why_p_ow)
+    r_p_ext, why_p_ext = s.tool("prepare_print", models=[model], output="bad_prep.txt")
+    check("prepare_print refuses bad output extension", r_p_ext is None and "has to end in" in why_p_ext, r_p_ext or why_p_ext)
+
+    cli_prep_out = os.path.join(d, "cli_prep.gcode")
+    p_cprep = cli("prepare", tee_or_model, "-o", cli_prep_out, "--json")
+    j_cprep = json.loads(p_cprep.stdout) if p_cprep.returncode == 0 else None
+    cprep_ext, cprep_ext_msg = extract_gcode_thumbnail(pathlib.Path(cli_prep_out).read_text()) if j_cprep and os.path.exists(cli_prep_out) else (None, p_cprep.stderr or p_cprep.stdout)
+    cprep_png_ok, cprep_png_msg = validate_png(cprep_ext[2], exp_w=300, exp_h=300) if cprep_ext else (False, cprep_ext_msg)
+    check(
+        "cli prepare -o --json writes thumbnailed verified G-code",
+        p_cprep.returncode == 0
+        and j_cprep
+        and j_cprep.get("dry_run") is False
+        and os.path.samefile(j_cprep["file"], cli_prep_out)
+        and j_cprep.get("gcode_check", {}).get("ok") is True
+        and j_cprep.get("thumbnail_bytes", 0) > 0
+        and cprep_png_ok,
+        cprep_png_msg if not cprep_png_ok else (p_cprep.stderr or p_cprep.stdout),
+    )
+
+    p_cprep_dry = cli("prepare", model, "--json")
+    j_cprep_dry = json.loads(p_cprep_dry.stdout) if p_cprep_dry.returncode == 0 else None
+    check(
+        "cli prepare dry-run --json returns dry_run=true, file=null, and valid JSON",
+        p_cprep_dry.returncode == 0
+        and j_cprep_dry
+        and j_cprep_dry.get("dry_run") is True
+        and j_cprep_dry.get("file") is None
+        and j_cprep_dry.get("gcode_check", {}).get("ok") is True,
+        p_cprep_dry.stderr or p_cprep_dry.stdout,
     )
 
     rc, err = s.close()

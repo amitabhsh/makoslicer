@@ -1,0 +1,604 @@
+/// Automated end-to-end print preparation pipeline: initial DFM analysis, optional bed fitting,
+/// auto-orientation, re-analysis, auto-supports, auto-brim, slicing, G-code review, and optional
+/// preview/thumbnail generation.
+namespace makoslicer
+
+/// One automated decision made during `prepare_print`.
+priv struct PrepareDecision {
+    step: str
+    action: str
+    reason: str
+}
+
+/// Options controlling the `prepare_print` pipeline.
+priv struct PrepareOptions {
+    goal: engine.OrientGoal = .Balanced
+    auto_orient: bool = true
+    auto_supports: bool = true
+    auto_brim: bool = true
+    fit_bed: bool = false
+    output: Option<str> = .None
+    overwrite: bool = false
+    thumbnail: bool = false
+    thumbnail_size: u64 = 300
+    return_preview: bool = false
+    user_rotated: bool = false
+    user_set_support: bool = false
+    user_set_brim: bool = false
+    initial_scale: f64 = 1.0
+    initial_rotate: [f64; 3] = [0.0, 0.0, 0.0]
+    mcp_mode: bool = true
+}
+
+/// Result of running `run_prepare`, shared by both the MCP tool and CLI command.
+priv struct PrepareOutcome {
+    reply: ToolReply
+    dry_run: bool
+    file: Option<str>
+    decisions: Vec<PrepareDecision>
+    layers: u64
+    print_seconds: f64
+    filament_g: f64
+    filament_m: f64
+    slicing_ms: str
+}
+
+/// Returns true when any `"key=value"` entry in `pairs` has `key == target`.
+priv fn has_setting_key(pairs: [str], target: str) -> bool {
+    for kv in pairs {
+        let at = kv.find("=") catch { std.NotFound { .. } => continue }
+        let key: view str = kv[0..at]
+        if key == target { return true }
+    }
+    false
+}
+
+/// Computes overall finite vertex bounding-box span `(dx, dy, dz)` in mm across all objects in `scene`.
+priv fn scene_bounds_mm(scene: model.Scene) -> (f64, f64, f64) {
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let min_z = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let max_z = std.f64.NEG_INFINITY
+    let any = false
+    for o in scene.objects {
+        for v in o.mesh.verts {
+            let x = v.x.to_f64()
+            let y = v.y.to_f64()
+            let z = v.z.to_f64()
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() { continue }
+            any = true
+            min_x = std.f64.min(min_x, x)
+            min_y = std.f64.min(min_y, y)
+            min_z = std.f64.min(min_z, z)
+            max_x = std.f64.max(max_x, x)
+            max_y = std.f64.max(max_y, y)
+            max_z = std.f64.max(max_z, z)
+        }
+    }
+    if !any { return (0.0, 0.0, 0.0) }
+    (
+        std.f64.max(max_x - min_x, 0.0),
+        std.f64.max(max_y - min_y, 0.0),
+        std.f64.max(max_z - min_z, 0.0),
+    )
+}
+
+/// Tests whether scaling every object in `base` by `factor` fits the bed and printable height.
+priv fn scaled_scene_fits(base: model.Scene, factor: f64, s: conf.Settings) -> bool {
+    let t = model.Transform.identity().scale(factor, factor, factor)
+    let objs: Vec<model.Object> = Vec.with_capacity(base.objects.len())
+    let max_z = 0.0
+    for o in base.objects {
+        let mesh = o.mesh.transformed(t)
+        if !mesh.verts.is_empty() {
+            model.drop_to_plate(mut mesh)
+            let z = mesh.bounds().max.z.to_f64()
+            if !z.is_finite() { return false }
+            if z > max_z { max_z = z }
+        }
+        objs.push(model.Object { name: o.name.clone(), mesh: move mesh, tool: o.tool, settings: [] })
+    }
+    if !(max_z > 0.0 && max_z <= s.printable_height + 0.01) { return false }
+    let trial = model.Scene { objects: move objs }
+    makoslicer.place(mut trial, s)
+}
+
+/// Solves for a uniform scale-down factor in `(0, 1)` for multi-object plates that accounts for
+/// 2D arrangement and the fixed 5 mm object gap.
+priv fn solve_multi_fit_factor(base: model.Scene, s: conf.Settings) -> Option<f64> {
+    let (_, _, dz) = scene_bounds_mm(base)
+    let hi = if dz > s.printable_height && dz > 1.0e-6 { s.printable_height / dz } else { 1.0 }
+    if !(hi.is_finite() && hi > 0.0) { return .None }
+    let lo = 0.0
+    let best = 0.0
+    for _ in 0..18 {
+        let mid = 0.5 * (lo + hi)
+        if mid <= 1.0e-6 { break }
+        if scaled_scene_fits(base, mid, s) {
+            best = mid
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    if best > 1.0e-6 && best < 1.0 { .Some(0.98 * best) } else { .None }
+}
+
+/// Returns true when adding `s.brim_width` around every object in `scene` stays inside the bed.
+priv fn brim_fits_bed(scene: model.Scene, s: conf.Settings) -> bool {
+    let margin = s.brim_width + s.brim_object_gap + 0.1
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let any = false
+    for o in scene.objects {
+        for v in o.mesh.verts {
+            let x = v.x.to_f64()
+            let y = v.y.to_f64()
+            if !x.is_finite() || !y.is_finite() { continue }
+            any = true
+            min_x = std.f64.min(min_x, x)
+            min_y = std.f64.min(min_y, y)
+            max_x = std.f64.max(max_x, x)
+            max_y = std.f64.max(max_y, y)
+        }
+    }
+    if !any { return false }
+    min_x >= margin && min_y >= margin && max_x <= s.bed_size_x - margin && max_y <= s.bed_size_y - margin
+}
+
+/// Applies uniform scaling to fit the build volume when `opts.fit_bed` is enabled and returns
+/// whether the plate was modified.
+priv fn apply_fit_bed(
+    before: engine.Analysis,
+    fit_scene: model.Scene,
+    s: conf.Settings,
+    mut cur_plate: PlateSpec,
+    mut applied_scale: f64,
+    mut decisions: Vec<PrepareDecision>,
+) -> bool {
+    if !before.fits_bed {
+        let solved: Option<f64> = if fit_scene.objects.len() > 1 {
+            solve_multi_fit_factor(fit_scene, s)
+        } else {
+            let (dx, dy, dz) = scene_bounds_mm(fit_scene)
+            if dx > 1.0e-6 || dy > 1.0e-6 || dz > 1.0e-6 {
+                let rx = if dx > 1.0e-6 { s.bed_size_x / dx } else { 1.0 }
+                let ry = if dy > 1.0e-6 { s.bed_size_y / dy } else { 1.0 }
+                let rz = if dz > 1.0e-6 { s.printable_height / dz } else { 1.0 }
+                let min_r = std.f64.min(rx, std.f64.min(ry, rz))
+                if min_r.is_finite() && min_r > 0.0 && min_r < 1.0 {
+                    .Some(0.98 * min_r)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        if solved is .Some(factor) && factor.is_finite() && factor > 0.0 && factor < 1.0 {
+            applied_scale = applied_scale * factor
+            for o in mut cur_plate.objects { o.scale = applied_scale }
+            decisions.push(PrepareDecision {
+                step: "fit_bed",
+                action: "scaled",
+                reason: "Model exceeded build volume (${before.fit_reason}); scaled uniformly to ${plain(applied_scale)} (factor ${plain(factor)}) to fit ${plain(s.bed_size_x)}x${plain(s.bed_size_y)}x${plain(s.printable_height)} mm bed.",
+            })
+            return true
+        }
+        decisions.push(PrepareDecision {
+            step: "fit_bed",
+            action: "kept",
+            reason: "Model exceeded build volume (${before.fit_reason}), but no uniform scale-down factor was applicable.",
+        })
+        return false
+    }
+    decisions.push(PrepareDecision {
+        step: "fit_bed",
+        action: "kept",
+        reason: "Model already fits the ${plain(s.bed_size_x)}x${plain(s.bed_size_y)}x${plain(s.printable_height)} mm build volume.",
+    })
+    false
+}
+
+/// Evaluates candidate orientations and adopts the top rotation when it improves upon `[0,0,0]`.
+/// Returns true when the plate orientation changed.
+priv fn apply_auto_orient(
+    opts: PrepareOptions,
+    s: conf.Settings,
+    mut cur_plate: PlateSpec,
+    mut applied_rotate: [f64; 3],
+    mut decisions: Vec<PrepareDecision>,
+    mut progress: Progress,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop } {
+    if !opts.auto_orient {
+        decisions.push(PrepareDecision {
+            step: "orient",
+            action: "skipped",
+            reason: "auto_orient is false.",
+        })
+        return false
+    }
+    if cur_plate.explicit_objects {
+        decisions.push(PrepareDecision {
+            step: "orient",
+            action: "skipped",
+            reason: "Per-object objects plate was provided; keeping per-object rotations.",
+        })
+        return false
+    }
+    if opts.user_rotated {
+        decisions.push(PrepareDecision {
+            step: "orient",
+            action: "skipped",
+            reason: "Explicit rotate was provided by the caller.",
+        })
+        return false
+    }
+    let orient_scene = objects_from_plate(cur_plate)?
+    let st = engine.orient_begin(orient_scene, s, opts.goal, 5, [], true)
+    while engine.orient_slice_next(mut st) is .Some(_) {}
+    let results = engine.orient_finish(mut st)
+    progress_emit(mut progress, 2, 5, "Evaluated candidate orientations")
+    if results.is_empty() {
+        decisions.push(PrepareDecision {
+            step: "orient",
+            action: "kept",
+            reason: "Kept original orientation [0,0,0] for goal ${engine.OrientGoal.name(opts.goal)} (score 0.00).",
+        })
+        return false
+    }
+    let baseline: Option<engine.OrientResult> = .None
+    for r in results {
+        if r.rotate[0].abs() < 1.0e-6 && r.rotate[1].abs() < 1.0e-6 && r.rotate[2].abs() < 1.0e-6 {
+            baseline = .Some(r.clone())
+            break
+        }
+    }
+    let best = results[0]
+    let is_non_zero = best.rotate[0].abs() > 1.0e-6 || best.rotate[1].abs() > 1.0e-6 || best.rotate[2].abs() > 1.0e-6
+    let better = if baseline is .Some(b) {
+        if !b.fits_bed {
+            true
+        } else if opts.goal is .Fastest && best.sliced && b.sliced {
+            best.print_seconds + 0.5 < b.print_seconds
+        } else {
+            best.score > b.score + 1.0e-6
+        }
+    } else {
+        true
+    }
+    if best.fits_bed && is_non_zero && better {
+        applied_rotate = best.rotate
+        let rot_str = "${plain(best.rotate[0])},${plain(best.rotate[1])},${plain(best.rotate[2])}"
+        for o in mut cur_plate.objects { o.rotate = rot_str.clone() }
+        decisions.push(PrepareDecision {
+            step: "orient",
+            action: "rotated",
+            reason: "Rotated to [$rot_str] (${best.label}) for goal ${engine.OrientGoal.name(opts.goal)} (score ${two(best.score)}, overhang ${two(best.overhang_area_mm2)} mm2, bed contact ${two(best.bed_contact_area_mm2)} mm2).",
+        })
+        return true
+    }
+    let kept_score = if baseline is .Some(b) { b.score } else { best.score }
+    decisions.push(PrepareDecision {
+        step: "orient",
+        action: "kept",
+        reason: "Kept original orientation [0,0,0] for goal ${engine.OrientGoal.name(opts.goal)} (score ${two(kept_score)}).",
+    })
+    false
+}
+
+/// Decides whether to enable supports based on `after` analysis and user/preset overrides.
+priv fn apply_auto_supports(
+    after: engine.Analysis,
+    opts: PrepareOptions,
+    mut s: conf.Settings,
+    mut applied_settings: Vec<(str, engine.SettingValue)>,
+    mut decisions: Vec<PrepareDecision>,
+) {
+    if !opts.auto_supports {
+        decisions.push(PrepareDecision {
+            step: "supports",
+            action: "skipped",
+            reason: "auto_supports is false.",
+        })
+        return
+    }
+    if opts.user_set_support {
+        decisions.push(PrepareDecision {
+            step: "supports",
+            action: "kept",
+            reason: "enable_support was explicitly set by the caller.",
+        })
+        return
+    }
+    if s.spiral_mode {
+        decisions.push(PrepareDecision {
+            step: "supports",
+            action: "kept",
+            reason: "Spiral vase mode is enabled, so supports cannot be added.",
+        })
+        return
+    }
+    if s.enable_support {
+        decisions.push(PrepareDecision {
+            step: "supports",
+            action: "kept",
+            reason: "Supports are already enabled by the active preset or profile.",
+        })
+        return
+    }
+    if after.supports_recommended || after.floating_island_count > 0 {
+        s.enable_support = true
+        applied_settings.push(("enable_support", .Bool(true)))
+        decisions.push(PrepareDecision {
+            step: "supports",
+            action: "enabled",
+            reason: "Enabled supports (floating islands: ${after.floating_island_count}, overhang area: ${two(after.overhang_area_mm2)} mm2).",
+        })
+        return
+    }
+    decisions.push(PrepareDecision {
+        step: "supports",
+        action: "kept",
+        reason: "No supports needed (0 floating islands, overhang area ${two(after.overhang_area_mm2)} mm2).",
+    })
+}
+
+/// Decides whether to enable an `outer_only` brim based on `after` analysis and active settings.
+priv fn apply_auto_brim(
+    after: engine.Analysis,
+    scene: model.Scene,
+    opts: PrepareOptions,
+    mut s: conf.Settings,
+    mut applied_settings: Vec<(str, engine.SettingValue)>,
+    mut decisions: Vec<PrepareDecision>,
+) {
+    if !opts.auto_brim {
+        decisions.push(PrepareDecision {
+            step: "brim",
+            action: "skipped",
+            reason: "auto_brim is false.",
+        })
+        return
+    }
+    if opts.user_set_brim {
+        decisions.push(PrepareDecision {
+            step: "brim",
+            action: "kept",
+            reason: "brim_type was explicitly set by the caller.",
+        })
+        return
+    }
+    if s.raft_layers > 0 && !s.spiral_mode {
+        decisions.push(PrepareDecision {
+            step: "brim",
+            action: "kept",
+            reason: "Raft layers are enabled, so no brim was added.",
+        })
+        return
+    }
+    if !(s.brim_type is .None) {
+        decisions.push(PrepareDecision {
+            step: "brim",
+            action: "kept",
+            reason: "Brim is already enabled by the active preset or profile.",
+        })
+        return
+    }
+    if after.brim_recommended {
+        if !brim_fits_bed(scene, s) {
+            decisions.push(PrepareDecision {
+                step: "brim",
+                action: "kept",
+                reason: "Brim was recommended, but adding a ${plain(s.brim_width)} mm brim would exceed the ${plain(s.bed_size_x)}x${plain(s.bed_size_y)} mm bed.",
+            })
+            return
+        }
+        s.brim_type = .Outer
+        applied_settings.push(("brim_type", .Text("outer_only")))
+        decisions.push(PrepareDecision {
+            step: "brim",
+            action: "enabled",
+            reason: "Enabled outer_only brim (bed contact ${two(after.bed_contact_area_mm2)} mm2, stability ratio ${two(after.stability_ratio)}).",
+        })
+        return
+    }
+    decisions.push(PrepareDecision {
+        step: "brim",
+        action: "kept",
+        reason: "Bed contact (${two(after.bed_contact_area_mm2)} mm2) and stability (${two(after.stability_ratio)}) are sufficient without a brim.",
+    })
+}
+
+/// Serializes compact DFM printability metrics from `a` into a JSON object.
+priv fn compact_dfm_json(a: engine.Analysis) -> str {
+    "{\"fits_bed\":${a.fits_bed},\"floating_island_count\":${a.floating_island_count},\"overhang_area_mm2\":${two(a.overhang_area_mm2)},\"bed_contact_area_mm2\":${two(a.bed_contact_area_mm2)},\"stability_ratio\":${two(a.stability_ratio)},\"supports_recommended\":${a.supports_recommended},\"brim_recommended\":${a.brim_recommended}}"
+}
+
+/// Serializes the ordered list of preparation decisions into a JSON array.
+priv fn decisions_json(decisions: [PrepareDecision]) -> str {
+    let rows: Vec<str> = [
+        "{\"step\":${std.json.encode(d.step.clone())},\"action\":${std.json.encode(d.action.clone())},\"reason\":${std.json.encode(d.reason.clone())}}"
+        for d in decisions
+    ]
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// Serializes the final orientation, scale, and auto-applied settings into a JSON object.
+priv fn applied_overrides_json(rot: [f64; 3], scale: f64, settings: [(str, engine.SettingValue)]) -> str {
+    let kvs: Vec<str> = [
+        "${std.json.encode(kv.0.clone())}:${setting_value_json(kv.1)}"
+        for kv in settings
+    ]
+    "{\"rotate\":[${plain(rot[0])},${plain(rot[1])},${plain(rot[2])}],\"scale\":${plain(scale)},\"settings\":{${std.text.join(kvs, ",")}}}"
+}
+
+/// Serializes G-code self-check results into a compact JSON object.
+priv fn gcode_check_json(r: makoslicer.Review) -> str {
+    "{\"ok\":${r.problems.is_empty()},\"problems\":${list_of(r.problems)},\"notes\":${list_of(r.notes)},\"max_flow_mm3s\":${two(r.max_flow_mm3s)}}"
+}
+
+/// Runs the full `prepare_print` pipeline: initial analysis, optional bed-fit scaling,
+/// auto-orientation, re-analysis, auto-supports, auto-brim, slicing, G-code review, and optional
+/// preview/thumbnail generation and output write.
+priv fn run_prepare(
+    plate: PlateSpec,
+    setup_args: SliceArgs,
+    opts: PrepareOptions,
+    mut cache: SessionCache,
+    policy: McpPolicy,
+    expand_dirs: bool,
+    mut progress: Progress,
+) -> PrepareOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop } {
+    if plate.explicit_objects && opts.fit_bed {
+        fail makoslicer.Stop { why: "fit_bed is not supported with per-object objects plates; scale individual objects or use models instead." }
+    }
+    let begin = std.perf.now_ns()
+    let notes: Vec<str> = []
+    let ignored: Vec<str> = []
+    let profile_out = profile_outcome_new()
+    let s = settings_from_policy(setup_args, policy, expand_dirs, mut notes, mut ignored, mut profile_out)?
+    ensure_plate_filaments(mut s, plate)
+    validate_plate(plate, s)?
+    let wrong = engine.effective(s).problems()
+    if !wrong.is_empty() { fail makoslicer.Stop { why: wrong[0].clone() } }
+
+    let cur_plate = plate.clone()
+    let applied_scale = opts.initial_scale
+    let applied_rotate = opts.initial_rotate
+    let applied_settings: Vec<(str, engine.SettingValue)> = []
+    let decisions: Vec<PrepareDecision> = []
+    let plate_changed = false
+
+    // Step 1: Initial printability analysis (`before`).
+    let fit_scene = model.Scene { objects: [] }
+    let initial_slot: Option<u64> = .None
+    let init_notes: Vec<str> = []
+    let before = if opts.fit_bed && !cur_plate.explicit_objects {
+        let scene = objects_from_plate(cur_plate)?
+        let placed = makoslicer.place(mut scene, s)
+        fit_scene = scene.clone()
+        let tmp_session = engine.Session.new(move scene)
+        let res = tmp_session.analyze(s, false) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
+        if !placed && res.fits_bed {
+            res.fits_bed = false
+            res.fit_reason = "models do not fit beside each other on the ${plain(s.bed_size_x)} x ${plain(s.bed_size_y)} mm bed"
+        }
+        res
+    } else {
+        let idx = cache_slot_plate(mut cache, cur_plate, s, mut init_notes)?
+        initial_slot = .Some(idx)
+        cache.entries[idx].session.analyze(s, true) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
+    }
+    progress_emit(mut progress, 1, 5, "Analyzed initial model printability")
+
+    // Step 2: Optional uniform scaling to fit the build volume.
+    if opts.fit_bed {
+        if apply_fit_bed(before, fit_scene, s, mut cur_plate, mut applied_scale, mut decisions) {
+            plate_changed = true
+        }
+    }
+
+    // Step 3: Optional automatic orientation search.
+    if apply_auto_orient(opts, s, mut cur_plate, mut applied_rotate, mut decisions, mut progress)? {
+        plate_changed = true
+    }
+
+    // Step 4: Re-analyze chosen orientation/scale (`after`).
+    let slot: u64 = if !plate_changed && initial_slot is .Some(idx) {
+        for n in init_notes { notes.push(n.clone()) }
+        idx
+    } else {
+        cache_slot_plate(mut cache, cur_plate, s, mut notes)?
+    }
+    let after = if plate_changed || initial_slot.is_none() {
+        cache.entries[slot].session.analyze(s, true) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
+    } else {
+        before.clone()
+    }
+    progress_emit(mut progress, 3, 5, "Analyzed final orientation")
+
+    // Step 5: Automatic supports and brim decisions.
+    apply_auto_supports(after, opts, mut s, mut applied_settings, mut decisions)
+    apply_auto_brim(after, cache.entries[slot].session.scene, opts, mut s, mut applied_settings, mut decisions)
+
+    // Step 6: Final slice, optional preview/thumbnail, G-code review, and optional write.
+    let made = cache.entries[slot].session.slice(s, true) catch { engine.Refused { why } => fail makoslicer.Stop { why } }
+    progress_emit(mut progress, 4, 5, "Sliced print and verifying G-code")
+
+    let image_b64: Option<str> = if opts.return_preview {
+        let render_opts = makoslicer.RenderOpts { view: .Isometric, width: 640, height: 480, layer: .None, z_mm: .None, layer_from: .None, layer_to: .None }
+        let rendered = makoslicer.render_plan(made.plan, s, render_opts, false)
+        .Some(std.enc.base64_str(rendered.png.view_of(), .Standard))
+    } else {
+        .None
+    }
+
+    let embed_thumb = opts.output is .Some(_) && opts.thumbnail
+    let thumb_block: Vec<u8> = []
+    let thumb_png_bytes: u64 = 0
+    if embed_thumb {
+        let (blk, png_len) = makoslicer.gcode_thumbnail_block(made.plan, s, opts.thumbnail_size)
+        thumb_block = move blk
+        thumb_png_bytes = png_len
+    }
+
+    let said = outcome(made, notes)
+    let layers = made.out.stats.layers
+    let print_seconds = made.out.stats.seconds
+    let filament_g = 0.0
+    for g in made.out.stats.filament_g { filament_g += g }
+    let length_mm = 0.0
+    for f in made.out.stats.filament_mm { length_mm += f }
+    let filament_m = length_mm / 1000.0
+
+    let engine.Sliced { out, .. } = move made
+    let gcode.Out { text, .. } = move out
+    if embed_thumb {
+        text = makoslicer.prepend_bytes(thumb_block.view_of(), text.view_of())
+    }
+
+    let rev = makoslicer.review(text.view_of(), (s.bed_size_x, s.bed_size_y, s.printable_height))
+    if !rev.problems.is_empty() {
+        fail makoslicer.Stop { why: "The G-code did not pass its own check, so no file was written: ${std.text.join(rev.problems, " ")}" }
+    }
+
+    let saved_file: Option<str> = if opts.output is .Some(file) {
+        if opts.mcp_mode {
+            .Some(save_mcp(policy, file, opts.overwrite, text.view_of())?)
+        } else {
+            save(file, text)?
+            .Some(file.clone())
+        }
+    } else {
+        .None
+    }
+    progress_emit(mut progress, 5, 5, "Print preparation complete")
+
+    // Step 7: Format JSON response and return outcome.
+    let dry_run = saved_file.is_none()
+    let file_json = if saved_file is .Some(f) { std.json.encode(f.clone()) } else { "null" }
+    let thumb_part = if embed_thumb { ",\"thumbnail_bytes\":$thumb_png_bytes" } else { "" }
+    let slicing_ms = ms_since(begin)
+    let json = "{\"dry_run\":$dry_run,\"file\":$file_json,\"decisions\":${decisions_json(decisions)},\"applied_overrides\":${applied_overrides_json(applied_rotate, applied_scale, applied_settings)},\"before\":${compact_dfm_json(before)},\"after\":${compact_dfm_json(after)},$said,\"ignored_settings\":${list_of(ignored)},\"resolved_profiles\":${list_of(profile_out.resolved)}$thumb_part,\"gcode_check\":${gcode_check_json(rev)},\"slicing_ms\":$slicing_ms}"
+    let reply = ToolReply {
+        json,
+        image_b64,
+        image_mime: if opts.return_preview { "image/png" } else { "" },
+    }
+    PrepareOutcome {
+        reply,
+        dry_run,
+        file: saved_file,
+        decisions,
+        layers,
+        print_seconds,
+        filament_g,
+        filament_m,
+        slicing_ms,
+    }
+}

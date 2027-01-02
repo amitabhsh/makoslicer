@@ -535,3 +535,69 @@ test "numbers are written without spare zeros" {
     }
     assert (b.to_str() ?? "") == "0 0.005 -0.005 1 1.23 -1234.567 "
 }
+
+test "Klipper PRINT_START macro suppresses prepended heating commands" {
+    let s = plain()
+    s.gcode_flavor = .Klipper
+    s.machine_start_gcode = "PRINT_START BED={bed_temperature_initial_layer_single} EXTRUDER={nozzle_temperature_initial_layer[0]}"
+    let text = text_of(plan_of([layer(0, [square(0, 0, 10000)])]), s)
+    assert text.contains("PRINT_START BED=55 EXTRUDER=220\n")
+    assert text.contains("G21\nG90\nG17\nM83\nG92 E0\nM107\n")
+    assert !text.contains("M140") && !text.contains("M104") && !text.contains("M190") && !text.contains("M109")
+}
+
+test "Klipper lowercase start_print with leading whitespace suppresses prepended heating" {
+    let s = plain()
+    s.gcode_flavor = .Klipper
+    s.machine_start_gcode = "  \tstart_print BED={bed_temperature_initial_layer_single}\n"
+    let text = text_of(plan_of([layer(0, [square(0, 0, 10000)])]), s)
+    assert text.contains("start_print BED=55\n")
+    assert !text.contains("M140") && !text.contains("M104") && !text.contains("M190") && !text.contains("M109")
+}
+
+test "Klipper non-macro start G-code lines still prepend heating commands" {
+    let s = plain()
+    s.gcode_flavor = .Klipper
+    let cases = [
+        "; PRINT_START",
+        "G28 ; PRINT_START",
+        "M117 PRINT_START",
+        "PRINT_START_CUSTOM",
+        "G28",
+    ]
+    for start in cases {
+        s.machine_start_gcode = start.clone()
+        let text = text_of(plan_of([layer(0, [square(0, 0, 10000)])]), s)
+        assert text.contains("M140 S55\n")
+        assert text.contains("M104 S220\n")
+        assert text.contains("M190 S55\n")
+        assert text.contains("M109 S220\n")
+    }
+}
+
+test "Marlin PRINT_START still prepends heating commands" {
+    let s = plain()
+    s.gcode_flavor = .Marlin
+    s.machine_start_gcode = "PRINT_START BED={bed_temperature_initial_layer_single} EXTRUDER={nozzle_temperature_initial_layer[0]}"
+    let text = text_of(plan_of([layer(0, [square(0, 0, 10000)])]), s)
+    assert text.contains("M140 S55\n")
+    assert text.contains("M104 S220\n")
+    assert text.contains("M190 S55\n")
+    assert text.contains("M109 S220\n")
+    assert text.contains("PRINT_START BED=55 EXTRUDER=220\n")
+}
+
+test "multi-extruder Klipper PRINT_START suppresses all prepended tool and bed heating" {
+    let s = plain()
+    s.gcode_flavor = .Klipper
+    s.single_extruder_multi_material = false
+    s.filaments = [conf.Filament {}, conf.Filament { nozzle_temperature_initial_layer: 245 }]
+    s.machine_start_gcode = "PRINT_START BED={bed_temperature_initial_layer_single} EXTRUDER={nozzle_temperature_initial_layer[0]}"
+    let text = text_of(mixed_tools(), s)
+    let at = text.find("PRINT_START") ?? 0
+    assert at > 0
+    let before: view str = text[..at]
+    assert !before.contains("M140") && !before.contains("M104") && !before.contains("M190") && !before.contains("M109")
+    assert !before.contains("M104 T1 S245")
+    assert text[at..].contains("PRINT_START BED=55 EXTRUDER=220\nG21\nG90\nG17\nM83\nT0\nG92 E0\nM107\n")
+}

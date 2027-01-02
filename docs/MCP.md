@@ -9,7 +9,7 @@ Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.
 - [What it does and doesn't do](#what-it-does-and-doesnt-do)
 - [Setup](#setup)
 - [Check it by hand](#check-it-by-hand)
-- [The twelve tools](#the-twelve-tools)
+- [The fourteen tools](#the-fourteen-tools)
 - [Prompts](#prompts)
 - [Resources](#resources)
 - [Progress notifications](#progress-notifications)
@@ -26,10 +26,12 @@ Other ways to use MakoSlicer: [HEADLESS.md](HEADLESS.md) (command line) and [UI.
 
 ## What it does and doesn't do
 
-It gives the assistant twelve tools:
+It gives the assistant fourteen tools:
 
 | Tool | What it does | Writes a file? |
 |---|---|---|
+| `prepare_print` | single-call print prep: initial DFM analysis, optional `fit_bed`, auto-orientation, re-analysis, auto-supports, auto-brim, slice, self-check, optional thumbnail and inline preview | optional (`output`) |
+| `discover_profiles` | scan explicit, sandboxed, or standard OrcaSlicer/BambuStudio/QIDIStudio profile folders for JSON profiles | no |
 | `model_info` | size, volume and triangles of a model; is the surface closed? | no |
 | `analyze_printability` | bed fit, floating islands, overhangs, bridges, bed adhesion, thin walls and setting recommendations | no |
 | `find_orientation` | evaluate and rank build-plate orientations by geometry and optional slicing | no |
@@ -160,7 +162,7 @@ Two replies come back. The notification gets none. Then the input ends and the s
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"objects\":[{\"file\":\"cube20.stl\",\"name\":\"cube20\",\"size_mm\":[20.00,20.00,20.00],\"volume_cm3\":8.00,\"triangles\":12,\"closed\":true,\"open_edges\":0}]}"}],"structuredContent":{"objects":[{"file":"cube20.stl","name":"cube20","size_mm":[20.00,20.00,20.00],"volume_cm3":8.00,"triangles\":12,\"closed\":true,\"open_edges\":0}]},"isError":false}}
 ```
 
-## The twelve tools
+## The fourteen tools
 
 A call is a `tools/call` request:
 
@@ -177,6 +179,65 @@ A successful reply holds the same object twice: as text in `content`, and as JSO
 Below, each example shows the call's `params` and the reply's `structuredContent`. They are from real runs, with `…` where shortened. Times such as `slicing_ms` will differ on your machine.
 
 Relative paths are resolved from the folder the server was started in. Your client chooses that folder, so use absolute paths. A leading `~/` is expanded using `HOME` (if `HOME` is unset or empty, the call fails). File name extensions are checked **before** `~/` expansion, so a path such as `~/.zshrc` is refused before it is looked up.
+
+### discover_profiles
+
+Scans explicit `dirs`, sandboxed `--allow-dir` roots (when `dirs` is omitted under `--allow-dir`), or standard OS local slicer profile folders (`OrcaSlicer`, `BambuStudio`, `QIDIStudio` when unsandboxed) for JSON slicer profiles, returning metadata ready to pass to `profiles` and `profile_dirs`.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `dirs` | list of paths, optional (`minItems: 1`) | directories to scan; defaults to `--allow-dir` roots if sandboxed, else standard local slicer folders |
+| `search` | text, optional | multi-word case-insensitive filter; every whitespace-separated token must match across `name`, `inherits`, `kind`, raw `type`, or `path` |
+| `kind` | text, optional | `"machine"`, `"process"`, or `"filament"` |
+| `limit` | whole number, optional | maximum profiles to return (`1` to `200`, default `40`) |
+
+**Bounded scan and sandbox behavior:**
+- Scans deterministically in sorted entry order up to a maximum depth of `4` subdirectories (skipping depth `5`), at most `512` `.json` files (and `1024` directories), and `256 KB` (`262,144` bytes) per `.json` file.
+- When `--allow-dir` is active, every explicit directory, subdirectory, and `.json` file is canonicalized and checked against allowed roots; symlinks escaping allowed directories are rejected/skipped, and directory cycles are prevented.
+
+```json
+{"name":"discover_profiles","arguments":{"dirs":["/tmp/doc_m4_profiles"],"search":"voron"}}
+```
+
+```json
+{"profiles":[{"name":"0.20mm Standard @Voron","kind":"process","inherits":"0.20mm Base","path":"/private/tmp/doc_m4_profiles/sub/standard.json","dir":"/private/tmp/doc_m4_profiles/sub"},{"name":"Voron 2.4 350","kind":"machine","inherits":"","path":"/private/tmp/doc_m4_profiles/voron.json","dir":"/private/tmp/doc_m4_profiles"}],"total":2,"searched_dirs":["/private/tmp/doc_m4_profiles"],"truncated":false}
+```
+
+### prepare_print
+
+Runs a single-call end-to-end print-preparation pipeline: initial DFM printability analysis (`before`), optional uniform `fit_bed` scaling, automatic orientation (`auto_orient`), post-orientation re-analysis (`after`), automatic supports (`auto_supports`), automatic `outer_only` brim (`auto_brim`), slicing, G-code self-check (`gcode_check`), optional PNG thumbnail embedding, and optional inline preview PNG.
+
+Takes the shared arguments (`models` or `objects`, `preset`, `variant`, `material`, `profiles`, `profile_dirs`, `scale`, `rotate`, `copies`, `settings`), plus:
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `goal` | text | orientation optimization goal: `balanced` (default), `min_supports`, `max_adhesion`, `min_height`, or `fastest` |
+| `auto_orient` | true or false | search and apply a better orientation when `models` are given without explicit `rotate`. Default `true` |
+| `auto_supports` | true or false | enable `enable_support` automatically when post-orientation analysis recommends it and `enable_support` was not set. Default `true` |
+| `auto_brim` | true or false | enable `brim_type: "outer_only"` automatically when post-orientation analysis recommends a brim and `brim_type` was not set (or `raft_layers > 0`). Default `true` |
+| `fit_bed` | true or false | uniformly scale `models` down when they exceed the build volume. Default `false` (refused with `objects` plates) |
+| `output` | path | optional `.gcode` / `.gco` / `.gc` / `.g` file to write. Omit for a dry-run (`dry_run: true`, `file: null`) compatible with `--read-only` |
+| `overwrite` | true or false | replace an existing regular output file. Default `false` |
+| `thumbnail` | true or false | embed a PNG thumbnail in the G-code header. Defaults to `true` when `output` is given, `false` for dry-run |
+| `thumbnail_size` | whole number | thumbnail width and height in pixels (`96` to `512`). Default `300` |
+| `return_preview` | true or false | render a 640×480 isometric PNG preview and return it as an inline MCP image content block. Default `false` |
+
+In `--read-only` mode, `prepare_print` remains available for dry-runs (without `output`, including `return_preview: true`); passing `output` is refused (`isError: true`). Combining `fit_bed: true` with an `objects` plate is also refused. Before writing `output`, `prepare_print` runs `check_gcode` against the configured bed; if any problem is found, no file is written.
+
+```json
+{"name":"prepare_print","arguments":{
+  "models":["models/tee.stl"],
+  "preset":"Generic Klipper 250",
+  "material":"PLA",
+  "output":"/tmp/tee_mcp_prep.gcode",
+  "overwrite":true}}
+```
+
+```json
+{"dry_run":false,"file":"/tmp/tee_mcp_prep.gcode","decisions":[{"step":"orient","action":"rotated","reason":"Rotated to [90,0,0] (rotate X +90) for goal balanced (score 91.87, overhang 0.00 mm2, bed contact 1664.04 mm2)."},{"step":"supports","action":"kept","reason":"No supports needed (0 floating islands, overhang area 0.00 mm2)."},{"step":"brim","action":"kept","reason":"Bed contact (1664.04 mm2) and stability (0.33) are sufficient without a brim."}],"applied_overrides":{"rotate":[90,0,0],"scale":1,"settings":{}},"before":{"fits_bed":true,"floating_island_count":0,"overhang_area_mm2":2200.0,"bed_contact_area_mm2":194.04,"stability_ratio":6.12,"supports_recommended":true,"brim_recommended":true},"after":{"fits_bed":true,"floating_island_count":0,"overhang_area_mm2":0.0,"bed_contact_area_mm2":1664.04,"stability_ratio":0.33,"supports_recommended":false,"brim_recommended":false},"print_seconds":1619,"print_time":"27 min","filament_g":15.39,"filament_m":5.16,"layers":100,"cost":0.31,"filament_g_by_tool":[15.39],"filament_mm_by_tool":[5158.88],"by_role":{"Outer wall":338.95,"Inner wall":221.91,"Sparse infill":544.39,"Solid infill":178.09,"Top surface":49.66,"Bottom surface":80.0,"Internal bridge":80.15},"warnings":[],"ignored_settings":[],"resolved_profiles":[],"thumbnail_bytes":7146,"gcode_check":{"ok":true,"problems":[],"notes":[],"max_flow_mm3s":15.05},"slicing_ms":52}
+```
+
+When `return_preview` is `true`, `result.content` also includes `{"type":"image","data":"<base64>","mimeType":"image/png"}` alongside the `structuredContent` summary.
 
 ### model_info
 
@@ -578,6 +639,7 @@ When a `tools/call` request includes `params._meta.progressToken` (a string or n
 
 - `compare_settings`: once after each variant finishes (`1..N` of `N`).
 - `find_orientation`: once after geometry ranking (`1` of `1 + S`), then once after each sliced candidate (`2..1 + S`).
+- `prepare_print`: across its 5 pipeline stages (`1..5` of `5`).
 
 If `progressToken` is omitted, no progress notifications are emitted. In Streamable HTTP mode (`--http`), progress notifications are suppressed because each `POST /mcp` returns a single JSON response.
 
@@ -589,9 +651,9 @@ makoslicer mcp --allow-dir /work/models --allow-dir /work/out --read-only
 
 - **`--allow-dir DIR`** (repeatable): canonicalizes each directory at startup (`~` and `~/` expand from `HOME`) and fails immediately if any path is empty, missing, unresolvable or not a directory.
   - File extension checks still run **before** `~/` expansion and directory checks, so disallowed extensions (such as `~/.zshrc`) fail on extension first.
-  - Reads resolve symlinks and reject `..` traversal, sibling prefix matches (for example `/work/allow2` when only `/work/allow` is allowed), and symlinks whose targets lie outside the allowed directories. This applies to `profile_dirs` and every candidate profile scanned during `inherits` resolution as well.
+  - Reads resolve symlinks and reject `..` traversal, sibling prefix matches (for example `/work/allow2` when only `/work/allow` is allowed), and symlinks whose targets lie outside the allowed directories. This applies to `profile_dirs`, every candidate profile scanned during `inherits` resolution, and `discover_profiles` scans (`dirs` and subdirectories) as well.
   - Writes canonicalize the parent directory, reject writes through symlinked directories outside allowed roots, refuse live or dangling symlinks, and never overwrite non-ordinary files.
-- **`--read-only`**: `tools/list` exposes 8 tools (omitting `slice`, `calibrate`, `convert_model` and `save_profile`). `tools/call` refuses those four tools and refuses `render_preview` when `output` is given (`isError: true`), while still allowing inline `render_preview` (PNG base64 with no file written) and `inspect_profile`.
+- **`--read-only`**: `tools/list` exposes 10 tools (omitting `slice`, `calibrate`, `convert_model` and `save_profile`). `tools/call` refuses those four tools, refuses `render_preview` when `output` is given, and refuses `prepare_print` when `output` is given (`isError: true`). Dry-run `prepare_print` (without `output`, including `return_preview: true`), `discover_profiles`, inline `render_preview` (PNG base64 with no file written), and `inspect_profile` remain enabled.
 
 ## Streamable HTTP transport
 
@@ -603,7 +665,7 @@ makoslicer mcp --http 0.0.0.0:7374 --token "$MAKOSLICER_MCP_TOKEN" --allow-dir /
 - **Bind address (`--http HOST:PORT`)**: supports `127.0.0.1:7374`, `localhost:7374`, `:7374`, `[::1]:7374`, `0.0.0.0:7374`, `[::]:7374`, and other valid IPv4/IPv6 `HOST:PORT` pairs.
 - **Authentication (`--token SECRET` or `MAKOSLICER_MCP_TOKEN`)**: required when binding to a non-loopback address (startup refuses non-loopback binds without a non-empty token). Passing `--token` without `--http` is also refused at startup.
 - **Endpoints**:
-  - `GET /health`: returns `200 OK` with `{"ok":true,"server":"makoslicer","version":"0.2.0","read_only":false,"sandboxed":false,"tools":12}` (`tools` is `8` with `--read-only`). Other methods return `405` with `Allow: GET`.
+  - `GET /health`: returns `200 OK` with `{"ok":true,"server":"makoslicer","version":"0.2.0","read_only":false,"sandboxed":false,"tools":14}` (`tools` is `10` with `--read-only`). Other methods return `405` with `Allow: GET`.
   - `POST /mcp`: accepts one JSON-RPC message (`Content-Type: application/json`) and returns `200 OK` with a JSON-RPC reply, or `202 Accepted` with an empty body for notifications.
 - **HTTP status checks**:
   - `401` (`WWW-Authenticate: Bearer`) when a token is configured and `Authorization: Bearer ...` is missing or mismatches (constant-time comparison).
@@ -615,7 +677,7 @@ makoslicer mcp --http 0.0.0.0:7374 --token "$MAKOSLICER_MCP_TOKEN" --allow-dir /
 
 - [tools/install.sh](../tools/install.sh): POSIX release installer with `--version`, `--dir`, `--repo` and `--dry-run`, SHA-256 verification, and MCP registration snippets for Claude Code, Codex, Claude Desktop and Cursor.
 - [Dockerfile](../Dockerfile): multi-stage container image pinning Blood `0.0.26` with SHA-256 verification and a non-root runtime user for CLI and `--http` MCP deployments.
-- [skills/makoslicer/SKILL.md](../skills/makoslicer/SKILL.md): agent skill documenting the 7-step autonomous workflow, all 12 tools, 5 prompts, 4 resources and safety rules.
+- [skills/makoslicer/SKILL.md](../skills/makoslicer/SKILL.md): agent skill documenting the print-prep workflows (`prepare_print`, `discover_profiles`, and step-by-step tools), all 14 tools, 5 prompts, 4 resources and safety rules.
 - [server.json](../server.json): MCP server registry metadata (`io.github.amitabhsh/makoslicer`).
 - [examples/agent_workflow.py](../examples/agent_workflow.py): Python 3 standard-library workflow client supporting both stdio (`--makoslicer`) and Streamable HTTP (`--http`, `--token`).
 
@@ -672,7 +734,7 @@ Give full paths. Say which printer and filament you have.
 
 ## Protocol versions
 
-The server speaks both styles of MCP. Between requests, it keeps only an in-memory LRU session cache of the 3 most recently used scenes (keyed by resolved model path, file size/mtime/ctime/inode/device, scale, rotation, copies, per-object filament and per-object settings, and bed size). Repeated `slice`, `compare_settings`, `analyze_printability`, and `render_preview` calls for the same models and placing skip re-reading, placing, and cutting (and reuse unchanged slicing stages), and any change to a model file on disk invalidates its entry automatically.
+The server speaks both styles of MCP. Between requests, it keeps only an in-memory LRU session cache of the 3 most recently used scenes (keyed by resolved model path, file size/mtime/ctime/inode/device, scale, rotation, copies, per-object filament and per-object settings, and bed size). Repeated `slice`, `prepare_print`, `compare_settings`, `analyze_printability`, and `render_preview` calls for the same models and placing skip re-reading, placing, and cutting (and reuse unchanged slicing stages), and any change to a model file on disk invalidates its entry automatically.
 
 - **2026-07-28.** There is no handshake. Each request names the version in `params._meta["io.modelcontextprotocol/protocolVersion"]`. `server/discover` lists what is supported. Results carry `resultType` and the server's name.
 - **2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05.** The client starts with `initialize`. If it asks for a version not in this list, the server answers `2025-11-25`.
@@ -691,6 +753,8 @@ With the Python SDK 2.4.1, the default mode connected with `2026-07-28` and `mod
 
 | Tool | Reads | Writes |
 |---|---|---|
+| `prepare_print` | models, `.json` profiles | nothing (dry-run), or one `.gcode` `.gco` `.gc` `.g` file when `output` is given |
+| `discover_profiles` | `.json` profiles in `dirs`, `--allow-dir`, or local slicer folders | nothing |
 | `model_info` | `.stl` `.3mf` `.obj` | nothing |
 | `analyze_printability` | models, `.json` profiles | nothing |
 | `find_orientation` | models, `.json` profiles | nothing |
@@ -704,10 +768,10 @@ With the Python SDK 2.4.1, the default mode connected with `2026-07-28` and `mod
 | `save_profile` | `.json` profiles | one `.json` file |
 | `list_settings` | nothing | nothing |
 
-- Only the paths given in the call are used.
+- Only the paths given in the call (or scanned by `discover_profiles`) are used.
 - A file is refused by its **name ending** before it is opened and before `~/` is expanded.
 - An existing file is not replaced unless the call has `"overwrite": true`, and outputs checked with `lstat` refuse to overwrite non-ordinary files (such as symlinks, directories, devices or pipes).
-- Before writing, `slice` and `calibrate` run the `check_gcode` checks against the configured bed. If one fails, there is no file:
+- Before writing, `slice`, `prepare_print` and `calibrate` run the `check_gcode` checks against the configured bed. If one fails, there is no file:
 
   ```text
   The G-code did not pass its own check, so no file was written: It heats the nozzle to 400.00 degrees, too hot for most printers.
@@ -719,7 +783,7 @@ A new G-code file gets the usual permissions of your system. A replaced file kee
 
 - **No folder sandbox by default.** Without `--allow-dir`, the server runs with your rights and can use any path you can whose extension matches. Pass `--allow-dir` (and `--read-only` if writes are not needed) to restrict access to approved directories. Use your client's approval prompts too.
 - **The ending says nothing about the content.** Symbolic links are followed when reading, so `x.gcode` can point to any file. `check_gcode` quotes a line with an unfilled placeholder back to the assistant.
-- **`overwrite` is the assistant's choice.** It can replace any regular file you can write whose extension matches the tool (`slice`, `calibrate`, `convert_model`, `render_preview`, `save_profile`). Existing symbolic links and special files are refused even when `overwrite` is `true`.
+- **`overwrite` is the assistant's choice.** It can replace any regular file you can write whose extension matches the tool (`slice`, `prepare_print`, `calibrate`, `convert_model`, `render_preview`, `save_profile`). Existing symbolic links and special files are refused even when `overwrite` is `true`.
 - **Custom G-code is not vetted.** `settings` and profiles can set start and end G-code. It goes into the file. In our tests `M500` (save to the printer's memory), a move to `Z-5`, a 310 °C nozzle and `RUN_SHELL_COMMAND` were all accepted.
 - **The bed check trusts the settings.** If the preset, profile or `settings` give the wrong bed size, a file can pass and still not fit your printer.
 - **Large files.** Devices and pipes are refused, and so are files over 2 GB, but a large model can still use a lot of memory.

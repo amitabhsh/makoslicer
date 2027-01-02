@@ -9,24 +9,35 @@ Use MakoSlicer (`makoslicer`) as a fast, deterministic, headless 3D-printing sli
 
 ## Autonomous 3D Printing Workflow
 
-Follow this end-to-end sequence when preparing a model for printing:
+### Fast Single-Call Path (`prepare_print` + `discover_profiles`)
+
+For standard end-to-end print preparation, start by discovering any local OrcaSlicer, BambuStudio, or QIDIStudio profiles and then call `prepare_print`:
+
+1. **`discover_profiles`** — Locate local `.json` machine/process/filament profiles (`search`, `kind`, `dirs`, `limit`) without hunting for paths; pass results to `profiles` and `profile_dirs`.
+2. **`prepare_print`** — Runs initial DFM printability analysis (`before`), optional uniform `fit_bed` scaling (for `models`), `auto_orient`, post-orientation re-analysis (`after`), `auto_supports`, `auto_brim`, slicing, `gcode_check`, optional embedded PNG `thumbnail`, and optional inline PNG preview (`return_preview: true`) in one call. Omit `output` for a dry-run (also works under `--read-only`).
+
+### Step-by-Step Inspection & Tuning Workflow
+
+When exploring variants, per-object `objects` plates, or manual adjustments step by step:
 
 1. **`model_info`** — Inspect dimensions (`size_mm`), `volume_cm3`, `triangles`, and mesh soundness (`closed`, `open_edges`). If the mesh has open edges or needs scaling/merging/arranging, optionally run `convert_model` with `repair: true`.
 2. **`analyze_printability`** — Run pre-flight DFM checks without writing G-code: `fits_bed`, `floating_islands`, `overhang_area_mm2`, `bridge_area_mm2`, `max_bridge_span_mm`, `stability_ratio`, `thin_wall_layers`, and typed `recommendations` with `suggested_settings`.
 3. **`find_orientation`** — Evaluate candidate build-plate rotations (`goal`: `balanced`, `min_supports`, `max_adhesion`, `min_height`, or `fastest`) and select the top-ranked `rotate: [rx, ry, rz]`.
 4. **`compare_settings`** — Slice up to 100 setting variants in memory (no files written) using the chosen `rotate` and target `preset` / `variant` / `material`. Supports per-variant `variant`, `material`, `rotate`, `scale`, and `settings`, `sort_by` (`input`, `print_seconds`, `filament_g`, `cost`), `max_minutes`/`max_grams` budgets (`within_budget` and `best_variant`), `print_time`, `filament_g`, `cost`, `by_role`, and `warnings`.
 5. **`render_preview`** — Render sliced toolpaths (`isometric`, `layer`, `top`, `front`, or `side`) as an inline PNG (up to 1024x1024) or a `.png`/`.svg` file on disk (`output`) to inspect walls, infill, bridges, and supports.
-6. **`slice`** — Generate the `.gcode` file with explicit `preset`, `variant`, `material`, `profiles` (plus `profile_dirs` for `inherits`), `rotate`, and `settings` (or per-object `objects` plates and optional `thumbnail: true`). Keep `overwrite: false` unless the user asks to replace an existing file.
-7. **`check_gcode`** — Validate the generated G-code against the printer's `bed: [X, Y, Z]` bounds, heating waits, feed rates, retracted extrusion checks, volumetric flow spikes (> 40 mm3/s), placeholders, and temperature limits. Verify `ok: true`.
+6. **`slice`** — Generate the `.gcode` file with explicit `preset`, `variant`, `material`, `profiles` (plus `profile_dirs` for `inherits`), `rotate`, and `settings` (or per-object `objects` plates and optional `thumbnail: true`). Keep `overwrite: false` unless the user asks to replace an existing file. (For `klipper` profiles calling `PRINT_START` or `START_PRINT`, MakoSlicer skips prepending `M140`/`M104`/`M190`/`M109` so the macro owns heating order.)
+7. **`check_gcode`** — Validate the generated G-code against the printer's `bed: [X, Y, Z]` bounds, heating waits, feed rates, retracted extrusion checks, volumetric flow spikes (> 40 mm3/s), placeholders, and temperature limits. Verify `ok: true` (Klipper macro files report `ok: true` with an informational `notes` entry).
 
 ---
 
 ## MCP Cheat Sheet
 
-### Tools (12)
+### Tools (14)
 
 | Tool | Purpose | Writes file? |
 |---|---|---|
+| `prepare_print` | Single-call DFM analysis, optional `fit_bed`, `auto_orient`, `auto_supports`, `auto_brim`, slice, `gcode_check`, optional PNG `thumbnail` & `return_preview` | Optional (`output`) |
+| `discover_profiles` | Scan explicit, `--allow-dir`, or standard OrcaSlicer/BambuStudio/QIDIStudio profile folders for `.json` profiles | No |
 | `model_info` | Size, volume, triangles, and `closed` / `open_edges` for 1–50 models (`.stl`, `.3mf`, `.obj`) | No |
 | `analyze_printability` | Bed fit, floating islands, overhangs, bridges, stability/adhesion, thin walls, recommendations (`models` or `objects`) | No |
 | `find_orientation` | Rank candidate `[rx, ry, rz]` orientations by geometry + optional slicing (`evaluate_slice`) | No |
@@ -40,7 +51,7 @@ Follow this end-to-end sequence when preparing a model for printing:
 | `inspect_profile` | Resolve `preset`, `variant`, `material`, `profiles` (with `inherits` via `profile_dirs`), and `settings` without writing files | No |
 | `save_profile` | Resolve `preset`, `variant`, `material`, `profiles` (with `inherits` via `profile_dirs`), and `settings`, and write a combined `.json` profile | Yes |
 
-Passing `--read-only` exposes **8 read-only tools** (omitting `slice`, `calibrate`, `convert_model`, and `save_profile`) and blocks `render_preview` with `output`.
+Passing `--read-only` exposes **10 read-only tools** (omitting `slice`, `calibrate`, `convert_model`, and `save_profile`) and blocks `render_preview` and `prepare_print` when `output` is supplied (dry-run `prepare_print` without `output` stays enabled).
 
 ### Prompts (5)
 
@@ -81,6 +92,8 @@ Every command below supports `--json` for machine-readable output:
 
 ```sh
 makoslicer info model.stl --json
+makoslicer profiles "voron" --kind machine --json
+makoslicer prepare model.stl --preset "Generic Klipper 250" --material PLA -o model.gcode --json   # omit -o for dry-run
 makoslicer analyze model.stl --preset "Generic Klipper 250" --material PLA --json
 makoslicer orient model.stl --goal balanced --top 5 --json        # add --no-slice for geometry-only ranking
 makoslicer preview model.stl -o preview.png --view isometric --width 640 --height 480 --json
