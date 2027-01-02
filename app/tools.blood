@@ -27,7 +27,7 @@ priv const LOOKS: str = "\"annotations\":{\"readOnlyHint\":true,\"openWorldHint\
 /// Tools that write a file, and may replace one when told to.
 priv const WRITES: str = "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":true,\"openWorldHint\":false}"
 
-priv const TOOLS: [str; 12] = [
+priv const TOOLS: [str; 14] = [
     "slice",
     "compare_settings",
     "list_settings",
@@ -40,6 +40,8 @@ priv const TOOLS: [str; 12] = [
     "render_preview",
     "inspect_profile",
     "save_profile",
+    "discover_profiles",
+    "prepare_print",
 ]
 
 /// The answer to `tools/list`, always in the same order.
@@ -65,6 +67,8 @@ priv fn tool_list_for(read_only: bool) -> str {
         ("render_preview", "{\"name\":\"render_preview\",\"title\":\"Render toolpath preview\",\"description\":\"Renders sliced toolpaths to a PNG image (returned inline by default) or writes a PNG or SVG file to disk with layer range and role legend metadata. Give either models or objects.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"view\":{\"type\":\"string\",\"enum\":[\"isometric\",\"layer\",\"top\",\"front\",\"side\"],\"description\":\"Camera view. isometric by default.\"},\"width\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":1600,\"description\":\"Image width in pixels. 640 by default.\"},\"height\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":1600,\"description\":\"Image height in pixels. 480 by default.\"},\"layer\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Single layer index for layer view.\"},\"z_mm\":{\"type\":\"number\",\"minimum\":0,\"description\":\"Height in mm for layer view.\"},\"layer_from\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"First layer index to render.\"},\"layer_to\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Last layer index to render.\"},\"layer_max\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Alias for layer_to; cannot be combined with layer_to.\"},\"output\":{\"type\":\"string\",\"description\":\"Optional path of the file to write, ending in .png or .svg.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"},\"return_image\":{\"type\":\"boolean\",\"description\":\"Return the PNG as an MCP image content block. True when output is omitted, false when output is given.\"}},\"additionalProperties\":false},$WRITES}"),
         ("inspect_profile", "{\"name\":\"inspect_profile\",\"title\":\"Inspect effective profile\",\"description\":\"Resolves preset, variant, material, profiles (including inherits chains via profile_dirs) and settings, returning effective settings and diagnostics without writing files.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$SETUP,\"only_changed\":{\"type\":\"boolean\",\"description\":\"Omit settings matching defaults. True by default.\"}},\"additionalProperties\":false},$LOOKS}"),
         ("save_profile", "{\"name\":\"save_profile\",\"title\":\"Save resolved profile\",\"description\":\"Resolves preset, variant, material, profiles (including inherits chains via profile_dirs) and settings, and writes the combined profile JSON to disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$SETUP,\"output\":{\"type\":\"string\",\"description\":\"Path of the profile file to write, ending in .json.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional profile name written as the top-level name field.\"}},\"required\":[\"output\"],\"additionalProperties\":false},$WRITES}"),
+        ("discover_profiles", "{\"name\":\"discover_profiles\",\"title\":\"Discover local profiles\",\"description\":\"Scans explicit directories, sandboxed allow-dirs, or standard OrcaSlicer, BambuStudio and QIDIStudio folders for JSON slicer profiles, returning name, kind, inherits, path and parent dir ready for profile_dirs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"dirs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"description\":\"Optional directories to scan. When omitted, scans allow-dirs if sandboxed or standard local slicer profile folders otherwise.\"},\"search\":{\"type\":\"string\",\"description\":\"Optional multi-word case-insensitive search across name, inherits, type and path.\"},\"kind\":{\"type\":\"string\",\"enum\":[\"machine\",\"process\",\"filament\"],\"description\":\"Optional profile kind filter.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"description\":\"Maximum profiles to return (1 to 200, default 40).\"}},\"additionalProperties\":false},$LOOKS}"),
+        ("prepare_print", "{\"name\":\"prepare_print\",\"title\":\"Prepare model for print\",\"description\":\"Runs a single-call print-prep pipeline: initial DFM printability analysis, optional bed-fit scaling, auto-orientation, re-analysis, auto-supports, auto-brim, slicing, G-code self-check, optional thumbnail embedding, and optional inline preview PNG. Omit output for a dry-run that writes nothing.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$PLACE,\"goal\":{\"type\":\"string\",\"enum\":[\"balanced\",\"min_supports\",\"max_adhesion\",\"min_height\",\"fastest\"],\"description\":\"Orientation optimization goal. balanced by default.\"},\"auto_orient\":{\"type\":\"boolean\",\"description\":\"Search and apply a better orientation when models are given without explicit rotate. True by default.\"},\"auto_supports\":{\"type\":\"boolean\",\"description\":\"Enable supports automatically when post-orientation analysis recommends them and enable_support was not explicitly set. True by default.\"},\"auto_brim\":{\"type\":\"boolean\",\"description\":\"Enable outer_only brim automatically when post-orientation analysis recommends a brim and brim_type was not explicitly set. True by default.\"},\"fit_bed\":{\"type\":\"boolean\",\"description\":\"Uniformly scale down models when they exceed the build volume. False by default; unsupported with objects.\"},\"output\":{\"type\":\"string\",\"description\":\"Optional path of the G-code file to write, ending in .gcode. Omit for dry-run.\"},\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace the output file if it exists. False by default.\"},\"thumbnail\":{\"type\":\"boolean\",\"description\":\"Embed a PNG preview thumbnail in the G-code header. True by default when output is given, false for dry-run.\"},\"thumbnail_size\":{\"type\":\"integer\",\"minimum\":96,\"maximum\":512,\"description\":\"Thumbnail width and height in pixels (96 to 512, default 300).\"},\"return_preview\":{\"type\":\"boolean\",\"description\":\"Render a 640x480 isometric PNG preview and return it as an inline MCP image block. False by default.\"}},\"additionalProperties\":false},$WRITES}"),
     ]
     let list: Vec<str> = []
     for entry in all {
@@ -109,6 +113,8 @@ priv fn call_tool_with_policy(name: str, args: std.json.Value, mut cache: Sessio
         "render_preview" => preview_tool(args, mut cache, policy)?,
         "inspect_profile" => text_reply(inspect_profile_tool(args, policy)?),
         "save_profile" => text_reply(save_profile_tool(args, policy)?),
+        "discover_profiles" => text_reply(discover_profiles_tool(args, policy)?),
+        "prepare_print" => prepare_tool(args, mut cache, policy, mut progress)?,
         _ => fail makoslicer.Stop { why: "There is no tool called $name." },
     }
 }
@@ -990,4 +996,91 @@ priv fn save_profile_tool(args: std.json.Value, policy: McpPolicy) -> str needs 
     let bytes = std.bytes.of_str(text)
     let where_ = save_mcp(policy, file, replace, bytes.view_of())?
     "{\"file\":${std.json.encode(where_)},\"name\":${std.json.encode(name)},\"bytes\":${bytes.len()},\"resolved_profiles\":${list_of(profile_out.resolved)},\"ignored_settings\":${list_of(ignored)},\"missing_inherits\":${list_of(profile_out.missing)},\"notes\":${list_of(notes)},\"problems\":${list_of(problems)},\"ok\":$ok}"
+}
+
+priv fn discover_profiles_tool(args: std.json.Value, policy: McpPolicy) -> str needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+    only(args, ["dirs", "search", "kind", "limit"])?
+    let has_dirs = match member(args, "dirs") { .Some(.Null) => false, .Some(_) => true, .None => false }
+    let dirs = if has_dirs {
+        let parsed = texts(args, "dirs")?
+        if parsed.is_empty() { fail makoslicer.Stop { why: "dirs must contain at least one directory path." } }
+        parsed
+    } else {
+        []
+    }
+    let search = match member(args, "search") {
+        .Some(.Str { value }) => value.clone(),
+        .Some(.Null) | .None => "",
+        _ => fail makoslicer.Stop { why: "search has to be a text." },
+    }
+    let kind = match member(args, "kind") {
+        .Some(.Str { value }) => {
+            if value.is_empty() { fail makoslicer.Stop { why: "kind must be one of machine, process, filament." } }
+            value.clone()
+        },
+        .Some(.Null) | .None => "",
+        _ => fail makoslicer.Stop { why: "kind has to be a text." },
+    }
+    let limit = whole_in(args, "limit", 1, MAX_DISCOVER_LIMIT)? ?? DEFAULT_DISCOVER_LIMIT
+    let res = discover_profiles(dirs, search, kind, limit, policy, true)?
+    discover_profiles_json(res)
+}
+
+priv fn prepare_tool(args: std.json.Value, mut cache: SessionCache, policy: McpPolicy, mut progress: Progress) -> ToolReply needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop } {
+    only(args, [
+        "models", "objects", "preset", "variant", "material", "profiles", "profile_dirs",
+        "settings", "scale", "rotate", "copies", "goal", "auto_orient", "auto_supports",
+        "auto_brim", "fit_bed", "output", "overwrite", "thumbnail", "thumbnail_size",
+        "return_preview",
+    ])?
+    let has_output = match member(args, "output") { .Some(.Null) => false, .Some(_) => true, .None => false }
+    if policy.read_only && has_output {
+        fail makoslicer.Stop { why: "prepare_print with output is disabled in read-only mode; omit output to run a dry-run." }
+    }
+    let plate = plate_in(args, policy, 0)?
+    let a = setup_in(args, [], policy)?
+    let goal = match member(args, "goal") {
+        .Some(.Str { value }) => parse_orient_goal(value)?,
+        .Some(.Null) | .None => engine.OrientGoal.Balanced,
+        _ => fail makoslicer.Stop { why: "goal has to be a text." },
+    }
+    let auto_orient = flag(args, "auto_orient", true)?
+    let auto_supports = flag(args, "auto_supports", true)?
+    let auto_brim = flag(args, "auto_brim", true)?
+    let fit_bed = flag(args, "fit_bed", false)?
+    let output: Option<str> = if has_output {
+        .Some(output_in(args, GCODE_ENDS, "a G-code", policy)?)
+    } else {
+        .None
+    }
+    let overwrite = flag(args, "overwrite", false)?
+    let thumbnail = flag(args, "thumbnail", output.is_some())?
+    let thumbnail_size = whole_in(args, "thumbnail_size", 96, 512)? ?? 300
+    let return_preview = flag(args, "return_preview", false)?
+    let user_rotated = match member(args, "rotate") { .Some(.Null) => false, .Some(_) => true, .None => false }
+    let initial_scale = if !plate.explicit_objects && !plate.objects.is_empty() { plate.objects[0].scale } else { 1.0 }
+    let initial_rotate: [f64; 3] = if user_rotated {
+        if numbers_of(args, "rotate")? is .Some(r) { [r[0], r[1], r[2]] } else { [0.0, 0.0, 0.0] }
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+    let opts = PrepareOptions {
+        goal,
+        auto_orient,
+        auto_supports,
+        auto_brim,
+        fit_bed,
+        output,
+        overwrite,
+        thumbnail,
+        thumbnail_size,
+        return_preview,
+        user_rotated,
+        user_set_support: has_setting_key(a.set, "enable_support"),
+        user_set_brim: has_setting_key(a.set, "brim_type"),
+        initial_scale,
+        initial_rotate,
+        mcp_mode: true,
+    }
+    run_prepare(plate, a, opts, mut cache, policy, true, mut progress)?.reply
 }

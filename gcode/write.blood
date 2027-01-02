@@ -170,6 +170,27 @@ priv fn push_tool_heat(mut out: std.bytes.Bytes, tool: u64, degrees: i64) {
     out.push_byte('\n')
 }
 
+priv fn is_klipper_start_token(raw: str) -> bool {
+    let token = std.text.ascii_lower_str(raw)
+    token == "print_start" || token == "start_print"
+}
+
+/// Whether `start` (with `;` comments removed) has a command whose leading token is `PRINT_START` or `START_PRINT`.
+priv fn has_klipper_start_macro(start: str) -> bool {
+    for l in start.split("\n") {
+        let trimmed = l.trim()
+        if trimmed.is_empty() { continue }
+        let end: u64 = 0
+        while end < trimmed.len() {
+            let b = trimmed.byte(end)
+            if b == ' ' || b == '\t' || b == '\r' || b == ';' { break }
+            end += 1
+        }
+        if is_klipper_start_token(trimmed[0..end]) { return true }
+    }
+    false
+}
+
 /// Heating, the start text and the modes that the layers rely on.
 priv fn push_prologue(mut out: std.bytes.Bytes, s: conf.Settings, tool: u8, used: [bool], vars: [Var], mut unknown: Vec<str>) {
     let f = filament(s, tool)
@@ -177,15 +198,18 @@ priv fn push_prologue(mut out: std.bytes.Bytes, s: conf.Settings, tool: u8, used
     expand(s.machine_start_gcode, vars, mut filled, mut unknown)
     end_line(mut filled)
     let start = without_remarks(filled.to_str() ?? s.machine_start_gcode.clone())
-    let bed = start.contains("M140") || start.contains("M190")
-    let nozzle = start.contains("M104") || start.contains("M109")
-    if !bed { push_temperature(mut out, "M140", f.hot_plate_temp_initial_layer) }
-    if !nozzle { push_temperature(mut out, "M104", f.nozzle_temperature_initial_layer) }
-    if !s.single_extruder_multi_material {
-        for t in 0..used.len() { if used[t] && t != tool.to_u64() { push_tool_heat(mut out, t, filament(s, t.to_u8()).nozzle_temperature_initial_layer) } }
+    let klipper_macro = s.gcode_flavor == .Klipper && has_klipper_start_macro(start)
+    if !klipper_macro {
+        let bed = start.contains("M140") || start.contains("M190")
+        let nozzle = start.contains("M104") || start.contains("M109")
+        if !bed { push_temperature(mut out, "M140", f.hot_plate_temp_initial_layer) }
+        if !nozzle { push_temperature(mut out, "M104", f.nozzle_temperature_initial_layer) }
+        if !s.single_extruder_multi_material {
+            for t in 0..used.len() { if used[t] && t != tool.to_u64() { push_tool_heat(mut out, t, filament(s, t.to_u8()).nozzle_temperature_initial_layer) } }
+        }
+        if !bed { push_temperature(mut out, "M190", f.hot_plate_temp_initial_layer) }
+        if !nozzle { push_temperature(mut out, "M109", f.nozzle_temperature_initial_layer) }
     }
-    if !bed { push_temperature(mut out, "M190", f.hot_plate_temp_initial_layer) }
-    if !nozzle { push_temperature(mut out, "M109", f.nozzle_temperature_initial_layer) }
     out.push_bytes(filled.view_of())
     out.push_str("G21\nG90\nG17\n")
     out.push_str(if s.use_relative_e_distances { "M83\n" } else { "M82\n" })

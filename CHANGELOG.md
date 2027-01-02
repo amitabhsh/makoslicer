@@ -1,5 +1,17 @@
 # Changes
 
+## Unreleased
+
+- **End-to-end `prepare_print` MCP tool & `makoslicer prepare` CLI subcommand**:
+  - Added single-call automated print preparation: initial DFM printability analysis (`before`), optional uniform `--fit-bed` / `fit_bed` scaling (refused for `objects` plates), automatic orientation search (`--goal` / `goal`, skipped with `--no-orient` / `auto_orient: false`, explicit `rotate`, or `objects` plates), post-orientation re-analysis (`after`), automatic `enable_support` and `outer_only` brim when recommended (`--no-supports`, `--no-brim`), slicing, G-code self-check (`gcode_check`), default 300×300 PNG thumbnail when writing output (`--no-thumbnail` / `thumbnail`, `thumbnail_size`), and optional inline PNG preview (`return_preview` in MCP).
+  - Supports dry-run mode when `-o` / `output` is omitted (compatible with `--read-only`, while `output` is refused in `--read-only`), and emits 5-step stdio `notifications/progress` updates when `progressToken` is supplied.
+- **Local profile discovery (`discover_profiles` MCP tool & `makoslicer profiles` CLI subcommand)**:
+  - Scans explicit `--dir` / `dirs`, `--allow-dir` roots when sandboxed, or standard local OrcaSlicer, BambuStudio, and QIDIStudio profile directories for `.json` profiles (`machine`, `process`, `filament`), with multi-word case-insensitive search, `--kind` / `kind` filtering, `--limit` / `limit` (`1..200`, default `40`), and `--json`.
+  - Enforces bounded traversal (max depth `4`, max `512` JSON files, max `1024` directories, max `256 KB` per file) and `--allow-dir` symlink escape / directory cycle protection. Updated MCP tool counts to **14** (**10** in `--read-only` mode, including `GET /health`).
+- **Smart Klipper `PRINT_START` / `START_PRINT` macro handling**:
+  - When `gcode_flavor` is `klipper` and `machine_start_gcode` (after placeholder expansion and `;` comment stripping) contains a line whose leading command token is `PRINT_START` or `START_PRINT` (case-insensitive), MakoSlicer skips prepending `M140`/`M104`/`M190`/`M109` and multi-extruder pre-heat commands so the Klipper macro controls heating order.
+  - Non-Klipper flavors and Klipper start G-code without `PRINT_START` / `START_PRINT` (such as plain `G28` or commented `; PRINT_START`) continue to receive automatic preheating, and `makoslicer check` accepts Klipper macro files cleanly (`ok: true` with an informational note).
+
 ## 0.2.0
 
 Agent-ready slicing release: 12 MCP tools, Streamable HTTP transport, filesystem sandboxing, pre-flight DFM analysis, orientation ranking, pure-Blood PNG/SVG toolpath previews, OrcaSlicer `inherits` resolution, multi-object plates, and embedded G-code thumbnails.

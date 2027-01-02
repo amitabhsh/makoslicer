@@ -31,9 +31,11 @@ Always write `slice`. Without it, MakoSlicer opens the browser preview and keeps
 | Command | What it does |
 | --- | --- |
 | `slice MODEL... -o FILE` | Write G-code |
+| `prepare MODEL... [-o FILE]` | Auto-orient, support, brim, slice and verify (omit `-o` for dry-run) |
 | `analyze MODEL...` | Check printability without writing G-code |
 | `orient MODEL...` | Rank build-plate orientations |
 | `preview MODEL... -o FILE` | Render sliced toolpaths as PNG or SVG |
+| `profiles [TEXT]` | Discover local slicer JSON profiles |
 | `info MODEL...` | Say what is in a model file |
 | `settings [TEXT]` | List settings, or those that match TEXT |
 | `calibrate [KIND] -o FILE` | Write a test print. Without KIND, list the kinds |
@@ -112,29 +114,64 @@ $ ./makoslicer preview models/shark.stl -o shark.png --view isometric
 shark.png: isometric 640x480, layers 0..229 of 230, 85713 segments, 31541 bytes
 ```
 
+**prepare** runs an end-to-end automated pipeline in one command: initial printability analysis, optional `--fit-bed` uniform scaling, automatic orientation (`--goal`), re-analysis, automatic supports and `outer_only` brim when recommended, slicing, G-code self-check, and (when `-o FILE.gcode` is given) embedding a 300×300 PNG thumbnail by default (`--no-thumbnail` disables it). Omitting `-o` runs a dry-run that writes no file. Disable individual stages with `--no-orient`, `--no-supports`, or `--no-brim`.
+
+```console
+$ ./makoslicer prepare models/tee.stl
+dry-run: 100 layers, 27 min, 15.4 g (5.16 m), prepared in 42 ms
+  [orient: rotated] Rotated to [90,0,0] (rotate X +90) for goal balanced (score 91.87, overhang 0.00 mm2, bed contact 1664.04 mm2).
+  [supports: kept] No supports needed (0 floating islands, overhang area 0.00 mm2).
+  [brim: kept] Bed contact (1664.04 mm2) and stability (0.33) are sufficient without a brim.
+$ ./makoslicer prepare models/tee.stl -o /tmp/tee_prep.gcode
+/tmp/tee_prep.gcode: 100 layers, 27 min, 15.4 g (5.16 m), prepared in 58 ms
+  [orient: rotated] Rotated to [90,0,0] (rotate X +90) for goal balanced (score 91.87, overhang 0.00 mm2, bed contact 1664.04 mm2).
+  [supports: kept] No supports needed (0 floating islands, overhang area 0.00 mm2).
+  [brim: kept] Bed contact (1664.04 mm2) and stability (0.33) are sufficient without a brim.
+```
+
+**profiles** scans local slicer profile directories (or explicit `--dir DIR` roots, repeatable) for OrcaSlicer, BambuStudio, QIDIStudio, or MakoSlicer JSON profiles, filtering optionally by multi-word `TEXT`, `--kind machine|process|filament`, and `--limit N` (1 to 200, default 40).
+
+```console
+$ ./makoslicer profiles --dir /tmp/doc_m4_profiles
+[filament] eSUN PLA+
+  /private/tmp/doc_m4_profiles/sub/esun_pla.json
+[process] 0.20mm Standard @Voron (inherits 0.20mm Base)
+  /private/tmp/doc_m4_profiles/sub/standard.json
+[machine] Voron 2.4 350
+  /private/tmp/doc_m4_profiles/voron.json
+```
+
 ## Options
 
-For `slice`, `analyze`, `orient`, `preview` and `serve` (except `orient` does not take `--rotate` or `-o`, and `preview` requires `-o FILE.png` or `-o FILE.svg`):
+For `slice`, `prepare`, `analyze`, `orient`, `preview` and `serve` (except `orient` does not take `--rotate` or `-o`, and `preview` requires `-o FILE.png` or `-o FILE.svg`):
 
 | Option | Takes | Default | Notes |
 | --- | --- | --- | --- |
-| `-o`, `--output FILE` | path | first model's path plus `.gcode` | Once only; `preview` requires `.png` or `.svg` |
+| `-o`, `--output FILE` | path | first model's path plus `.gcode` (`slice`) | Once only; `prepare` omits `-o` for dry-run; `preview` requires `.png` or `.svg` |
 | `-p`, `--profile FILE` | JSON profile | none | May repeat |
-| `--profile-dir DIR` | directory path | none | May repeat; search `DIR` for inherited parent profiles (`slice`, `analyze`, `orient`, `preview`, `calibrate`, `serve`) |
+| `--profile-dir DIR` | directory path | none | May repeat; search `DIR` for inherited parent profiles (`slice`, `prepare`, `analyze`, `orient`, `preview`, `calibrate`, `serve`) |
 | `-s`, `--set KEY=VALUE` | one setting | none | May repeat |
 | `--preset NAME` | a [preset](#presets) | built-in defaults | Once only |
 | `--variant NAME` | `0.12 Fine`, `0.20 Standard`, `0.28 Draft` | none | Process variant ([Presets](#presets)) |
 | `--material NAME` | `PLA`, `PETG`, `ABS`, `ASA`, `TPU` | none | Filament preset ([Presets](#presets)) |
-| `--json` | | off | Also understood by `info`, `check`, `settings`, `convert`, `calibrate`, `analyze`, `orient` and `preview` ([JSON output](#json-output)) |
+| `--json` | | off | Also understood by `info`, `check`, `settings`, `profiles`, `prepare`, `convert`, `calibrate`, `analyze`, `orient` and `preview` ([JSON output](#json-output)) |
 | `--scale N` | number above 0, up to 1000 | 1 | All axes, all models |
-| `--rotate X,Y,Z` | degrees | 0,0,0 | About X, then Y, then Z (`slice`, `analyze`, `preview`, `convert`, `serve`) |
+| `--rotate X,Y,Z` | degrees | 0,0,0 | About X, then Y, then Z (`slice`, `prepare`, `analyze`, `preview`, `convert`, `serve`) |
 | `--copies N` | 1 to 200 | 1 | Of each model |
-| `--thumbnail` | | off | `slice`, `calibrate` only; embed a 300×300 isometric PNG thumbnail in the G-code header |
+| `--thumbnail` | | off | `slice`, `calibrate` only; embed a 300×300 isometric PNG thumbnail in the G-code header (`prepare -o` embeds one by default) |
 | `--port N` | port | 7373 | `serve` only |
 | `--from`, `--to`, `--step` | numbers | by test | `calibrate` only |
-| `--goal NAME` | `balanced`, `min_supports`, `max_adhesion`, `min_height`, `fastest` | `balanced` | `orient` only |
+| `--goal NAME` | `balanced`, `min_supports`, `max_adhesion`, `min_height`, `fastest` | `balanced` | `orient` and `prepare` only |
 | `--top N` | 1 to 12 | 5 | `orient` only |
 | `--no-slice` | | off | `orient` only; rank using geometry without slicing top candidates |
+| `--no-orient` | | off | `prepare` only; skip automatic orientation search |
+| `--no-supports` | | off | `prepare` only; skip automatic support enabling |
+| `--no-brim` | | off | `prepare` only; skip automatic brim enabling |
+| `--fit-bed` | | off | `prepare` only; uniformly scale models down to fit the build volume |
+| `--no-thumbnail` | | off | `prepare` only; omit the 300×300 PNG thumbnail when writing G-code |
+| `--dir DIR` | directory path | local slicer folders | `profiles` only; repeatable directory to scan |
+| `--kind KIND` | `machine`, `process`, `filament` | all | `profiles` only; filter discovered profiles by kind |
+| `--limit N` | 1 to 200 | 40 | `profiles` only; maximum profiles to return |
 | `--view NAME` | `isometric`, `layer`, `top`, `front`, `side` | `isometric` | `preview` only |
 | `--layer N` | layer index (0 or greater) | middle layer | `preview` only, for `layer` view |
 | `--z-mm Z` | height in mm (0 or greater) | | `preview` only, for `layer` view |
@@ -143,7 +180,7 @@ For `slice`, `analyze`, `orient`, `preview` and `serve` (except `orient` does no
 | `--width W` | pixels (128 to 1600) | 640 | `preview` only |
 | `--height H` | pixels (128 to 1600) | 480 | `preview` only |
 | `--allow-dir DIR` | directory path | unrestricted | `mcp` only; repeatable read/write sandbox root |
-| `--read-only` | | off | `mcp` only; expose 8 read-only tools and block file writes |
+| `--read-only` | | off | `mcp` only; expose 10 read-only tools and block file writes |
 | `--http HOST:PORT` | bind address | stdio | `mcp` only; serve Streamable HTTP (`/health`, `/mcp`) |
 | `--token SECRET` | Bearer token | `$MAKOSLICER_MCP_TOKEN` | `mcp --http` only; required on non-loopback binds |
 
@@ -254,7 +291,7 @@ $ grep "^; filament used\|cost" two.gcode
 ; total filament cost = 0.198
 ```
 
-`--json` is also supported on `info`, `check`, `settings`, `convert`, `calibrate` (with no kind, listing the kinds and their default ranges), `analyze`, `orient` and `preview`:
+`--json` is also supported on `info`, `check`, `settings`, `profiles`, `prepare`, `convert`, `calibrate` (with no kind, listing the kinds and their default ranges), `analyze`, `orient` and `preview`:
 
 ```console
 $ ./makoslicer info models/cube20.stl --json
@@ -286,6 +323,12 @@ $ ./makoslicer preview models/shark.stl -o shark.png --view isometric --json
 
 $ ./makoslicer preview models/shark.stl -o shark_layer.png --view layer --json
 {"file":"shark_layer.png","view":"layer","width":640,"height":480,"layer_from":114,"layer_to":114,"total_layers":230,"segments_drawn":720,"bytes":17914,"legend":{"Outer wall":{"color":"#f08a24","segments":137},"Inner wall":{"color":"#e8c547","segments":137},"Sparse infill":{"color":"#b5473a","segments":96},"Solid infill":{"color":"#9a62c7","segments":350}},"reused":[],"notes":[],"ignored_settings":[],"render_ms":52}
+
+$ ./makoslicer profiles --dir /tmp/doc_m4_profiles --kind filament --json
+{"profiles":[{"name":"eSUN PLA+","kind":"filament","inherits":"","path":"/private/tmp/doc_m4_profiles/sub/esun_pla.json","dir":"/private/tmp/doc_m4_profiles/sub"}],"total":1,"searched_dirs":["/private/tmp/doc_m4_profiles"],"truncated":false}
+
+$ ./makoslicer prepare models/tee.stl --no-orient --json
+{"dry_run":true,"file":null,"decisions":[{"step":"orient","action":"skipped","reason":"auto_orient is false."},{"step":"supports","action":"enabled","reason":"Enabled supports (floating islands: 0, overhang area: 2200.00 mm2)."},{"step":"brim","action":"enabled","reason":"Enabled outer_only brim (bed contact 194.04 mm2, stability ratio 6.12)."}],"applied_overrides":{"rotate":[0,0,0],"scale":1,"settings":{"enable_support":true,"brim_type":"outer_only"}},"before":{"fits_bed":true,"floating_island_count":0,"overhang_area_mm2":2200.00,"bed_contact_area_mm2":194.04,"stability_ratio":6.12,"supports_recommended":true,"brim_recommended":true},"after":{"fits_bed":true,"floating_island_count":0,"overhang_area_mm2":2200.00,"bed_contact_area_mm2":194.04,"stability_ratio":6.12,"supports_recommended":true,"brim_recommended":true},"print_seconds":5200,"print_time":"1 h 27 min","filament_g":23.15,"filament_m":7.76,"layers":300,"cost":0.46,"filament_g_by_tool":[23.15],"filament_mm_by_tool":[7763.19],"by_role":{"Outer wall":287.00,"Inner wall":189.74,"Overhang wall":17.19,"Sparse infill":521.97,"Solid infill":215.54,"Top surface":67.18,"Bottom surface":9.55,"Bridge":178.26,"Internal bridge":119.53,"Support":1524.78,"Support interface":60.75,"Brim":17.57},"warnings":[],"ignored_settings":[],"resolved_profiles":[],"gcode_check":{"ok":true,"problems":[],"notes":[],"max_flow_mm3s":15.01},"slicing_ms":82}
 ```
 
 With no search text, `settings --json` returns `categories`, `printers`, `variants`, `materials`, `settings` (all 177) and `total`.
@@ -437,19 +480,26 @@ The settings are `machine_start_gcode`, `machine_end_gcode`, `layer_change_gcode
 
 **Newlines:** write `\n` in a JSON profile. In `-s`, a typed `\n` stays as two characters. In bash use `$'…\n…'`.
 
-**Heating:** if your start G-code (after filling in, comments ignored) has no `M140` or `M190`, those are added before it. The same goes for `M104` and `M109`. This also happens when you only call a macro:
+**Heating:** when `gcode_flavor` is `klipper` and `machine_start_gcode` (after filling in placeholders and ignoring `;` comments) contains a line whose leading command token is `PRINT_START` or `START_PRINT` (case-insensitive), MakoSlicer does **not** prepend `M140`/`M104`/`M190`/`M109` (or multi-extruder pre-heats). This lets your Klipper start macro own heating, bed probing, and nozzle-wiping order:
 
 ```console
-$ ./makoslicer slice cube20.stl --preset "Generic Klipper 250" -s machine_start_gcode=$'PRINT_START BED={bed_temperature_initial_layer_single} T={nozzle_temperature_initial_layer[0]}\n' -s machine_end_gcode=$'PRINT_END\n' -o k.gcode
-$ sed -n '10,14p' k.gcode
-M140 S55
-M104 S220
-M190 S55
-M109 S220
+$ ./makoslicer slice models/cube20.stl --preset "Generic Klipper 250" -s machine_start_gcode=$'PRINT_START BED={bed_temperature_initial_layer_single} T={nozzle_temperature_initial_layer[0]}\n' -s machine_end_gcode=$'PRINT_END\n' -o /tmp/k_doc.gcode
+/tmp/k_doc.gcode: 100 layers, 14 min, 3.5 g (1.17 m), sliced in 15 ms
+$ sed -n '9,16p' /tmp/k_doc.gcode
+EXCLUDE_OBJECT_DEFINE NAME=cube20_0 CENTER=125,125 POLYGON=[[115.21,115.21],[134.79,115.21],[134.79,134.79],[115.21,134.79],[115.21,115.21]]
 PRINT_START BED=55 T=220
+G21
+G90
+G17
+M83
+G92 E0
+M107
+$ ./makoslicer check --bed 250,250,250 /tmp/k_doc.gcode
+/tmp/k_doc.gcode: 100 layers, 1.17 m of filament, no mistakes found
+  note: No command here waits for the nozzle to heat up. A macro in the start G-code has to do it.
 ```
 
-Check that this order is safe for your macro and machine.
+`makoslicer check` accepts Klipper macro G-code cleanly with `ok: true` and an informational note. For `marlin`, `reprapfirmware`, and `bambu` — or for `klipper` start G-code without a `PRINT_START`/`START_PRINT` command (such as plain `G28` or a commented `; PRINT_START`) — any missing `M140`/`M190` and `M104`/`M109` commands are still prepended automatically as before. Check that your macro sets and waits for the expected temperatures.
 
 ### Placeholders
 

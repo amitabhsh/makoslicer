@@ -1,5 +1,5 @@
 /// Profile directory validation, recursive `inherits` resolution with sandbox enforcement,
-/// and effective-settings JSON formatting.
+/// deterministic profile discovery, and effective-settings JSON formatting.
 namespace makoslicer
 
 /// Maximum number of parent hops allowed when resolving profile `inherits` chains.
@@ -13,6 +13,59 @@ priv const MAX_PROFILE_SCAN_FILES: u64 = 512
 
 /// Maximum cumulative bytes read during a single parent lookup scan across search directories.
 priv const MAX_PROFILE_SCAN_TOTAL_BYTES: u64 = 16_777_216
+
+/// Maximum subdirectory depth descended during profile discovery (depth 0 = searched root dir).
+priv const MAX_DISCOVER_DEPTH: u64 = 4
+
+/// Maximum number of `.json` files inspected across an entire profile discovery scan.
+priv const MAX_DISCOVER_FILES: u64 = 512
+
+/// Maximum number of directories visited across an entire profile discovery scan.
+priv const MAX_DISCOVER_DIRS: u64 = 1024
+
+/// Maximum number of directory entries examined across an entire profile discovery scan.
+priv const MAX_DISCOVER_ENTRIES: u64 = 4096
+
+/// Maximum size in bytes of any single `.json` file inspected during profile discovery.
+priv const MAX_DISCOVER_FILE_BYTES: u64 = 262_144
+
+/// Maximum number of profiles returned by a single discovery call.
+priv const MAX_DISCOVER_LIMIT: u64 = 200
+
+/// Default number of profiles returned by a discovery call when no limit is specified.
+priv const DEFAULT_DISCOVER_LIMIT: u64 = 40
+
+/// Metadata for one discovered slicer profile JSON file.
+priv struct DiscoveredProfile {
+    name: str
+    kind: str
+    inherits: str
+    path: str
+    dir: str
+}
+
+/// Result of a bounded, deterministic profile discovery scan.
+priv struct DiscoverResult {
+    profiles: Vec<DiscoveredProfile>
+    total: u64
+    searched_dirs: Vec<str>
+    truncated: bool
+}
+
+/// Mutable traversal state carried across recursive directory scans in `discover_profiles`.
+priv struct DiscoverState {
+    known_keys: Set<str>
+    visited_dirs: Set<str>
+    seen_files: Set<str>
+    tokens: Vec<str>
+    kind_filter: str
+    limit: u64
+    profiles: Vec<DiscoveredProfile>
+    total: u64
+    inspected: u64
+    examined: u64
+    truncated: bool
+}
 
 /// Tracks canonical profile paths applied (parent-before-child) and unresolved parent names.
 priv struct ProfileOutcome {
@@ -244,4 +297,252 @@ priv fn effective_settings_json(s: conf.Settings, only_changed: bool) -> str {
         }
     }
     "{${std.text.join(rows, ",")}}"
+}
+
+/// Returns existing, deduplicated canonical default slicer profile directories for this OS.
+/// Skips `~/` entries silently if `HOME` is unset, and skips missing or non-directory paths.
+priv fn default_discover_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = match std.os.target() {
+        .MacOs => [
+            "~/Library/Application Support/OrcaSlicer/user",
+            "~/Library/Application Support/OrcaSlicer/system",
+            "/Applications/OrcaSlicer.app/Contents/Resources/profiles",
+            "~/Library/Application Support/BambuStudio/user",
+            "~/Library/Application Support/QIDIStudio/user",
+        ],
+        _ => [
+            "~/.config/OrcaSlicer/user",
+            "~/.config/OrcaSlicer/system",
+            "/usr/share/OrcaSlicer/profiles",
+            "~/.config/BambuStudio/user",
+            "~/.config/QIDIStudio/user",
+        ],
+    }
+    let dirs: Vec<str> = []
+    for raw in candidates {
+        let expanded = expand_profile_dir(raw) catch { makoslicer.Stop { .. } => continue }
+        let resolved = std.sys.Fs.resolve(expanded) catch { std.sys.IoError { .. } => continue }
+        let st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => continue }
+        if st.kind != .Dir { continue }
+        let clean = strip_trailing_slash(resolved)
+        if !dirs.contains(clean) { dirs.push(clean) }
+    }
+    dirs
+}
+
+/// Builds the set of recognized slicer profile keys used to accept nameless profile JSON objects.
+priv fn discover_known_keys() -> Set<str> {
+    let keys: Set<str> = Set.new()
+    for k in conf.keys() {
+        let _ = keys.insert(k.key.clone())
+    }
+    let _ = keys.insert("printable_area")
+    let _ = keys.insert("setting_id")
+    let _ = keys.insert("compatible_printers")
+    let _ = keys.insert("filament_id")
+    let _ = keys.insert("instantiation")
+    keys
+}
+
+/// Splits `search` into lowercase non-empty tokens separated by spaces, tabs, or newlines.
+priv fn split_search_tokens(search: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(search)
+    let tokens: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if i > start {
+                tokens.push("${low[start..i]}")
+            }
+            start = i + 1
+        }
+    }
+    if start < low.len() {
+        tokens.push("${low[start..low.len()]}")
+    }
+    tokens
+}
+
+/// Extracts a trimmed string from a JSON string or a 1-element JSON array of strings.
+priv fn extract_profile_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.trim(),
+        .List { items } if items.len() == 1 => {
+            if items[0] is .Str { value } { value.trim() } else { "" }
+        }
+        _ => "",
+    }
+}
+
+/// Normalizes a raw profile `"type"` string to `"machine"`, `"process"`, `"filament"`, or `"other"`.
+priv fn normalize_profile_kind(raw_type: str) -> str {
+    match std.text.ascii_lower_str(raw_type) {
+        "machine" | "machine_model" | "printer" => "machine",
+        "process" | "print" => "process",
+        "filament" => "filament",
+        _ => "other",
+    }
+}
+
+/// Parses one JSON file candidate into a `DiscoveredProfile` and its raw `"type"` string,
+/// returning `.None` if invalid, non-object, or unrecognized as a slicer profile.
+priv fn parse_discovered_profile(bytes: [u8], resolved: str, known_keys: Set<str>) -> Option<(DiscoveredProfile, str)> {
+    let v = std.json.Value.parse_bytes(bytes) catch { std.json.Bad => return .None }
+    let .Object { keys, values } = v else { return .None }
+    let name = ""
+    let raw_type = ""
+    let inherits = ""
+    let has_known_key = false
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "name" {
+            name = extract_profile_str(values[i])
+        } else if key == "type" {
+            raw_type = extract_profile_str(values[i])
+        } else if key == "inherits" {
+            inherits = extract_profile_str(values[i])
+        } else if !has_known_key && known_keys.contains(key) {
+            has_known_key = true
+        }
+    }
+    let kind = normalize_profile_kind(raw_type)
+    if name.is_empty() && kind == "other" && inherits.is_empty() && !has_known_key {
+        return .None
+    }
+    let dir = if (try std.path.parent(resolved)) is .Ok(p) && !p.is_empty() {
+        strip_trailing_slash(p)
+    } else {
+        ""
+    }
+    .Some((DiscoveredProfile { name, kind, inherits, path: resolved.clone(), dir }, raw_type))
+}
+
+/// Returns true when every lowercased search token occurs in the profile's searchable fields.
+priv fn matches_discover_search(tokens: [str], prof: DiscoveredProfile, raw_type: str) -> bool {
+    if tokens.is_empty() { return true }
+    let hay = std.text.ascii_lower_str("${prof.name} ${prof.inherits} ${prof.kind} $raw_type ${prof.path}")
+    for tok in tokens {
+        if !hay.contains(tok) { return false }
+    }
+    true
+}
+
+/// Validates `cand` against `policy`, resolves symlinks, and confirms it is an ordinary file no
+/// larger than `MAX_DISCOVER_FILE_BYTES`.
+priv fn resolve_discover_file(policy: McpPolicy, cand: str) -> Option<str> needs { std.sys.Fs } {
+    let checked = check_read_path(policy, cand) catch { makoslicer.Stop { .. } => return .None }
+    let resolved = std.sys.Fs.resolve(checked) catch { std.sys.IoError { .. } => return .None }
+    let st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File || st.len > MAX_DISCOVER_FILE_BYTES { return .None }
+    .Some(resolved)
+}
+
+/// Recursively scans `dir` up to `MAX_DISCOVER_DEPTH` in sorted entry-name order, enforcing
+/// `policy`, cycle guards, and `MAX_DISCOVER_FILES` / `MAX_DISCOVER_FILE_BYTES` bounds.
+priv fn discover_dir_rec(dir: str, depth: u64, policy: McpPolicy, mut state: DiscoverState) needs { std.sys.Fs } {
+    if state.visited_dirs.len() >= MAX_DISCOVER_DIRS {
+        state.truncated = true
+        return
+    }
+    let .Some(canon_dir) = check_dir_allowed(policy, dir) else { return }
+    if !state.visited_dirs.insert(canon_dir.clone()) { return }
+    let entries = std.sys.Fs.list(canon_dir) catch { std.sys.IoError { .. } => return }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if state.examined >= MAX_DISCOVER_ENTRIES {
+            state.truncated = true
+            return
+        }
+        state.examined += 1
+        let lower_name = std.text.ascii_lower_str(e.name)
+        let handled_file = false
+        if lower_name.ends_with(".json") {
+            if state.inspected >= MAX_DISCOVER_FILES {
+                state.truncated = true
+                return
+            }
+            let cand = std.path.join(canon_dir, e.name)
+            if resolve_discover_file(policy, cand) is .Some(resolved) {
+                handled_file = true
+                if !state.seen_files.insert(resolved.clone()) { continue }
+                state.inspected += 1
+                let bytes = read_file_capped(resolved, MAX_DISCOVER_FILE_BYTES) catch { makoslicer.Stop { .. } => continue }
+                let .Some((prof, raw_type)) = parse_discovered_profile(bytes, resolved, state.known_keys) else { continue }
+                if !state.kind_filter.is_empty() && prof.kind != state.kind_filter { continue }
+                if !matches_discover_search(state.tokens, prof, raw_type) { continue }
+                state.total += 1
+                if state.profiles.len() < state.limit {
+                    state.profiles.push(move prof)
+                } else {
+                    state.truncated = true
+                }
+            }
+        }
+        if !handled_file && depth < MAX_DISCOVER_DEPTH && e.kind != .File {
+            if state.inspected >= MAX_DISCOVER_FILES || state.visited_dirs.len() >= MAX_DISCOVER_DIRS {
+                state.truncated = true
+                return
+            }
+            let cand = std.path.join(canon_dir, e.name)
+            if check_dir_allowed(policy, cand) is .Some(sub_dir) {
+                discover_dir_rec(sub_dir, depth + 1, policy, mut state)
+            }
+        }
+    }
+}
+
+/// Discovers slicer profile JSON files across explicit `raw_dirs`, sandbox `policy.allow_dirs`,
+/// or OS default slicer directories (when unsandboxed and `raw_dirs` is empty).
+priv fn discover_profiles(raw_dirs: [str], search: str, kind_filter: str, limit: u64, policy: McpPolicy, expand_dirs: bool) -> DiscoverResult needs { std.sys.Env, std.sys.Fs } fails { makoslicer.Stop } {
+    if kind_filter != "" && kind_filter != "machine" && kind_filter != "process" && kind_filter != "filament" {
+        fail makoslicer.Stop { why: "kind must be one of machine, process, filament." }
+    }
+    if limit == 0 || limit > MAX_DISCOVER_LIMIT {
+        fail makoslicer.Stop { why: "limit takes a whole number from 1 to 200." }
+    }
+    let searched_dirs: Vec<str> = if !raw_dirs.is_empty() {
+        check_profile_dirs(raw_dirs, policy, expand_dirs)?
+    } else if !policy.allow_dirs.is_empty() {
+        let out: Vec<str> = []
+        for d in policy.allow_dirs {
+            let clean = strip_trailing_slash(d)
+            if !out.contains(clean) { out.push(clean) }
+        }
+        out
+    } else {
+        default_discover_dirs()
+    }
+    let state = DiscoverState {
+        known_keys: discover_known_keys(),
+        visited_dirs: Set.new(),
+        seen_files: Set.new(),
+        tokens: split_search_tokens(search),
+        kind_filter: kind_filter.clone(),
+        limit,
+        profiles: [],
+        total: 0,
+        inspected: 0,
+        examined: 0,
+        truncated: false,
+    }
+    for root in searched_dirs {
+        discover_dir_rec(root, 0, policy, mut state)
+    }
+    DiscoverResult {
+        profiles: move state.profiles,
+        total: state.total,
+        searched_dirs,
+        truncated: state.truncated,
+    }
+}
+
+/// Formats a `DiscoverResult` as a JSON object string.
+priv fn discover_profiles_json(res: DiscoverResult) -> str {
+    let rows: Vec<str> = []
+    for p in res.profiles {
+        rows.push("{\"name\":${std.json.encode(p.name)},\"kind\":${std.json.encode(p.kind)},\"inherits\":${std.json.encode(p.inherits)},\"path\":${std.json.encode(p.path)},\"dir\":${std.json.encode(p.dir)}}")
+    }
+    let trunc = if res.truncated { "true" } else { "false" }
+    "{\"profiles\":[${std.text.join(rows, ",")}],\"total\":${res.total},\"searched_dirs\":${list_of(res.searched_dirs)},\"truncated\":$trunc}"
 }

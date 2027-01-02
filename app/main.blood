@@ -7,9 +7,11 @@ MakoSlicer 0.2 - a 3D-printing slicer
   makoslicer MODEL                    open MODEL in the live preview
   makoslicer serve [MODEL] [--port N] the same, or an empty plate
   makoslicer slice MODEL... -o FILE   write G-code
+  makoslicer prepare MODEL... [-o F]  auto-orient, support, brim, slice and verify
   makoslicer analyze MODEL...         check printability without writing G-code
   makoslicer orient MODEL...          rank build-plate orientations
   makoslicer preview MODEL... -o FILE render sliced toolpaths as PNG or SVG
+  makoslicer profiles [TEXT]          discover local slicer JSON profiles
   makoslicer mcp                      serve AI assistants over the Model Context Protocol
   makoslicer check FILE...            look G-code over for mistakes; fails when it finds one
   makoslicer info MODEL...            say what is in a file
@@ -17,7 +19,7 @@ MakoSlicer 0.2 - a 3D-printing slicer
   makoslicer calibrate KIND -o FILE   write a test print; without KIND, list them
   makoslicer convert MODEL... -o FILE write the plate as one 3MF or STL file
 
-Options for slice, analyze, orient, preview and serve
+Options for slice, prepare, analyze, orient, preview and serve
   -p, --profile FILE     read settings from a JSON profile (may be repeated)
       --profile-dir DIR  search DIR for inherited profiles (may be repeated)
   -s, --set KEY=VALUE    change one setting (may be repeated)
@@ -35,6 +37,20 @@ Options for orient
       --top N          how many ranked orientations to show (1 to 12, default 5)
       --no-slice       rank using geometry only without slicing top candidates
 
+Options for prepare
+  -o, --output FILE    path ending in .gcode (omit for dry-run)
+      --goal NAME      balanced, min_supports, max_adhesion, min_height or fastest
+      --no-orient      skip automatic orientation search
+      --no-supports    skip automatic support enabling
+      --no-brim        skip automatic brim enabling
+      --fit-bed        scale model down uniformly if it exceeds the bed
+      --no-thumbnail   do not embed a 300x300 PNG thumbnail when writing G-code
+
+Options for profiles
+      --dir DIR        directory to scan for JSON profiles (may be repeated)
+      --kind KIND      filter by kind: machine, process or filament
+      --limit N        maximum profiles to return (1 to 200, default 40)
+
 Options for preview
   -o, --output FILE    path ending in .png or .svg
       --view NAME      isometric, layer, top, front or side (default isometric)
@@ -49,7 +65,7 @@ Options for check
       --bed X,Y,Z      the printer's room in mm, to find lines that are off it
 
 Settings are applied in this order: preset, variant, material, profiles, --set.
---json is also understood by info, check, settings, convert, calibrate, analyze, orient and preview.
+--json is also understood by info, check, settings, profiles, prepare, convert, calibrate, analyze, orient and preview.
 
 Options for mcp
       --allow-dir DIR  directory that MCP tools may read or write (may be repeated)
@@ -211,6 +227,60 @@ priv struct McpArgs {
     token: Option<str>,
 }
 
+@derive(cli.Command)
+priv struct ProfilesArgs {
+    @cli.Command(positional: true, help: "Words to look for")
+    text: Vec<str>,
+    @cli.Command(value_name: "DIR", help: "Directory to scan for profiles (may be repeated)")
+    dir: Vec<str>,
+    @cli.Command(value_name: "KIND", help: "Filter by kind: machine, process or filament")
+    kind: Option<str>,
+    @cli.Command(value_name: "N", help: "Maximum profiles to return (1 to 200)")
+    limit: Option<u64>,
+    @cli.Command(help: "Print JSON")
+    json: bool,
+}
+
+@derive(cli.Command)
+priv struct PrepareArgs {
+    @cli.Command(positional: true, help: "Models")
+    models: Vec<str>,
+    @cli.Command(short: "o", value_name: "FILE", help: "Where to write the G-code (omit for dry-run)")
+    output: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Optimization goal")
+    goal: Option<str>,
+    @cli.Command(help: "Skip automatic orientation search")
+    no_orient: bool,
+    @cli.Command(help: "Skip automatic support enabling")
+    no_supports: bool,
+    @cli.Command(help: "Skip automatic brim enabling")
+    no_brim: bool,
+    @cli.Command(help: "Scale model down uniformly if it exceeds the bed")
+    fit_bed: bool,
+    @cli.Command(help: "Do not embed a 300x300 PNG thumbnail when writing G-code")
+    no_thumbnail: bool,
+    @cli.Command(short: "p", value_name: "FILE", help: "Profile to read")
+    profile: Vec<str>,
+    @cli.Command(value_name: "DIR", help: "Directory to search for inherited profiles")
+    profile_dir: Vec<str>,
+    @cli.Command(short: "s", value_name: "KEY=VALUE", help: "Setting to change")
+    set: Vec<str>,
+    @cli.Command(value_name: "NAME", help: "Printer to start from")
+    preset: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Process variant to apply")
+    variant: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Material to apply")
+    material: Option<str>,
+    @cli.Command(value_name: "N", help: "Size factor")
+    scale: Option<f64>,
+    @cli.Command(value_name: "X,Y,Z", help: "Degrees to turn")
+    rotate: Option<str>,
+    @cli.Command(value_name: "N", help: "How many of each model")
+    copies: Option<u64>,
+    @cli.Command(help: "Print JSON")
+    json: bool,
+}
+
 /// A sentence for the person at the keyboard about why the program can't go on.
 @derive(std.Show)
 pub struct makoslicer.Stop { pub why: str }
@@ -242,9 +312,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs
     let rest: Vec<str> = args.slice(1, args.len())
     match args[0] {
         "slice" => slice_command(cli.parse<SliceArgs>(rest)?)?,
+        "prepare" => prepare_command(move cli.parse<PrepareArgs>(rest)?)?,
         "analyze" => analyze_command(cli.parse<SliceArgs>(rest)?)?,
         "orient" => orient_command(move cli.parse<OrientArgs>(rest)?)?,
         "preview" => preview_command(move cli.parse<PreviewArgs>(rest)?)?,
+        "profiles" => profiles_command(move cli.parse<ProfilesArgs>(rest)?)?,
         "serve" => serve_command(cli.parse<SliceArgs>(rest)?)?,
         "mcp" => mcp_command(move cli.parse<McpArgs>(rest)?)?,
         "check" => return check_command(cli.parse<CheckArgs>(rest)?)?,
@@ -788,6 +860,107 @@ priv fn settings_command(a: SettingsArgs) needs { std.sys.Stdio } fails { std.sy
     if a.json { return std.sys.Stdio.write_out(settings_json(text))? }
     for k in conf.keys() {
         if k.key.contains(text) || k.help.contains(text) || k.label.contains(text) { std.sys.Stdio.write_out("${k.key} = ${k.default}${if k.unit.is_empty() || k.default.ends_with(k.unit) { "" } else { " ${k.unit}" }}\n    ${k.help}\n")? }
+    }
+}
+
+priv fn profiles_command(move a: ProfilesArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { makoslicer.Stop, std.sys.IoError } {
+    let search = if a.text.is_empty() { "" } else { std.text.join(a.text, " ") }
+    let kind = match a.kind {
+        .Some(k) => {
+            if k.is_empty() { fail makoslicer.Stop { why: "kind must be one of machine, process, filament." } }
+            k
+        },
+        .None => "",
+    }
+    let limit = a.limit ?? DEFAULT_DISCOVER_LIMIT
+    let res = discover_profiles(a.dir, search, kind, limit, mcp_policy_open(), true)?
+    if a.json {
+        std.sys.Stdio.write_out("${discover_profiles_json(res)}\n")?
+        return
+    }
+    if res.profiles.is_empty() {
+        std.sys.Stdio.write_out("No profiles found (searched ${res.searched_dirs.len()} directories).\n")?
+        return
+    }
+    for p in res.profiles {
+        let label = if p.name.is_empty() { "(unnamed)" } else { p.name.clone() }
+        let parent = if p.inherits.is_empty() { "" } else { " (inherits ${p.inherits})" }
+        std.sys.Stdio.write_out("[${p.kind}] $label$parent\n  ${p.path}\n")?
+    }
+    if res.truncated {
+        std.sys.Stdio.write_out("Showing ${res.profiles.len()} of ${res.total} matching profiles (truncated).\n")?
+    }
+}
+
+/// Parses `"X,Y,Z"` degree text into `[rx, ry, rz]`.
+priv fn parse_rotate_triple(text: str) -> [f64; 3] fails { makoslicer.Stop } {
+    let parts = text.split(",")
+    if parts.len() != 3 { fail makoslicer.Stop { why: "write --rotate X,Y,Z in degrees, such as 90,0,0" } }
+    let turn: Vec<f64> = []
+    for p in parts {
+        let v = std.num.parse_f64(p.trim()) catch { _ => fail makoslicer.Stop { why: "$p is not a number of degrees" } }
+        if !v.is_finite() { fail makoslicer.Stop { why: "$p is not a number of degrees" } }
+        turn.push(v)
+    }
+    [turn[0], turn[1], turn[2]]
+}
+
+priv fn prepare_command(move a: PrepareArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { makoslicer.Stop, std.sys.IoError } {
+    if a.models.is_empty() { fail makoslicer.Stop { why: "name a model to prepare" } }
+    let goal = if a.goal is .Some(name) { parse_orient_goal(name)? } else { engine.OrientGoal.Balanced }
+    let output: Option<str> = if a.output is .Some(file) {
+        named([file.clone()], GCODE_ENDS, "a G-code")?
+        .Some(file)
+    } else {
+        .None
+    }
+    let user_rotated = a.rotate.is_some()
+    let initial_rotate: [f64; 3] = if a.rotate is .Some(rot) { parse_rotate_triple(rot)? } else { [0.0, 0.0, 0.0] }
+    let initial_scale = a.scale ?? 1.0
+    let slice_a = SliceArgs {
+        models: move a.models,
+        preset: move a.preset,
+        variant: move a.variant,
+        material: move a.material,
+        profile: move a.profile,
+        profile_dir: move a.profile_dir,
+        set: move a.set,
+        scale: a.scale,
+        rotate: move a.rotate,
+        copies: a.copies,
+        json: a.json,
+        ..blank_args([]),
+    }
+    let plate = plate_from_slice_args(slice_a)?
+    let opts = PrepareOptions {
+        goal,
+        auto_orient: !a.no_orient,
+        auto_supports: !a.no_supports,
+        auto_brim: !a.no_brim,
+        fit_bed: a.fit_bed,
+        output: output.clone(),
+        overwrite: true,
+        thumbnail: output.is_some() && !a.no_thumbnail,
+        thumbnail_size: 300,
+        return_preview: false,
+        user_rotated,
+        user_set_support: has_setting_key(slice_a.set, "enable_support"),
+        user_set_brim: has_setting_key(slice_a.set, "brim_type"),
+        initial_scale,
+        initial_rotate,
+        mcp_mode: false,
+    }
+    let cache = session_cache_new()
+    let progress = progress_none()
+    let out = run_prepare(plate, slice_a, opts, mut cache, mcp_policy_open(), false, mut progress)?
+    if a.json {
+        std.sys.Stdio.write_out("${out.reply.json}\n")?
+        return
+    }
+    let target = if out.file is .Some(f) { f } else { "dry-run" }
+    std.sys.Stdio.write_out("$target: ${out.layers} layers, ${clock(out.print_seconds)}, ${fixed(out.filament_g, 1)} g (${fixed(out.filament_m, 2)} m), prepared in ${out.slicing_ms} ms\n")?
+    for d in out.decisions {
+        std.sys.Stdio.write_out("  [${d.step}: ${d.action}] ${d.reason}\n")?
     }
 }
 

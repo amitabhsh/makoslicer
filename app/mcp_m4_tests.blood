@@ -1,0 +1,188 @@
+/// Milestone 4 MCP unit tests for `discover_profiles` and `prepare_print`.
+namespace makoslicer
+
+test "mcp discover_profiles filters by kind, search, limit, and enforces allow-dir sandbox" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let root = std.r#test.TempDir.with_prefix("mako_m4_disc")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let allow_dir = root.join("allow")?
+            let outside_dir = root.join("outside")?
+            let sub = std.path.join(allow_dir, "sub")
+            std.sys.Fs.make_dir_all(sub)?
+            std.sys.Fs.make_dir_all(outside_dir)?
+
+            let _ = write_profile_file(allow_dir, "voron.json", "{\"name\":\"Voron 2.4 350\",\"type\":\"machine\",\"inherits\":\"generic_klipper\"}")?
+            let _ = write_profile_file(sub, "pla_fast.json", "{\"name\":\"eSUN PLA+ Fast\",\"type\":\"filament\",\"inherits\":\"Generic PLA\"}")?
+            let _ = write_profile_file(sub, "std_020.json", "{\"name\":\"0.20mm Standard\",\"type\":\"process\"}")?
+            let _ = write_profile_file(outside_dir, "secret.json", "{\"name\":\"Secret Machine\",\"type\":\"machine\"}")?
+
+            let policy = mcp_policy_from([allow_dir.clone()], true)?
+
+            // Omitting dirs under sandbox scans only allow_dir, works in read-only mode.
+            let (e_all, _, sc_all, _) = rpc_call_tool_policy(1, "discover_profiles", "{}", policy, "")?
+            assert !e_all
+            let v_all = sc_all ?? std.json.Value.Null
+            assert json_num(v_all, "total") == .Some(3.0)
+            assert member(v_all, "truncated") is .Some(.Bool { value: false })
+
+            // Filter by kind and search.
+            let (e_fil, _, sc_fil, _) = rpc_call_tool_policy(2, "discover_profiles", "{\"kind\":\"filament\",\"search\":\"esun pla\"}", policy, "")?
+            assert !e_fil
+            let v_fil = sc_fil ?? std.json.Value.Null
+            assert json_num(v_fil, "total") == .Some(1.0)
+            let .Some(.List { items: fil_items }) = member(v_fil, "profiles") else { assert false; return }
+            assert fil_items.len() == 1
+            assert text_member(fil_items[0], "name") == .Some("eSUN PLA+ Fast")
+            assert text_member(fil_items[0], "kind") == .Some("filament")
+            assert text_member(fil_items[0], "inherits") == .Some("Generic PLA")
+
+            // Limit truncates while keeping total.
+            let (e_lim, _, sc_lim, _) = rpc_call_tool_policy(3, "discover_profiles", "{\"limit\":1}", policy, "")?
+            assert !e_lim
+            let v_lim = sc_lim ?? std.json.Value.Null
+            assert json_num(v_lim, "total") == .Some(3.0)
+            assert member(v_lim, "truncated") is .Some(.Bool { value: true })
+            let .Some(.List { items: lim_items }) = member(v_lim, "profiles") else { assert false; return }
+            assert lim_items.len() == 1
+
+            // Explicit outside dir is refused.
+            let (e_out, t_out, _, _) = rpc_call_tool_policy(4, "discover_profiles", "{\"dirs\":[${std.json.encode(outside_dir)}]}", policy, "")?
+            assert e_out && t_out.contains("outside the allowed")
+
+            // Invalid kind and empty dirs refused.
+            let (e_badk, t_badk, _, _) = rpc_call_tool_policy(5, "discover_profiles", "{\"kind\":\"bogus\"}", policy, "")?
+            assert e_badk && t_badk.contains("machine, process, filament")
+            let (e_emptyd, t_emptyd, _, _) = rpc_call_tool_policy(6, "discover_profiles", "{\"dirs\":[]}", policy, "")?
+            assert e_emptyd && t_emptyd.contains("at least one")
+        }
+    }
+}
+
+test "mcp prepare_print dry-run works in read-only mode, refuses output in read-only, and embeds preview PNG" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_m4_prep_ro")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cube = dir.join("cube.stl")?
+            let out_gc = dir.join("out.gcode")?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(12.0, 12.0, 12.0)))?
+
+            let ro_policy = mcp_policy_from([dir.path().clone()], true)?
+
+            // Output refused in read-only mode.
+            let (e_ro_out, t_ro_out, _, _) = rpc_call_tool_policy(10, "prepare_print", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_gc)}}", ro_policy, "")?
+            assert e_ro_out && t_ro_out.contains("read-only")
+            assert !std.sys.Fs.exists(out_gc)?
+
+            // Dry-run succeeds in read-only mode and returns valid inline preview PNG when requested.
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"prepare_print\",\"arguments\":{\"models\":[${std.json.encode(cube)}],\"return_preview\":true}}}"
+            let (reply, _) = rpc_reply_policy(req, ro_policy)?
+            let res = member(reply, "result") ?? std.json.Value.Null
+            assert member(res, "isError") is .Some(.Bool { value: false })
+            let sc = member(res, "structuredContent") ?? std.json.Value.Null
+            assert member(sc, "dry_run") is .Some(.Bool { value: true })
+            assert member(sc, "file") is .Some(.Null)
+            assert (json_num(sc, "layers") ?? 0.0) > 0.0
+            let gc_chk = member(sc, "gcode_check") ?? std.json.Value.Null
+            assert member(gc_chk, "ok") is .Some(.Bool { value: true })
+            let .Some(.List { items: content }) = member(res, "content") else { assert false; return }
+            assert content.len() == 2
+            assert text_member(content[1], "type") == .Some("image")
+            assert text_member(content[1], "mimeType") == .Some("image/png")
+            let b64 = text_member(content[1], "data") ?? ""
+            let raw_png = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)?
+            assert raw_png.len() > 100 && raw_png[0] == 137 && raw_png[1] == 80 && raw_png[2] == 78 && raw_png[3] == 71
+            assert !std.sys.Fs.exists(out_gc)?
+        }
+    }
+}
+
+test "mcp prepare_print auto-enables supports, auto-brim, fit_bed, and writes thumbnailed verified G-code" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.with_prefix("mako_m4_prep_auto")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let overhang = dir.join("overhang.stl")?
+            let tall_thin = dir.join("tall_thin.stl")?
+            let cube = dir.join("cube.stl")?
+            let out_oh = dir.join("overhang.gcode")?
+            let out_fit = dir.join("fit.gcode")?
+            std.sys.Fs.write(overhang, model.write_stl(mcp_floating_mesh()))?
+            std.sys.Fs.write(tall_thin, model.write_stl(mcp_cube_mesh(6.0, 6.0, 30.0)))?
+            std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(20.0, 20.0, 20.0)))?
+
+            // Floating island with auto_orient=false -> auto_supports enables enable_support, writes thumbnailed G-code.
+            let (e_oh, t_oh, sc_oh) = rpc_call_tool(20, "prepare_print", "{\"models\":[${std.json.encode(overhang)}],\"auto_orient\":false,\"output\":${std.json.encode(out_oh)},\"thumbnail_size\":128}")?
+            assert !e_oh && t_oh.len() > 0
+            let v_oh = sc_oh ?? std.json.Value.Null
+            assert member(v_oh, "dry_run") is .Some(.Bool { value: false })
+            let ov_oh = member(v_oh, "applied_overrides") ?? std.json.Value.Null
+            let ov_sets = member(ov_oh, "settings") ?? std.json.Value.Null
+            assert member(ov_sets, "enable_support") is .Some(.Bool { value: true })
+            let tb = (json_num(v_oh, "thumbnail_bytes") ?? 0.0).to_u64()
+            assert tb > 100
+            let gc_text = std.sys.Fs.read_text(out_oh)?
+            assert_gcode_thumbnail(gc_text, 128, tb)?
+
+            // Existing file refused without overwrite.
+            let (e_ow, t_ow, _) = rpc_call_tool(21, "prepare_print", "{\"models\":[${std.json.encode(overhang)}],\"auto_orient\":false,\"output\":${std.json.encode(out_oh)}}")?
+            assert e_ow && t_ow.contains("exists already")
+
+            // Tall thin box with auto_orient=false -> auto_brim enables outer_only brim.
+            let (e_br, _, sc_br) = rpc_call_tool(22, "prepare_print", "{\"models\":[${std.json.encode(tall_thin)}],\"auto_orient\":false}")?
+            assert !e_br
+            let v_br = sc_br ?? std.json.Value.Null
+            let ov_br = member(v_br, "applied_overrides") ?? std.json.Value.Null
+            let br_sets = member(ov_br, "settings") ?? std.json.Value.Null
+            assert text_member(br_sets, "brim_type") == .Some("outer_only")
+
+            // Oversized model with fit_bed=true -> scaled uniformly to fit 250x250x250 bed and sliced cleanly.
+            let (e_fb, _, sc_fb) = rpc_call_tool(23, "prepare_print", "{\"models\":[${std.json.encode(cube)}],\"scale\":15,\"fit_bed\":true,\"auto_orient\":false,\"output\":${std.json.encode(out_fit)},\"thumbnail\":false}")?
+            assert !e_fb
+            let v_fb = sc_fb ?? std.json.Value.Null
+            let before_fb = member(v_fb, "before") ?? std.json.Value.Null
+            let after_fb = member(v_fb, "after") ?? std.json.Value.Null
+            assert member(before_fb, "fits_bed") is .Some(.Bool { value: false })
+            assert member(after_fb, "fits_bed") is .Some(.Bool { value: true })
+            let ov_fb = member(v_fb, "applied_overrides") ?? std.json.Value.Null
+            let sc_val = json_num(ov_fb, "scale") ?? 0.0
+            assert sc_val > 12.0 && sc_val < 12.5
+            assert member(v_fb, "thumbnail_bytes") is .None
+
+            // objects + fit_bed=true refused cleanly.
+            let (e_ofb, t_ofb, _) = rpc_call_tool(24, "prepare_print", "{\"objects\":[{\"path\":${std.json.encode(cube)}}],\"fit_bed\":true}")?
+            assert e_ofb && t_ofb.contains("fit_bed")
+
+            // Multi-copy oversized plate with fit_bed=true solves 2D layout + gaps cleanly.
+            let (e_mc, _, sc_mc) = rpc_call_tool(25, "prepare_print", "{\"models\":[${std.json.encode(cube)}],\"copies\":4,\"scale\":8,\"fit_bed\":true,\"auto_orient\":false}")?
+            assert !e_mc
+            let v_mc = sc_mc ?? std.json.Value.Null
+            assert member(member(v_mc, "before") ?? std.json.Value.Null, "fits_bed") is .Some(.Bool { value: false })
+            assert member(member(v_mc, "after") ?? std.json.Value.Null, "fits_bed") is .Some(.Bool { value: true })
+            assert member(member(v_mc, "gcode_check") ?? std.json.Value.Null, "ok") is .Some(.Bool { value: true })
+
+            // Spiral mode skips auto-supports even on overhanging models.
+            let overhang_arm = dir.join("overhang_arm.stl")?
+            std.sys.Fs.write(overhang_arm, model.write_stl(mcp_overhang_mesh()))?
+            let (e_sp, _, sc_sp) = rpc_call_tool(26, "prepare_print", "{\"models\":[${std.json.encode(overhang_arm)}],\"auto_orient\":false,\"settings\":{\"spiral_mode\":true}}")?
+            assert !e_sp
+            let v_sp = sc_sp ?? std.json.Value.Null
+            assert member(member(v_sp, "after") ?? std.json.Value.Null, "supports_recommended") is .Some(.Bool { value: true })
+            let sp_sets = member(member(v_sp, "applied_overrides") ?? std.json.Value.Null, "settings") ?? std.json.Value.Null
+            assert member(sp_sets, "enable_support") is .None
+
+            // Oversized thin wall (brim_recommended after fit_bed=true, but 245mm span leaves < 5mm margin for brim)
+            // must skip auto_brim cleanly instead of failing bed bounds.
+            let thin_wall = dir.join("thin_wall.stl")?
+            std.sys.Fs.write(thin_wall, model.write_stl(mcp_cube_mesh(4.0, 250.0, 40.0)))?
+            let (e_tw, _, sc_tw) = rpc_call_tool(27, "prepare_print", "{\"models\":[${std.json.encode(thin_wall)}],\"scale\":1.2,\"fit_bed\":true,\"auto_orient\":false}")?
+            assert !e_tw
+            let v_tw = sc_tw ?? std.json.Value.Null
+            assert member(member(v_tw, "after") ?? std.json.Value.Null, "brim_recommended") is .Some(.Bool { value: true })
+            assert member(member(v_tw, "gcode_check") ?? std.json.Value.Null, "ok") is .Some(.Bool { value: true })
+            let tw_sets = member(member(v_tw, "applied_overrides") ?? std.json.Value.Null, "settings") ?? std.json.Value.Null
+            assert member(tw_sets, "brim_type") is .None
+        }
+    }
+}

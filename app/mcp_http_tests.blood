@@ -109,7 +109,7 @@ test "GET /health returns policy metadata and rejects other methods" {
             assert text_member(v1, "version") == .Some("0.2.0")
             assert member(v1, "read_only") is .Some(.Bool { value: false })
             assert member(v1, "sandboxed") is .Some(.Bool { value: false })
-            assert json_num(v1, "tools") == .Some(12.0)
+            assert json_num(v1, "tools") == .Some(14.0)
 
             let dir = std.r#test.TempDir.with_prefix("mako_http_health")?
             defer std.r#test.TempDir.close_quiet(move dir)
@@ -118,7 +118,7 @@ test "GET /health returns policy metadata and rejects other methods" {
             let v2 = parse_json(body2)?
             assert member(v2, "read_only") is .Some(.Bool { value: true })
             assert member(v2, "sandboxed") is .Some(.Bool { value: true })
-            assert json_num(v2, "tools") == .Some(8.0)
+            assert json_num(v2, "tools") == .Some(10.0)
 
             let (head3, body3) = run_http(make_http_req("POST", "/health", "127.0.0.1:7374", "", ""), 7374, true, mcp_policy_open(), "")?
             assert head3.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
@@ -144,7 +144,7 @@ test "POST /mcp serves initialize, tools/list, and 202 notifications" {
             let v2 = parse_json(b2)?
             let res2 = member(v2, "result") ?? std.json.Value.Null
             let tools_len: u64 = if member(res2, "tools") is .Some(.List { items }) { items.len() } else { 0 }
-            assert tools_len == 12
+            assert tools_len == 14
 
             let notif_body = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
             let (h3, b3) = run_http(make_http_req("POST", "/mcp", "localhost:7374", "Content-Type: application/json\r\n", notif_body), 7374, true, mcp_policy_open(), "")?
@@ -319,7 +319,7 @@ test "mcp_http_dispatch enforces read-only and allow-dir policies" {
             let v_list = parse_json(b_list)?
             let res_list = member(v_list, "result") ?? std.json.Value.Null
             let tools_len: u64 = if member(res_list, "tools") is .Some(.List { items }) { items.len() } else { 0 }
-            assert tools_len == 8
+            assert tools_len == 10
 
             let call_outside = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"model_info\",\"arguments\":{\"models\":[${std.json.encode(outside_model)}]}}}"
             let (h_out, b_out) = run_http(make_http_req("POST", "/mcp", "127.0.0.1:7374", "Content-Type: application/json\r\n", call_outside), 7374, true, ro_policy, "")?

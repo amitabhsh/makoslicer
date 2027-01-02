@@ -165,8 +165,8 @@ test "expand_home resolves tilde using HOME and refuses unset or empty HOME" {
     }
 }
 
-test "tool_list exposes all 12 tools in exact order" {
-    let want: [str; 12] = [
+test "tool_list exposes all 14 tools in exact order" {
+    let want: [str; 14] = [
         "slice",
         "compare_settings",
         "list_settings",
@@ -179,11 +179,13 @@ test "tool_list exposes all 12 tools in exact order" {
         "render_preview",
         "inspect_profile",
         "save_profile",
+        "discover_profiles",
+        "prepare_print",
     ]
     let parsed = parse_json(makoslicer.tool_list())?
     let .List { items } = parsed else { assert false; return }
-    assert items.len() == 12
-    for i in 0..12 {
+    assert items.len() == 14
+    for i in 0..14 {
         assert text_member(items[i], "name") == .Some(want[i].clone())
         assert makoslicer.has_tool(want[i])
     }
@@ -780,7 +782,7 @@ test "mcp sandbox enforces allow-dirs across reads, writes, traversal and symlin
     }
 }
 
-test "mcp read-only mode exposes 8 tools and blocks file writes while allowing inline preview" {
+test "mcp read-only mode exposes 10 tools and blocks file writes while allowing inline preview and dry-run prepare" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
             let dir = std.r#test.TempDir.with_prefix("mako_ro")?
@@ -793,12 +795,12 @@ test "mcp read-only mode exposes 8 tools and blocks file writes while allowing i
             std.sys.Fs.write(cube, model.write_stl(mcp_cube_mesh(10.0, 10.0, 10.0)))?
 
             let policy = mcp_policy_from([dir.path().clone()], true)?
-            assert tool_count_for(true) == 8 && tool_count_for(false) == 12
+            assert tool_count_for(true) == 10 && tool_count_for(false) == 14
 
             let (list_root, _) = rpc_reply_policy("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", policy)?
             let list_res = member(list_root, "result") ?? std.json.Value.Null
             let .Some(.List { items }) = member(list_res, "tools") else { assert false; return }
-            assert items.len() == 8
+            assert items.len() == 10
             let names: Vec<str> = []
             for i in 0..items.len() { names.push(text_member(items[i], "name") ?? "") }
             assert !names.contains("slice")
@@ -806,6 +808,7 @@ test "mcp read-only mode exposes 8 tools and blocks file writes while allowing i
             assert !names.contains("convert_model")
             assert !names.contains("save_profile")
             assert names.contains("render_preview") && names.contains("compare_settings") && names.contains("find_orientation") && names.contains("inspect_profile")
+            assert names.contains("discover_profiles") && names.contains("prepare_print")
 
             // Write-only tools refused with isError: true.
             let (e_sl, t_sl, _, _) = rpc_call_tool_policy(2, "slice", "{\"models\":[${std.json.encode(cube)}],\"output\":${std.json.encode(out_gc)}}", policy, "")?
